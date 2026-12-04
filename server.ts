@@ -2718,6 +2718,123 @@ app.post('/api/admin/restore-accounts', async (req, res) => {
   return res.json({ success: true, ...summary, d1RestConnected: isD1RestConfigured() });
 });
 
+app.post('/api/admin/restore-database', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Administrator access required.' });
+  }
+
+  const restoredByCollection: Record<string, number> = {};
+  const canonicalEmails = new Set([SUPER_ADMIN_EMAIL, 'tonygists2@gmail.com', 'tonygiststv@gmail.com']);
+
+  const deletedEmails = new Set<string>();
+  const tombstonedClassrooms = new Set<string>();
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('account_deletions/') && v?.email) {
+      const em = String(v.email).toLowerCase().trim();
+      if (em && !canonicalEmails.has(em)) deletedEmails.add(em);
+    }
+    if (k.startsWith('classroom_tombstones/')) {
+      const cId = String(v?.classroomId || k.slice('classroom_tombstones/'.length));
+      if (cId) tombstonedClassrooms.add(cId);
+    }
+  }
+
+  if (fs.existsSync(BACKUP_FILE)) {
+    try {
+      const backupRaw = JSON.parse(fs.readFileSync(BACKUP_FILE, 'utf-8'));
+      const collections = backupRaw?.collections || {};
+      for (const [colName, colDocs] of Object.entries(collections)) {
+        if (colName === 'backups' || !colDocs || typeof colDocs !== 'object') continue;
+        for (const [docId, docData] of Object.entries(colDocs as Record<string, any>)) {
+          const pathKey = `${colName}/${docId}`;
+          if (dbDocs.has(pathKey)) continue;
+
+          if (colName === 'classrooms' && tombstonedClassrooms.has(docId)) continue;
+          if ((colName === 'users' || colName === 'students' || colName === 'staff') && docData?.email) {
+            const em = String(docData.email).toLowerCase().trim();
+            if (deletedEmails.has(em)) continue;
+            if (findDocByEmail(`${colName}/`, em)) continue;
+          }
+
+          const record = { id: docId, ...docData };
+          dbDocs.set(pathKey, record);
+          restoredByCollection[colName] = (restoredByCollection[colName] || 0) + 1;
+
+          if (colName === 'questions' && record.examId) {
+            const subPath = `exams/${record.examId}/questions/${docId}`;
+            if (!dbDocs.has(subPath)) dbDocs.set(subPath, record);
+          }
+        }
+      }
+
+      // Sync exam_questions object map if present in backup
+      if (backupRaw?.exam_questions && typeof backupRaw.exam_questions === 'object') {
+        for (const [examId, qMap] of Object.entries(backupRaw.exam_questions)) {
+          if (!qMap || typeof qMap !== 'object') continue;
+          const entries = Array.isArray(qMap)
+            ? qMap.map((q: any) => [q.id, q] as const)
+            : Object.entries(qMap as Record<string, any>);
+          for (const [qId, qData] of entries) {
+            if (!qId || !qData) continue;
+            const record = { id: qId, examId, ...qData };
+            const rootPath = `questions/${qId}`;
+            const subPath = `exams/${examId}/questions/${qId}`;
+            if (!dbDocs.has(rootPath)) {
+              dbDocs.set(rootPath, record);
+              restoredByCollection['questions'] = (restoredByCollection['questions'] || 0) + 1;
+            }
+            if (!dbDocs.has(subPath)) {
+              dbDocs.set(subPath, record);
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: `Backup read error: ${err.message}` });
+    }
+  }
+
+  const accountSummary = restoreAndSynchronizeAccounts();
+  saveDbToDisk();
+
+  const countPrefix = (prefix: string) => {
+    let cnt = 0;
+    for (const k of dbDocs.keys()) {
+      if (k.startsWith(prefix) && k.split('/').length === 2) cnt++;
+    }
+    return cnt;
+  };
+
+  const tableCounts = {
+    exams: countPrefix('exams/'),
+    questions: countPrefix('questions/'),
+    students: countPrefix('students/'),
+    certificates: countPrefix('certificates/'),
+    schools: countPrefix('schools/'),
+    staff: countPrefix('staff/'),
+    users: countPrefix('users/'),
+    exam_results: countPrefix('exam_results/'),
+    attendance: countPrefix('attendance/'),
+    access_pins: countPrefix('accessPins/'),
+    classes: countPrefix('classes/'),
+    notifications: countPrefix('notifications/'),
+    chats: countPrefix('chats/'),
+    fee_transactions: countPrefix('feeTransactions/')
+  };
+
+  const totalRestored =
+    Object.values(restoredByCollection).reduce((s, n) => s + n, 0) + accountSummary.restoredCount;
+
+  return res.json({
+    success: true,
+    restoredByCollection,
+    totalRestored,
+    tableCounts,
+    d1RestConnected: isD1RestConfigured()
+  });
+});
+
 // GET Single Document
 app.get('/api/db/doc', async (req, res) => {
   const pathVal = req.query.path as string;

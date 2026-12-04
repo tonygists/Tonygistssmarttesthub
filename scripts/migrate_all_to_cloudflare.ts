@@ -100,6 +100,7 @@ export function runFullMigration(): MigrationSummary {
     audit_logs: 0,
     chats: 0,
     cbt_registrations: 0,
+    fee_transactions: 0,
     generic_documents: 0
   };
 
@@ -168,7 +169,7 @@ export function runFullMigration(): MigrationSummary {
         const created_at = d.createdAt || joined_at;
         const updated_at = d.updatedAt || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO users (id, email, name, role, approval_status, department, school_id, school_name, reg_number, phone, avatar_url, password_hash, auth_provider, session_token, last_login_at, joined_at, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(email)}, ${escapeSql(name)}, ${escapeSql(role)}, ${escapeSql(approval_status)}, ${escapeSql(department)}, ${escapeSql(school_id)}, ${escapeSql(school_name)}, ${escapeSql(reg_number)}, ${escapeSql(phone)}, ${escapeSql(avatar_url)}, ${escapeSql(password_hash)}, ${escapeSql(auth_provider)}, ${escapeSql(session_token)}, ${escapeSql(last_login_at)}, ${escapeSql(joined_at)}, ${escapeSql(created_at)}, ${escapeSql(updated_at)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO users (id, email, name, role, approval_status, department, school_id, school_name, reg_number, phone, avatar_url, password_hash, auth_provider, session_token, last_login_at, joined_at, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(email)}, ${escapeSql(name)}, ${escapeSql(role)}, ${escapeSql(approval_status)}, ${escapeSql(department)}, ${escapeSql(school_id)}, ${escapeSql(school_name)}, ${escapeSql(reg_number)}, ${escapeSql(phone)}, ${escapeSql(avatar_url)}, ${escapeSql(password_hash)}, ${escapeSql(auth_provider)}, ${escapeSql(session_token)}, ${escapeSql(last_login_at)}, ${escapeSql(joined_at)}, ${escapeSql(created_at)}, ${escapeSql(updated_at)}, ${escapeSql(d)});`);
         d1TablesPopulated['users']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'users', id: item.id, error: e.message });
@@ -197,7 +198,7 @@ export function runFullMigration(): MigrationSummary {
         const updated_at = d.updatedAt || new Date().toISOString();
         const used_by_json = JSON.stringify(d.usedBy || []);
 
-        sqlStatements.push(`INSERT OR REPLACE INTO access_pins (id, pin_code, assigned_to_type, assigned_to_id, assigned_to_email, school_id, usage_limit, used_count, status, expires_at, notes, created_by, created_at, updated_at, used_by_json, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(pin_code)}, ${escapeSql(assigned_to_type)}, ${escapeSql(assigned_to_id)}, ${escapeSql(assigned_to_email)}, ${escapeSql(school_id)}, ${usage_limit}, ${used_count}, ${escapeSql(status)}, ${escapeSql(expires_at)}, ${escapeSql(notes)}, ${escapeSql(created_by)}, ${escapeSql(created_at)}, ${escapeSql(updated_at)}, ${escapeSql(used_by_json)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO access_pins (id, pin_code, assigned_to_type, assigned_to_id, assigned_to_email, school_id, usage_limit, used_count, status, expires_at, notes, created_by, created_at, updated_at, used_by_json, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(pin_code)}, ${escapeSql(assigned_to_type)}, ${escapeSql(assigned_to_id)}, ${escapeSql(assigned_to_email)}, ${escapeSql(school_id)}, ${usage_limit}, ${used_count}, ${escapeSql(status)}, ${escapeSql(expires_at)}, ${escapeSql(notes)}, ${escapeSql(created_by)}, ${escapeSql(created_at)}, ${escapeSql(updated_at)}, ${escapeSql(used_by_json)}, ${escapeSql(d)});`);
         d1TablesPopulated['access_pins']++;
 
         // Also seed pin_redemptions from existing usedBy history
@@ -206,7 +207,7 @@ export function runFullMigration(): MigrationSummary {
             const redId = `red_${pin_code}_${idx}_${Date.now()}`;
             const userEmail = (u.email || '').toLowerCase().trim();
             const redeemedAt = u.usedAt || created_at;
-            sqlStatements.push(`INSERT OR REPLACE INTO pin_redemptions (id, pin_code, user_email, redeemed_at, ip_address, user_agent, metadata_json) VALUES (${escapeSql(redId)}, ${escapeSql(pin_code)}, ${escapeSql(userEmail)}, ${escapeSql(redeemedAt)}, 'migrated', 'system-import', ${escapeSql(u)});`);
+            sqlStatements.push(`INSERT OR IGNORE INTO pin_redemptions (id, pin_code, user_email, redeemed_at, ip_address, user_agent, metadata_json) VALUES (${escapeSql(redId)}, ${escapeSql(pin_code)}, ${escapeSql(userEmail)}, ${escapeSql(redeemedAt)}, 'migrated', 'system-import', ${escapeSql(u)});`);
             d1TablesPopulated['pin_redemptions']++;
           });
         }
@@ -243,7 +244,7 @@ export function runFullMigration(): MigrationSummary {
         const created_at = d.createdAt || issue_date;
         const updated_at = d.updatedAt || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO certificates (id, certificate_number, student_id, student_name, student_email, course_title, score_percent, grade, issue_date, issued_by, school_id, school_name, school_address, remarks, student_signature_url, student_passport_photo_url, certificate_pdf_url, r2_object_key, status, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(certificate_number)}, ${escapeSql(student_id)}, ${escapeSql(student_name)}, ${escapeSql(student_email)}, ${escapeSql(course_title)}, ${score_percent}, ${escapeSql(grade)}, ${escapeSql(issue_date)}, ${escapeSql(issued_by)}, ${escapeSql(school_id)}, ${escapeSql(school_name)}, ${escapeSql(school_address)}, ${escapeSql(remarks)}, ${escapeSql(student_signature_url)}, ${escapeSql(student_passport_photo_url)}, ${escapeSql(certificate_pdf_url)}, ${escapeSql(r2_object_key)}, ${escapeSql(status)}, ${escapeSql(created_at)}, ${escapeSql(updated_at)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO certificates (id, certificate_number, student_id, student_name, student_email, course_title, score_percent, grade, issue_date, issued_by, school_id, school_name, school_address, remarks, student_signature_url, student_passport_photo_url, certificate_pdf_url, r2_object_key, status, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(certificate_number)}, ${escapeSql(student_id)}, ${escapeSql(student_name)}, ${escapeSql(student_email)}, ${escapeSql(course_title)}, ${score_percent}, ${escapeSql(grade)}, ${escapeSql(issue_date)}, ${escapeSql(issued_by)}, ${escapeSql(school_id)}, ${escapeSql(school_name)}, ${escapeSql(school_address)}, ${escapeSql(remarks)}, ${escapeSql(student_signature_url)}, ${escapeSql(student_passport_photo_url)}, ${escapeSql(certificate_pdf_url)}, ${escapeSql(r2_object_key)}, ${escapeSql(status)}, ${escapeSql(created_at)}, ${escapeSql(updated_at)}, ${escapeSql(d)});`);
         d1TablesPopulated['certificates']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'certificates', id: item.id, error: e.message });
@@ -270,7 +271,7 @@ export function runFullMigration(): MigrationSummary {
         const reviewed_at = d.reviewedAt || '';
         const reviewed_by = d.reviewedBy || '';
 
-        sqlStatements.push(`INSERT OR REPLACE INTO certificate_requests (id, candidate_name, candidate_email, phone, course_title, score_percent, grade, remarks, status, assigned_cert_number, submitted_at, reviewed_at, reviewed_by, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(candidate_name)}, ${escapeSql(candidate_email)}, ${escapeSql(phone)}, ${escapeSql(course_title)}, ${score_percent}, ${escapeSql(grade)}, ${escapeSql(remarks)}, ${escapeSql(status)}, ${escapeSql(assigned_cert_number)}, ${escapeSql(submitted_at)}, ${escapeSql(reviewed_at)}, ${escapeSql(reviewed_by)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO certificate_requests (id, candidate_name, candidate_email, phone, course_title, score_percent, grade, remarks, status, assigned_cert_number, submitted_at, reviewed_at, reviewed_by, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(candidate_name)}, ${escapeSql(candidate_email)}, ${escapeSql(phone)}, ${escapeSql(course_title)}, ${score_percent}, ${escapeSql(grade)}, ${escapeSql(remarks)}, ${escapeSql(status)}, ${escapeSql(assigned_cert_number)}, ${escapeSql(submitted_at)}, ${escapeSql(reviewed_at)}, ${escapeSql(reviewed_by)}, ${escapeSql(d)});`);
         d1TablesPopulated['certificate_requests']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'certificate_requests', id: item.id, error: e.message });
@@ -302,7 +303,7 @@ export function runFullMigration(): MigrationSummary {
         const created_at = d.createdAt || new Date().toISOString();
         const updated_at = d.updatedAt || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO classrooms (id, code, title, description, subject, class_level, host_email, host_name, is_locked, status, is_deleted, scheduled_at, started_at, ended_at, deleted_at, deleted_by, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(code)}, ${escapeSql(title)}, ${escapeSql(description)}, ${escapeSql(subject)}, ${escapeSql(class_level)}, ${escapeSql(host_email)}, ${escapeSql(host_name)}, ${is_locked}, ${escapeSql(status)}, ${is_deleted}, ${escapeSql(scheduled_at)}, ${escapeSql(started_at)}, ${escapeSql(ended_at)}, ${escapeSql(deleted_at)}, ${escapeSql(deleted_by)}, ${escapeSql(created_at)}, ${escapeSql(updated_at)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO classrooms (id, code, title, description, subject, class_level, host_email, host_name, is_locked, status, is_deleted, scheduled_at, started_at, ended_at, deleted_at, deleted_by, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(code)}, ${escapeSql(title)}, ${escapeSql(description)}, ${escapeSql(subject)}, ${escapeSql(class_level)}, ${escapeSql(host_email)}, ${escapeSql(host_name)}, ${is_locked}, ${escapeSql(status)}, ${is_deleted}, ${escapeSql(scheduled_at)}, ${escapeSql(started_at)}, ${escapeSql(ended_at)}, ${escapeSql(deleted_at)}, ${escapeSql(deleted_by)}, ${escapeSql(created_at)}, ${escapeSql(updated_at)}, ${escapeSql(d)});`);
         d1TablesPopulated['classrooms']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'classrooms', id: item.id, error: e.message });
@@ -320,7 +321,7 @@ export function runFullMigration(): MigrationSummary {
         const deleted_at = d.deletedAt || new Date().toISOString();
         const deleted_by = d.deletedBy || 'Admin';
 
-        sqlStatements.push(`INSERT OR REPLACE INTO classroom_tombstones (classroom_id, classroom_code, title, deleted_at, deleted_by, is_deleted) VALUES (${escapeSql(classroom_id)}, ${escapeSql(classroom_code)}, ${escapeSql(title)}, ${escapeSql(deleted_at)}, ${escapeSql(deleted_by)}, 1);`);
+        sqlStatements.push(`INSERT OR IGNORE INTO classroom_tombstones (classroom_id, classroom_code, title, deleted_at, deleted_by, is_deleted) VALUES (${escapeSql(classroom_id)}, ${escapeSql(classroom_code)}, ${escapeSql(title)}, ${escapeSql(deleted_at)}, ${escapeSql(deleted_by)}, 1);`);
         d1TablesPopulated['classroom_tombstones']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'classroom_tombstones', id: item.id, error: e.message });
@@ -335,13 +336,13 @@ export function runFullMigration(): MigrationSummary {
         const d = item.data;
         const id = d.id || item.id;
         const name = d.name || 'School';
-        const code = d.code || '';
+        const code = d.code || d.schoolCode || '';
         const address = d.address || '';
         const logo_url = d.logo || d.logoUrl || '';
-        const contact_email = d.contactEmail || '';
+        const contact_email = d.contactEmail || d.email || '';
         const created_at = d.createdAt || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO schools (id, name, code, address, logo_url, contact_email, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(name)}, ${escapeSql(code)}, ${escapeSql(address)}, ${escapeSql(logo_url)}, ${escapeSql(contact_email)}, ${escapeSql(created_at)}, ${escapeSql(d.updatedAt || created_at)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO schools (id, name, code, address, logo_url, contact_email, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(name)}, ${escapeSql(code)}, ${escapeSql(address)}, ${escapeSql(logo_url)}, ${escapeSql(contact_email)}, ${escapeSql(created_at)}, ${escapeSql(d.updatedAt || created_at)}, ${escapeSql(d)});`);
         d1TablesPopulated['schools']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'schools', id: item.id, error: e.message });
@@ -360,7 +361,7 @@ export function runFullMigration(): MigrationSummary {
         const school_id = d.schoolId || '';
         const created_at = d.createdAt || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO classes (id, name, code, school_id, created_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(name)}, ${escapeSql(code)}, ${escapeSql(school_id)}, ${escapeSql(created_at)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO classes (id, name, code, school_id, created_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(name)}, ${escapeSql(code)}, ${escapeSql(school_id)}, ${escapeSql(created_at)}, ${escapeSql(d)});`);
         d1TablesPopulated['classes']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'classes', id: item.id, error: e.message });
@@ -386,7 +387,7 @@ export function runFullMigration(): MigrationSummary {
         const barcode_value = d.barcodeValue || student_id;
         const created_at = d.createdAt || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO students (id, student_id, full_name, email, department, class_level, school_id, school_name, passport_photo, signature, barcode_value, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(student_id)}, ${escapeSql(full_name)}, ${escapeSql(email)}, ${escapeSql(department)}, ${escapeSql(class_level)}, ${escapeSql(school_id)}, ${escapeSql(school_name)}, ${escapeSql(passport_photo)}, ${escapeSql(signature)}, ${escapeSql(barcode_value)}, ${escapeSql(created_at)}, ${escapeSql(d.updatedAt || created_at)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO students (id, student_id, full_name, email, department, class_level, school_id, school_name, passport_photo, signature, barcode_value, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(student_id)}, ${escapeSql(full_name)}, ${escapeSql(email)}, ${escapeSql(department)}, ${escapeSql(class_level)}, ${escapeSql(school_id)}, ${escapeSql(school_name)}, ${escapeSql(passport_photo)}, ${escapeSql(signature)}, ${escapeSql(barcode_value)}, ${escapeSql(created_at)}, ${escapeSql(d.updatedAt || created_at)}, ${escapeSql(d)});`);
         d1TablesPopulated['students']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'students', id: item.id, error: e.message });
@@ -409,7 +410,7 @@ export function runFullMigration(): MigrationSummary {
         const passport_photo = d.passportPhoto || '';
         const created_at = d.createdAt || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO staff (id, full_name, email, role, department, phone, workplace_address, passport_photo, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(full_name)}, ${escapeSql(email)}, ${escapeSql(role)}, ${escapeSql(department)}, ${escapeSql(phone)}, ${escapeSql(workplace_address)}, ${escapeSql(passport_photo)}, ${escapeSql(created_at)}, ${escapeSql(d.updatedAt || created_at)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO staff (id, full_name, email, role, department, phone, workplace_address, passport_photo, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(full_name)}, ${escapeSql(email)}, ${escapeSql(role)}, ${escapeSql(department)}, ${escapeSql(phone)}, ${escapeSql(workplace_address)}, ${escapeSql(passport_photo)}, ${escapeSql(created_at)}, ${escapeSql(d.updatedAt || created_at)}, ${escapeSql(d)});`);
         d1TablesPopulated['staff']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'staff', id: item.id, error: e.message });
@@ -432,7 +433,7 @@ export function runFullMigration(): MigrationSummary {
         const created_by = d.createdBy || '';
         const created_at = d.createdAt || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO exams (id, title, subject, class_level, duration_minutes, passing_score, status, created_by, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(title)}, ${escapeSql(subject)}, ${escapeSql(class_level)}, ${duration_minutes}, ${passing_score}, ${escapeSql(status)}, ${escapeSql(created_by)}, ${escapeSql(created_at)}, ${escapeSql(d.updatedAt || created_at)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO exams (id, title, subject, class_level, duration_minutes, passing_score, status, created_by, created_at, updated_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(title)}, ${escapeSql(subject)}, ${escapeSql(class_level)}, ${duration_minutes}, ${passing_score}, ${escapeSql(status)}, ${escapeSql(created_by)}, ${escapeSql(created_at)}, ${escapeSql(d.updatedAt || created_at)}, ${escapeSql(d)});`);
         d1TablesPopulated['exams']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'exams', id: item.id, error: e.message });
@@ -456,7 +457,7 @@ export function runFullMigration(): MigrationSummary {
         const explanation = d.explanation || '';
         const created_at = d.createdAt || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO questions (id, exam_id, text, type, options_json, correct_option, correct_answer_text, points, explanation, created_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(exam_id)}, ${escapeSql(text)}, ${escapeSql(type)}, ${escapeSql(options_json)}, ${escapeSql(correct_option)}, ${escapeSql(correct_answer_text)}, ${points}, ${escapeSql(explanation)}, ${escapeSql(created_at)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO questions (id, exam_id, text, type, options_json, correct_option, correct_answer_text, points, explanation, created_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(exam_id)}, ${escapeSql(text)}, ${escapeSql(type)}, ${escapeSql(options_json)}, ${escapeSql(correct_option)}, ${escapeSql(correct_answer_text)}, ${points}, ${escapeSql(explanation)}, ${escapeSql(created_at)}, ${escapeSql(d)});`);
         d1TablesPopulated['questions']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'questions', id: item.id, error: e.message });
@@ -476,15 +477,15 @@ export function runFullMigration(): MigrationSummary {
         const student_name = d.studentName || '';
         const score = typeof d.score === 'number' ? d.score : parseFloat(d.score) || 0;
         const max_score = typeof d.maxScore === 'number' ? d.maxScore : parseFloat(d.maxScore) || 100;
-        const score_percent = typeof d.scorePercent === 'number' ? d.scorePercent : parseFloat(d.scorePercent) || 0;
+        const score_percent = Number(d.scorePercent ?? d.percentage) || 0;
         const passed = d.passed ? 1 : 0;
         const grade = d.grade || '';
         const feedback = d.feedback || d.remarks || '';
-        const completed_at = d.completedAt || d.date || new Date().toISOString();
+        const completed_at = d.completedAt || d.submittedAt || d.date || new Date().toISOString();
         const responses_json = JSON.stringify(d.responses || {});
         const transcript_pdf_url = d.transcriptPdfUrl || '';
 
-        sqlStatements.push(`INSERT OR REPLACE INTO exam_results (id, exam_id, student_id, student_email, student_name, score, max_score, score_percent, passed, grade, feedback, completed_at, responses_json, transcript_pdf_url, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(exam_id)}, ${escapeSql(student_id)}, ${escapeSql(student_email)}, ${escapeSql(student_name)}, ${score}, ${max_score}, ${score_percent}, ${passed}, ${escapeSql(grade)}, ${escapeSql(feedback)}, ${escapeSql(completed_at)}, ${escapeSql(responses_json)}, ${escapeSql(transcript_pdf_url)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO exam_results (id, exam_id, student_id, student_email, student_name, score, max_score, score_percent, passed, grade, feedback, completed_at, responses_json, transcript_pdf_url, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(exam_id)}, ${escapeSql(student_id)}, ${escapeSql(student_email)}, ${escapeSql(student_name)}, ${score}, ${max_score}, ${score_percent}, ${passed}, ${escapeSql(grade)}, ${escapeSql(feedback)}, ${escapeSql(completed_at)}, ${escapeSql(responses_json)}, ${escapeSql(transcript_pdf_url)}, ${escapeSql(d)});`);
         d1TablesPopulated['exam_results']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'exam_results', id: item.id, error: e.message });
@@ -498,18 +499,18 @@ export function runFullMigration(): MigrationSummary {
       try {
         const d = item.data;
         const id = d.id || item.id;
-        const user_id = d.userId || '';
-        const user_email = (d.userEmail || d.email || '').toLowerCase().trim();
-        const user_name = d.userName || d.name || '';
-        const action = d.action || 'clock_in';
-        const timestamp = d.timestamp || d.date || new Date().toISOString();
+        const user_id = d.userId || d.studentId || '';
+        const user_email = (d.userEmail || d.studentEmail || d.email || '').toLowerCase().trim();
+        const user_name = d.userName || d.studentName || d.name || '';
+        const action = d.action || d.status || 'clock_in';
+        const timestamp = d.timestamp || d.signInTime || d.date || new Date().toISOString();
         const latitude = d.latitude || null;
         const longitude = d.longitude || null;
         const distance_meters = d.distanceMeters || null;
         const location_status = d.locationStatus || 'verified';
         const device_info = d.deviceInfo || '';
 
-        sqlStatements.push(`INSERT OR REPLACE INTO attendance (id, user_id, user_email, user_name, action, timestamp, latitude, longitude, distance_meters, location_status, device_info, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(user_id)}, ${escapeSql(user_email)}, ${escapeSql(user_name)}, ${escapeSql(action)}, ${escapeSql(timestamp)}, ${escapeSql(latitude)}, ${escapeSql(longitude)}, ${escapeSql(distance_meters)}, ${escapeSql(location_status)}, ${escapeSql(device_info)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO attendance (id, user_id, user_email, user_name, action, timestamp, latitude, longitude, distance_meters, location_status, device_info, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(user_id)}, ${escapeSql(user_email)}, ${escapeSql(user_name)}, ${escapeSql(action)}, ${escapeSql(timestamp)}, ${escapeSql(latitude)}, ${escapeSql(longitude)}, ${escapeSql(distance_meters)}, ${escapeSql(location_status)}, ${escapeSql(device_info)}, ${escapeSql(d)});`);
         d1TablesPopulated['attendance']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'attendance', id: item.id, error: e.message });
@@ -532,7 +533,7 @@ export function runFullMigration(): MigrationSummary {
         const created_at = d.createdAt || new Date().toISOString();
         const read_by_json = JSON.stringify(d.readBy || []);
 
-        sqlStatements.push(`INSERT OR REPLACE INTO notifications (id, title, message, type, category, sender, target, created_at, read_by_json, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(title)}, ${escapeSql(message)}, ${escapeSql(type)}, ${escapeSql(category)}, ${escapeSql(sender)}, ${escapeSql(target)}, ${escapeSql(created_at)}, ${escapeSql(read_by_json)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO notifications (id, title, message, type, category, sender, target, created_at, read_by_json, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(title)}, ${escapeSql(message)}, ${escapeSql(type)}, ${escapeSql(category)}, ${escapeSql(sender)}, ${escapeSql(target)}, ${escapeSql(created_at)}, ${escapeSql(read_by_json)}, ${escapeSql(d)});`);
         d1TablesPopulated['notifications']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'notifications', id: item.id, error: e.message });
@@ -553,7 +554,7 @@ export function runFullMigration(): MigrationSummary {
         const ip_address = d.ipAddress || '';
         const timestamp = d.timestamp || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO audit_logs (id, actor_email, action, target_resource, details, ip_address, timestamp, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(actor_email)}, ${escapeSql(action)}, ${escapeSql(target_resource)}, ${escapeSql(details)}, ${escapeSql(ip_address)}, ${escapeSql(timestamp)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO audit_logs (id, actor_email, action, target_resource, details, ip_address, timestamp, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(actor_email)}, ${escapeSql(action)}, ${escapeSql(target_resource)}, ${escapeSql(details)}, ${escapeSql(ip_address)}, ${escapeSql(timestamp)}, ${escapeSql(d)});`);
         d1TablesPopulated['audit_logs']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'audit_logs', id: item.id, error: e.message });
@@ -573,7 +574,7 @@ export function runFullMigration(): MigrationSummary {
         const message = d.message || d.text || '';
         const created_at = d.createdAt || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO chats (id, room_id, sender_email, sender_name, message, created_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(room_id)}, ${escapeSql(sender_email)}, ${escapeSql(sender_name)}, ${escapeSql(message)}, ${escapeSql(created_at)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO chats (id, room_id, sender_email, sender_name, message, created_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(room_id)}, ${escapeSql(sender_email)}, ${escapeSql(sender_name)}, ${escapeSql(message)}, ${escapeSql(created_at)}, ${escapeSql(d)});`);
         d1TablesPopulated['chats']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'chats', id: item.id, error: e.message });
@@ -595,7 +596,7 @@ export function runFullMigration(): MigrationSummary {
         const status = d.status || 'registered';
         const registered_at = d.registeredAt || d.createdAt || new Date().toISOString();
 
-        sqlStatements.push(`INSERT OR REPLACE INTO cbt_registrations (id, candidate_name, candidate_email, phone, exam_id, subject_combination, status, registered_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(candidate_name)}, ${escapeSql(candidate_email)}, ${escapeSql(phone)}, ${escapeSql(exam_id)}, ${escapeSql(subject_combination)}, ${escapeSql(status)}, ${escapeSql(registered_at)}, ${escapeSql(d)});`);
+        sqlStatements.push(`INSERT OR IGNORE INTO cbt_registrations (id, candidate_name, candidate_email, phone, exam_id, subject_combination, status, registered_at, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(candidate_name)}, ${escapeSql(candidate_email)}, ${escapeSql(phone)}, ${escapeSql(exam_id)}, ${escapeSql(subject_combination)}, ${escapeSql(status)}, ${escapeSql(registered_at)}, ${escapeSql(d)});`);
         d1TablesPopulated['cbt_registrations']++;
       } catch (e: any) {
         failedRecords.push({ collection: 'cbt_registrations', id: item.id, error: e.message });
@@ -603,12 +604,44 @@ export function runFullMigration(): MigrationSummary {
     }
   }
 
-  // 18. GENERIC DOCUMENTS (Every other collection stored losslessly)
+  // 18. FEE TRANSACTIONS
+  if (docsByCollection['feeTransactions']) {
+    for (const item of docsByCollection['feeTransactions']) {
+      try {
+        const d = item.data;
+        const id = d.id || item.id;
+        const reference = d.reference || id;
+        const receipt_number = d.receiptNumber || '';
+        const student_id = d.studentId || d.studentIdentifier || '';
+        const student_email = (d.studentEmail || '').toLowerCase().trim();
+        const student_name = d.studentName || '';
+        const school_id = d.schoolId || d.schoolIdentifier || '';
+        const school_name = d.schoolName || '';
+        const academic_session = d.academicSession || '';
+        const term = d.term || '';
+        const amount = Number(d.amount ?? d.amountPaid) || 0;
+        const currency = d.currency || 'NGN';
+        const status = d.status || 'PAID';
+        const payment_method = d.paymentMethod || '';
+        const paid_at = d.paidAt || d.verifiedAt || d.createdAt || new Date().toISOString();
+        const r2_object_key = d.r2ObjectKey || '';
+        const items_json = JSON.stringify(d.items || []);
+
+        sqlStatements.push(`INSERT OR IGNORE INTO fee_transactions (id, reference, receipt_number, student_id, student_email, student_name, school_id, school_name, academic_session, term, amount, currency, status, payment_method, paid_at, r2_object_key, items_json, metadata_json) VALUES (${escapeSql(id)}, ${escapeSql(reference)}, ${escapeSql(receipt_number)}, ${escapeSql(student_id)}, ${escapeSql(student_email)}, ${escapeSql(student_name)}, ${escapeSql(school_id)}, ${escapeSql(school_name)}, ${escapeSql(academic_session)}, ${escapeSql(term)}, ${amount}, ${escapeSql(currency)}, ${escapeSql(status)}, ${escapeSql(payment_method)}, ${escapeSql(paid_at)}, ${escapeSql(r2_object_key)}, ${escapeSql(items_json)}, ${escapeSql(d)});`);
+        d1TablesPopulated['fee_transactions']++;
+      } catch (e: any) {
+        failedRecords.push({ collection: 'feeTransactions', id: item.id, error: e.message });
+      }
+    }
+  }
+
+  // 19. GENERIC DOCUMENTS (Every other collection stored losslessly)
   const explicitCollections = new Set([
     'users', 'accessPins', 'certificates', 'certificate_requests',
     'classrooms', 'classroom_tombstones', 'schools', 'classes',
     'students', 'staff', 'exams', 'questions', 'exam_results',
-    'attendance', 'notifications', 'audit_logs', 'chats', 'cbt_registrations'
+    'attendance', 'notifications', 'audit_logs', 'chats', 'cbt_registrations',
+    'feeTransactions'
   ]);
 
   for (const [col, items] of Object.entries(docsByCollection)) {
@@ -619,7 +652,7 @@ export function runFullMigration(): MigrationSummary {
           const dataJson = JSON.stringify(item.data);
           const updatedAt = item.data.updatedAt || item.data.createdAt || new Date().toISOString();
 
-          sqlStatements.push(`INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at) VALUES (${escapeSql(pathKey)}, ${escapeSql(col)}, ${escapeSql(item.id)}, ${escapeSql(dataJson)}, ${escapeSql(updatedAt)});`);
+          sqlStatements.push(`INSERT OR IGNORE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at) VALUES (${escapeSql(pathKey)}, ${escapeSql(col)}, ${escapeSql(item.id)}, ${escapeSql(dataJson)}, ${escapeSql(updatedAt)});`);
           d1TablesPopulated['generic_documents']++;
         } catch (e: any) {
           failedRecords.push({ collection: col, id: item.id, error: e.message });

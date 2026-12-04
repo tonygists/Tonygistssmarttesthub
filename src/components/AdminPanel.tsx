@@ -16,7 +16,8 @@ import {
   query, 
   where,
   runTransaction,
-  db, 
+  db,
+  auth,
   handleFirestoreError, 
   OperationType 
 } from '../firebase';
@@ -1763,6 +1764,56 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       setSuperAdminError('Failed to save online backup: ' + err.message);
     } finally {
       setIsBackingUp(false);
+    }
+  };
+
+  const handleRestoreCanonicalDatabase = async () => {
+    setIsRestoring(true);
+    setRestoreProgress(['Connecting to non-destructive platform restoration service...']);
+    setRestoreError('');
+    setRestoreMsg('');
+    try {
+      let token = '';
+      try {
+        if (auth.currentUser) {
+          token = await auth.currentUser.getIdToken();
+        }
+      } catch {
+        // Fallback to PIN session token if Firebase token unavailable
+      }
+      if (!token && typeof window !== 'undefined') {
+        token = localStorage.getItem('cbt_pin_session_token') || '';
+      }
+
+      const res = await fetch('/api/admin/restore-database', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {})
+        }
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || `Restoration failed (${res.status})`);
+      }
+
+      const counts = data.tableCounts || {};
+      const restoredTotal = Number(data.totalRestored || 0);
+      setRestoreProgress([
+        `Restoration complete (${restoredTotal} missing records added; existing records preserved).`,
+        `Exams: ${counts.exams ?? 0} | Questions: ${counts.questions ?? 0} | Students: ${counts.students ?? 0} | Certificates: ${counts.certificates ?? 0} | Schools: ${counts.schools ?? 0} | Staff: ${counts.staff ?? 0} | Results: ${counts.exam_results ?? 0}`
+      ]);
+      setRestoreMsg(
+        `Database verified & restored (${restoredTotal} missing records added). Active totals: ${counts.exams ?? 0} Exams, ${counts.questions ?? 0} Questions, ${counts.students ?? 0} Students, ${counts.certificates ?? 0} Certificates.`
+      );
+      setSuperAdminMsg(`Platform data restoration finished (${restoredTotal} missing records restored).`);
+      setTimeout(() => setSuperAdminMsg(''), 6000);
+    } catch (err: any) {
+      const msg = err?.message || 'Failed to restore database records.';
+      setRestoreError(msg);
+      setRestoreProgress(prev => [...prev, `Error: ${msg}`]);
+    } finally {
+      setIsRestoring(false);
     }
   };
 
@@ -12112,19 +12163,24 @@ Answer: A`}
                                 setCertSelectedExam(exam);
                                 setCertCourseTitle(exam.title);
                                 
-                                // Automatically search for this student's result for this exam!
-                                const matchingResult = results.find(r => r.studentId === certSelectedStudent?.uid && r.examId === exam.id);
+                                // Automatically search for this student's result for this exam (UID or email)!
+                                const selEmail = (certSelectedStudent?.email || '').toLowerCase().trim();
+                                const matchingResult = results.find(r =>
+                                  r.examId === exam.id &&
+                                  (r.studentId === certSelectedStudent?.uid ||
+                                    (selEmail && (r.studentEmail || '').toLowerCase().trim() === selEmail))
+                                );
                                 if (matchingResult) {
-                                  setCertScorePercent(matchingResult.percentage.toFixed(0));
+                                  const pct = Number(matchingResult.percentage ?? (matchingResult as any).scorePercent ?? 0);
+                                  setCertScorePercent(pct.toFixed(0));
                                   // Suggest grade
-                                  const pct = matchingResult.percentage;
                                   if (pct >= 85) setCertGrade('Distinction');
                                   else if (pct >= 70) setCertGrade('Excellent');
                                   else if (pct >= 55) setCertGrade('Good');
                                   else if (pct >= 40) setCertGrade('Satisfactory');
                                   else setCertGrade('Pass');
                                   
-                                  setCertRemarks(`Successfully passed the CBT Examination with a verified score of ${matchingResult.percentage.toFixed(0)}%.`);
+                                  setCertRemarks(`Successfully passed the CBT Examination with a verified score of ${pct.toFixed(0)}%.`);
                                 } else {
                                   setCertScorePercent('');
                                   setCertGrade('');
@@ -13318,6 +13374,31 @@ Answer: A`}
                           <RefreshCw className={`h-3.5 w-3.5 ${isBackingUp ? 'animate-spin' : ''}`} />
                           <span>{isBackingUp ? 'Saving Snapshot...' : 'Backup Online (Cloud)'}</span>
                         </button>
+                      </div>
+
+                      <div className="pt-2 border-t border-slate-200/80 space-y-2">
+                        <button
+                          type="button"
+                          onClick={handleRestoreCanonicalDatabase}
+                          disabled={isBackingUp || isRestoring}
+                          className="w-full bg-indigo-600 text-white font-extrabold text-xs py-2.5 px-3 rounded-lg hover:bg-indigo-500 transition flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                        >
+                          <Database className="h-3.5 w-3.5" />
+                          <span>{isRestoring ? 'Restoring Missing Records...' : 'Restore Missing Platform Records (Exams, Students, Questions, Certificates)'}</span>
+                        </button>
+                        <p className="text-[10px] text-slate-500 leading-relaxed">
+                          Safely inserts any missing exams, questions, students, certificates, schools, and results without overwriting existing data.
+                        </p>
+                        {restoreMsg && (
+                          <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-800 text-[11px] font-semibold">
+                            {restoreMsg}
+                          </div>
+                        )}
+                        {restoreError && (
+                          <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-700 text-[11px] font-semibold">
+                            {restoreError}
+                          </div>
+                        )}
                       </div>
                     </div>
 

@@ -573,12 +573,19 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       setRawExams(activeExams);
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'exams'));
 
-    // Check student's historic scoring results
-    const resultsQuery = query(collection(db, 'exam_results'), where('studentId', '==', studentUser.uid));
-    const unsubscribeResults = onSnapshot(resultsQuery, (snap) => {
+    const studentEmailLower = (studentUser.email || '').toLowerCase().trim();
+    const currentUid = studentUser.uid;
+
+    // Check student's historic scoring results (match by UID or Email across migrated UIDs)
+    const unsubscribeResults = onSnapshot(collection(db, 'exam_results'), (snap) => {
       const histResults: ExamResult[] = [];
       snap.forEach(docSnap => {
-        histResults.push({ ...docSnap.data() as ExamResult, id: docSnap.id });
+        const res = docSnap.data() as ExamResult & { studentEmail?: string; scorePercent?: number };
+        const resEmail = (res.studentEmail || '').toLowerCase().trim();
+        if (res.studentId === currentUid || (studentEmailLower && resEmail === studentEmailLower)) {
+          const pct = res.percentage ?? res.scorePercent ?? 0;
+          histResults.push({ ...res, percentage: pct, id: docSnap.id });
+        }
       });
 
       // De-duplicate results locally to prevent any visual duplication of the same exam
@@ -590,7 +597,7 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       const uniqueResults: ExamResult[] = [];
       const seen = new Set<string>();
       for (const res of sorted) {
-        const key = `${res.studentId}_${res.examId}`;
+        const key = `${res.examId}`;
         if (!seen.has(key)) {
           seen.add(key);
           uniqueResults.push(res);
@@ -599,17 +606,23 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       setResults(uniqueResults);
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'exam_results'));
 
-    // Listen to personal attendance entries
-    const attQuery = query(collection(db, 'attendance'), where('studentId', '==', studentUser.uid));
-    const unsubscribeAttendance = onSnapshot(attQuery, (snap) => {
+    // Listen to personal attendance entries (match by UID or Email across migrated UIDs)
+    const unsubscribeAttendance = onSnapshot(collection(db, 'attendance'), (snap) => {
       const logs: AttendanceRecord[] = [];
       let registeredToday = false;
       snap.forEach(docSnap => {
-        const item = docSnap.data() as AttendanceRecord;
-        if (item.date === todayStr) {
-          registeredToday = true;
+        const item = docSnap.data() as AttendanceRecord & { userId?: string; userEmail?: string; studentEmail?: string };
+        const itemEmail = (item.studentEmail || item.userEmail || '').toLowerCase().trim();
+        if (
+          item.studentId === currentUid ||
+          item.userId === currentUid ||
+          (studentEmailLower && itemEmail === studentEmailLower)
+        ) {
+          if (item.date === todayStr) {
+            registeredToday = true;
+          }
+          logs.push({ ...item, id: docSnap.id });
         }
-        logs.push({ ...item, id: docSnap.id });
       });
       setAttendance(logs);
       setAttendanceLoggedToday(registeredToday);
@@ -617,7 +630,7 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'attendance'));
 
     // Listen to personal Student Information Profile details from database matching student email
-    const profileQuery = query(collection(db, 'students'), where('email', '==', studentUser.email.toLowerCase().trim()));
+    const profileQuery = query(collection(db, 'students'), where('email', '==', studentEmailLower));
     const unsubscribeProfile = onSnapshot(profileQuery, (snap) => {
       if (!snap.empty) {
         let matchedRecord: Student | null = null;
@@ -634,7 +647,13 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       const list: any[] = [];
       snap.forEach(docSnap => {
         const item = docSnap.data();
-        if (item.recipientId === studentUser.uid || item.recipientId === 'all') {
+        const recipEmail = String(item.recipientEmail || item.target || '').toLowerCase().trim();
+        if (
+          item.recipientId === currentUid ||
+          item.recipientId === 'all' ||
+          item.target === 'all' ||
+          (studentEmailLower && recipEmail === studentEmailLower)
+        ) {
           list.push({ ...item, id: docSnap.id });
         }
       });
@@ -642,9 +661,6 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
       setNotifications(list);
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'notifications'));
-
-    const studentEmailLower = studentUser.email.toLowerCase().trim();
-    const currentUid = studentUser.uid;
 
     const certsCol = collection(db, 'certificates');
     const unsubscribeCertificates = onSnapshot(certsCol, (snap) => {

@@ -14,11 +14,29 @@
 import {
   D1Database,
   ensureSupportTables,
+  ensureFullD1Schema,
+  restoreMissingSeedDataD1,
   getDocD1,
   queryCollectionD1,
   upsertDocD1,
   deleteDocD1
 } from './d1-store';
+
+let seedRestorePromise: Promise<void> | null = null;
+async function ensureSeedRestoredOnce(db: D1Database): Promise<void> {
+  if (!seedRestorePromise) {
+    seedRestorePromise = (async () => {
+      try {
+        await ensureFullD1Schema(db);
+        await restoreMissingSeedDataD1(db, { forceFullScan: false });
+      } catch (err) {
+        console.warn('[WORKER SEED] Auto-restore check warning:', err);
+        seedRestorePromise = null;
+      }
+    })();
+  }
+  await seedRestorePromise;
+}
 
 export type R2Bucket = any;
 export type KVNamespace = any;
@@ -592,6 +610,20 @@ export default {
         return raw;
       };
 
+      // Non-destructive, one-time per-isolate D1 seed check for database-backed API routes
+      if (
+        url.pathname === '/api/cloudflare/status' ||
+        url.pathname.startsWith('/api/auth/') ||
+        url.pathname.startsWith('/api/db/') ||
+        url.pathname.startsWith('/api/certificates') ||
+        url.pathname.startsWith('/api/pins') ||
+        url.pathname.startsWith('/api/school-fees/') ||
+        url.pathname.startsWith('/api/admin/') ||
+        url.pathname.startsWith('/api/classrooms')
+      ) {
+        await ensureSeedRestoredOnce(env.DB);
+      }
+
       // -------------------------------------------------------------
       // ROUTE: Health & Cloudflare Infrastructure Status
       // -------------------------------------------------------------
@@ -840,6 +872,71 @@ export default {
           totalStaff: staffList.length,
           restoredCount,
           synchronizedCount
+        });
+      }
+
+      // POST /api/admin/restore-database (Admin-only non-destructive full seed & account restoration)
+      if (request.method === 'POST' && url.pathname === '/api/admin/restore-database') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx || !authCtx.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
+        }
+
+        const seedResult = await restoreMissingSeedDataD1(env.DB, { forceFullScan: true });
+
+        // Repair canonical accounts & synchronize students/staff -> users
+        const studentsList = await queryCollectionD1(env.DB, 'students');
+        const staffList = await queryCollectionD1(env.DB, 'staff');
+        const usersList = await queryCollectionD1(env.DB, 'users');
+
+        for (const u of usersList) {
+          const em = String(u.email || '').toLowerCase().trim();
+          if (!em) continue;
+          const expectedRole = getKnownCanonicalRoleWorker(em);
+          const patch: Record<string, any> = {};
+          if (!u.approvalStatus) patch.approvalStatus = 'approved';
+          if (em === SUPER_ADMIN_EMAIL) {
+            if (u.role !== 'admin') patch.role = 'admin';
+            if (u.approvalStatus !== 'approved') patch.approvalStatus = 'approved';
+            if (!u.regNumber || String(u.regNumber).toUpperCase().startsWith('TG/STU/')) patch.regNumber = 'TG/ADMIN/012';
+            if (!u.department || u.department === 'Computer Science') patch.department = 'STUDENT AFFAIRS';
+            if (!u.name || u.name === 'Tony Gists') patch.name = 'Tony Gists (Super Admin)';
+          } else if (expectedRole && u.role !== expectedRole) {
+            patch.role = expectedRole;
+          }
+          if (Object.keys(patch).length > 0) {
+            await upsertDocD1(env.DB, `users/${u.id}`, patch, true);
+          }
+          await env.DB.prepare('DELETE FROM account_deletions WHERE LOWER(email) = ?').bind(em).run();
+        }
+        for (const stf of staffList) {
+          const em = String(stf.email || '').toLowerCase().trim();
+          if (em) await resolveCanonicalAccountD1(env.DB, { uid: stf.uid || stf.id, email: em, displayName: stf.fullName });
+        }
+        for (const stu of studentsList) {
+          const em = String(stu.email || '').toLowerCase().trim();
+          if (em) await resolveCanonicalAccountD1(env.DB, { uid: stu.id, email: em, displayName: stu.fullName });
+        }
+
+        const tableCounts: Record<string, number> = {};
+        const countTables = [
+          'exams', 'questions', 'students', 'certificates', 'schools', 'staff', 'users',
+          'exam_results', 'attendance', 'access_pins', 'classes', 'notifications', 'chats', 'fee_transactions'
+        ];
+        for (const t of countTables) {
+          try {
+            const row = await env.DB.prepare(`SELECT COUNT(*) as cnt FROM ${t}`).first<any>();
+            tableCounts[t] = Number(row?.cnt || 0);
+          } catch {
+            tableCounts[t] = 0;
+          }
+        }
+
+        return jsonResponse(request, {
+          success: true,
+          restoredByCollection: seedResult.restoredByCollection,
+          totalRestored: seedResult.totalRestored,
+          tableCounts
         });
       }
 

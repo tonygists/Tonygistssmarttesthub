@@ -1,8 +1,8 @@
 {
-  "startedAt": "2026-10-12T06:53:40.668Z",
-  "completedAt": "2026-10-12T06:53:40.927Z",
+  "startedAt": "2026-12-04T14:22:13.357Z",
+  "completedAt": "2026-12-04T14:22:13.589Z",
   "sourceFile": "/app/applet/server_database.json",
-  "totalRecordsProcessed": 3461,
+  "totalRecordsProcessed": 3464,
   "collectionsMigrated": {
     "users": 16,
     "students": 9,
@@ -30,7 +30,9 @@
     "attendance_config": 1,
     "attendance_alerts": 3,
     "leave_requests": 1,
-    "leave_balances": 1
+    "leave_balances": 1,
+    "pin_redemptions": 1,
+    "feeTransactions": 2
   },
   "d1TablesPopulated": {
     "users": 16,
@@ -54,7 +56,8 @@
     "audit_logs": 10,
     "chats": 45,
     "cbt_registrations": 1,
-    "generic_documents": 12
+    "fee_transactions": 2,
+    "generic_documents": 13
   },
   "failedRecords": [],
   "unresolvedDependencies": [],
