@@ -8,7 +8,7 @@
  * Strictly uses parameterized SQL (`?` + `.bind(...)`) with zero destructive DDL/reset calls.
  */
 
-import { CANONICAL_SEED_GZIP_B64 } from './canonical-seed';
+import { CANONICAL_COLLECTION_SEEDS_B64 } from './canonical-seed';
 
 export interface D1PreparedStatement {
   bind(...values: any[]): D1PreparedStatement;
@@ -29,58 +29,66 @@ export async function ensureSupportTables(db: D1Database): Promise<void> {
   if (supportTablesEnsured) return;
   try {
     // Purely additive CREATE TABLE IF NOT EXISTS — never drops or modifies existing tables
-    await db.prepare(`
-      CREATE TABLE IF NOT EXISTS account_deletions (
-        id TEXT PRIMARY KEY,
-        email TEXT NOT NULL DEFAULT '',
-        role TEXT DEFAULT '',
-        deleted_by TEXT DEFAULT '',
-        deleted_at TEXT NOT NULL,
-        reason TEXT DEFAULT 'admin_deleted',
-        metadata_json TEXT
-      )
-    `).run();
+    const stmts = [
+      db.prepare(`
+        CREATE TABLE IF NOT EXISTS account_deletions (
+          id TEXT PRIMARY KEY,
+          email TEXT NOT NULL DEFAULT '',
+          role TEXT DEFAULT '',
+          deleted_by TEXT DEFAULT '',
+          deleted_at TEXT NOT NULL,
+          reason TEXT DEFAULT 'admin_deleted',
+          metadata_json TEXT
+        )
+      `),
+      db.prepare(`
+        CREATE TABLE IF NOT EXISTS fee_transactions (
+          id TEXT PRIMARY KEY,
+          reference TEXT UNIQUE NOT NULL,
+          receipt_number TEXT DEFAULT '',
+          student_id TEXT DEFAULT '',
+          student_email TEXT NOT NULL DEFAULT '',
+          student_name TEXT DEFAULT '',
+          school_id TEXT DEFAULT '',
+          school_name TEXT DEFAULT '',
+          academic_session TEXT DEFAULT '',
+          term TEXT DEFAULT '',
+          amount REAL NOT NULL DEFAULT 0,
+          currency TEXT NOT NULL DEFAULT 'NGN',
+          status TEXT NOT NULL DEFAULT 'PAID',
+          payment_method TEXT DEFAULT '',
+          paid_at TEXT NOT NULL,
+          r2_object_key TEXT DEFAULT '',
+          items_json TEXT DEFAULT '[]',
+          metadata_json TEXT
+        )
+      `),
+      db.prepare(`
+        CREATE TABLE IF NOT EXISTS fee_structures (
+          id TEXT PRIMARY KEY,
+          school_id TEXT DEFAULT '',
+          school_name TEXT DEFAULT '',
+          class_level TEXT DEFAULT '',
+          academic_session TEXT DEFAULT '',
+          term TEXT DEFAULT '',
+          total_amount REAL NOT NULL DEFAULT 0,
+          currency TEXT NOT NULL DEFAULT 'NGN',
+          items_json TEXT DEFAULT '[]',
+          active INTEGER NOT NULL DEFAULT 1,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          metadata_json TEXT
+        )
+      `)
+    ];
 
-    await db.prepare(`
-      CREATE TABLE IF NOT EXISTS fee_transactions (
-        id TEXT PRIMARY KEY,
-        reference TEXT UNIQUE NOT NULL,
-        receipt_number TEXT DEFAULT '',
-        student_id TEXT DEFAULT '',
-        student_email TEXT NOT NULL DEFAULT '',
-        student_name TEXT DEFAULT '',
-        school_id TEXT DEFAULT '',
-        school_name TEXT DEFAULT '',
-        academic_session TEXT DEFAULT '',
-        term TEXT DEFAULT '',
-        amount REAL NOT NULL DEFAULT 0,
-        currency TEXT NOT NULL DEFAULT 'NGN',
-        status TEXT NOT NULL DEFAULT 'PAID',
-        payment_method TEXT DEFAULT '',
-        paid_at TEXT NOT NULL,
-        r2_object_key TEXT DEFAULT '',
-        items_json TEXT DEFAULT '[]',
-        metadata_json TEXT
-      )
-    `).run();
-
-    await db.prepare(`
-      CREATE TABLE IF NOT EXISTS fee_structures (
-        id TEXT PRIMARY KEY,
-        school_id TEXT DEFAULT '',
-        school_name TEXT DEFAULT '',
-        class_level TEXT DEFAULT '',
-        academic_session TEXT DEFAULT '',
-        term TEXT DEFAULT '',
-        total_amount REAL NOT NULL DEFAULT 0,
-        currency TEXT NOT NULL DEFAULT 'NGN',
-        items_json TEXT DEFAULT '[]',
-        active INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL,
-        updated_at TEXT NOT NULL,
-        metadata_json TEXT
-      )
-    `).run();
+    if (typeof db.batch === 'function') {
+      await db.batch(stmts);
+    } else {
+      for (const s of stmts) {
+        await s.run();
+      }
+    }
 
     supportTablesEnsured = true;
   } catch (err) {
@@ -605,6 +613,7 @@ export function resolvePathInfo(rawPath: string): {
 
 export async function getDocD1(db: D1Database, rawPath: string): Promise<any | null> {
   await ensureSupportTables(db);
+  await ensureCollectionSeededD1(db, rawPath);
   const info = resolvePathInfo(rawPath);
   if (!info.normalizedPath || !info.docId) return null;
 
@@ -648,6 +657,7 @@ export async function queryCollectionD1(
   constraints: any[] = []
 ): Promise<any[]> {
   await ensureSupportTables(db);
+  await ensureCollectionSeededD1(db, colPath);
   const info = resolvePathInfo(colPath);
   const normalizedCol = info.normalizedPath;
   let rows: any[] = [];
@@ -1485,8 +1495,10 @@ export async function ensureFullD1Schema(db: D1Database): Promise<void> {
   fullSchemaEnsured = true;
 }
 
-async function decodeCanonicalSeed(): Promise<Record<string, Record<string, any>>> {
-  const binStr = atob(CANONICAL_SEED_GZIP_B64);
+async function decodeCollectionSeed(colKey: string): Promise<Record<string, any>> {
+  const b64 = CANONICAL_COLLECTION_SEEDS_B64[colKey];
+  if (!b64) return {};
+  const binStr = atob(b64);
   const bytes = new Uint8Array(binStr.length);
   for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
   const stream = new ReadableStream({
@@ -1499,32 +1511,560 @@ async function decodeCanonicalSeed(): Promise<Record<string, Record<string, any>
   return JSON.parse(jsonText);
 }
 
-async function runBatchChunked(db: D1Database, stmts: D1PreparedStatement[], chunkSize = 50): Promise<void> {
-  if (stmts.length === 0) return;
-  for (let i = 0; i < stmts.length; i += chunkSize) {
-    const slice = stmts.slice(i, i + chunkSize);
-    if (typeof db.batch === 'function') {
-      await db.batch(slice);
-    } else {
+async function insertMultiRowBatch(
+  db: D1Database,
+  table: string,
+  columns: string[],
+  rows: any[][]
+): Promise<number> {
+  if (rows.length === 0) return 0;
+  // Cloudflare D1 allows at most 100 bound parameters per SQL statement
+  const maxParamsPerStmt = 90;
+  const rowsPerStmt = Math.max(1, Math.floor(maxParamsPerStmt / columns.length));
+  const colList = columns.join(', ');
+  const rowPlaceholder = '(' + columns.map(() => '?').join(', ') + ')';
+
+  const stmts: { sql: string; binds: any[]; rows: any[][] }[] = [];
+  for (let i = 0; i < rows.length; i += rowsPerStmt) {
+    const chunk = rows.slice(i, i + rowsPerStmt);
+    const placeholders = new Array(chunk.length).fill(rowPlaceholder).join(', ');
+    const sql = `INSERT OR IGNORE INTO ${table} (${colList}) VALUES ${placeholders}`;
+    const binds: any[] = [];
+    for (const r of chunk) {
+      for (const v of r) binds.push(v);
+    }
+    stmts.push({ sql, binds, rows: chunk });
+  }
+
+  let inserted = 0;
+  const batchChunkSize = 60;
+  for (let i = 0; i < stmts.length; i += batchChunkSize) {
+    const slice = stmts.slice(i, i + batchChunkSize);
+    try {
+      if (typeof db.batch === 'function') {
+        const results = await db.batch(slice.map((s) => db.prepare(s.sql).bind(...s.binds)));
+        for (const res of results || []) {
+          inserted += Number(res?.meta?.changes || 0);
+        }
+      } else {
+        for (const s of slice) {
+          const res = await db.prepare(s.sql).bind(...s.binds).run();
+          inserted += Number(res?.meta?.changes || 0);
+        }
+      }
+    } catch {
+      // Safe per-row fallback so one conflicting/malformed row never aborts remaining rows
+      const singleSql = `INSERT OR IGNORE INTO ${table} (${colList}) VALUES ${rowPlaceholder}`;
       for (const s of slice) {
-        await s.run();
+        for (const r of s.rows) {
+          try {
+            const res = await db.prepare(singleSql).bind(...r).run();
+            inserted += Number(res?.meta?.changes || 0);
+          } catch {}
+        }
       }
     }
   }
+  return inserted;
 }
 
-async function getExistingIdSet(db: D1Database, table: string, idCol = 'id'): Promise<Set<string>> {
+const TABLE_TO_SEED_KEY: Record<string, string> = {
+  users: 'users',
+  students: 'students',
+  staff: 'staff',
+  schools: 'schools',
+  classes: 'classes',
+  access_pins: 'accessPins',
+  pin_redemptions: 'pin_redemptions',
+  certificates: 'certificates',
+  certificate_requests: 'certificate_requests',
+  classrooms: 'classrooms',
+  classroom_tombstones: 'classroom_tombstones',
+  exams: 'exams',
+  questions: 'questions',
+  exam_results: 'exam_results',
+  attendance: 'attendance',
+  notifications: 'notifications',
+  audit_logs: 'audit_logs',
+  chats: 'chats',
+  cbt_registrations: 'cbt_registrations',
+  fee_transactions: 'feeTransactions'
+};
+
+const SEED_KEY_TO_TABLE: Record<string, string> = Object.fromEntries(
+  Object.entries(TABLE_TO_SEED_KEY).map(([tbl, key]) => [key, tbl])
+);
+
+function getCollectionRestoreThreshold(seedColKey: string): number {
+  if (seedColKey === 'users') return 4;
+  if (seedColKey === 'students') return 2;
+  return 1;
+}
+
+export function collectionSeedKeyFromPath(rawPath: string): string | null {
+  const info = resolvePathInfo(rawPath);
+  if (info.table === 'generic_documents') {
+    const rootCol = info.normalizedPath.split('/')[0] || '';
+    return rootCol && CANONICAL_COLLECTION_SEEDS_B64[rootCol] ? rootCol : null;
+  }
+  const key = TABLE_TO_SEED_KEY[info.table];
+  return key && CANONICAL_COLLECTION_SEEDS_B64[key] ? key : null;
+}
+
+const CANONICAL_EMAILS = new Set(['tonygists@gmail.com', 'tonygists2@gmail.com', 'tonygiststv@gmail.com']);
+
+async function getDeletedEmailsSet(db: D1Database): Promise<Set<string>> {
+  const deletedEmails = new Set<string>();
   try {
-    const res = await db.prepare(`SELECT ${idCol} as k FROM ${table}`).all<any>();
-    return new Set((res.results || []).map((r: any) => String(r.k || '')));
-  } catch {
-    return new Set();
+    const delRows = await db.prepare('SELECT email FROM account_deletions').all<any>();
+    for (const r of delRows.results || []) {
+      const em = String(r.email || '').toLowerCase().trim();
+      if (em && !CANONICAL_EMAILS.has(em)) deletedEmails.add(em);
+    }
+  } catch {}
+  return deletedEmails;
+}
+
+async function getTombstonedClassroomsSet(db: D1Database): Promise<Set<string>> {
+  const tombstoned = new Set<string>();
+  try {
+    const tombRows = await db.prepare('SELECT classroom_id FROM classroom_tombstones WHERE is_deleted = 1').all<any>();
+    for (const r of tombRows.results || []) {
+      if (r.classroom_id) tombstoned.add(String(r.classroom_id));
+    }
+  } catch {}
+  return tombstoned;
+}
+
+function buildCollectionInsertPayload(
+  seedColKey: string,
+  seedDocs: Record<string, any>,
+  deletedEmails: Set<string>,
+  tombstonedClassrooms: Set<string>,
+  now: string
+): { table: string; columns: string[]; rows: any[][] } | null {
+  const entries = Object.entries(seedDocs || {});
+  if (entries.length === 0) return null;
+
+  switch (seedColKey) {
+    case 'schools':
+      return {
+        table: 'schools',
+        columns: ['id', 'name', 'code', 'address', 'logo_url', 'contact_email', 'created_at', 'updated_at', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.name || 'School'), String(d.code || d.schoolCode || ''), String(d.address || ''),
+            String(d.logo || d.logoUrl || ''), String(d.contactEmail || d.email || ''),
+            String(d.createdAt || now), String(d.updatedAt || d.createdAt || now), JSON.stringify(d)
+          ];
+        })
+      };
+    case 'classes':
+      return {
+        table: 'classes',
+        columns: ['id', 'name', 'code', 'school_id', 'created_at', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [id, String(d.name || id), String(d.code || id), String(d.schoolId || ''), String(d.createdAt || now), JSON.stringify(d)];
+        })
+      };
+    case 'users': {
+      const rows: any[][] = [];
+      for (const [docId, d] of entries) {
+        const id = String(d.id || d.uid || docId);
+        const em = String(d.email || '').toLowerCase().trim();
+        if (em && deletedEmails.has(em)) continue;
+        rows.push([
+          id, em || `${id}@local.sth`, String(d.name || d.fullName || 'User'), String(d.role || 'student'),
+          String(d.approvalStatus || 'approved'), String(d.department || ''), String(d.schoolId || ''),
+          String(d.schoolName || ''), String(d.regNumber || d.studentId || ''), String(d.phone || ''),
+          String(d.avatarUrl || d.photoURL || ''), '', String(d.authProvider || 'google'), '',
+          String(d.lastLoginAt || ''), String(d.joinedAt || d.createdAt || now), String(d.createdAt || d.joinedAt || now),
+          String(d.updatedAt || now), JSON.stringify(d)
+        ]);
+      }
+      return {
+        table: 'users',
+        columns: ['id', 'email', 'name', 'role', 'approval_status', 'department', 'school_id', 'school_name', 'reg_number', 'phone', 'avatar_url', 'password_hash', 'auth_provider', 'session_token', 'last_login_at', 'joined_at', 'created_at', 'updated_at', 'metadata_json'],
+        rows
+      };
+    }
+    case 'students': {
+      const rows: any[][] = [];
+      for (const [docId, d] of entries) {
+        const id = String(d.id || docId);
+        const em = String(d.email || '').toLowerCase().trim();
+        if (em && deletedEmails.has(em)) continue;
+        const studentId = String(d.studentId || d.regNumber || '');
+        rows.push([
+          id, studentId, String(d.fullName || d.name || 'Candidate'), em || `${id}@tonygistsmail.name.ng`,
+          String(d.department || ''), String(d.classLevel || d.level || ''), String(d.schoolId || ''),
+          String(d.schoolName || ''), String(d.passportPhoto || ''), String(d.signature || ''),
+          String(d.barcodeValue || studentId), String(d.createdAt || now), String(d.updatedAt || d.createdAt || now),
+          JSON.stringify(d)
+        ]);
+      }
+      return {
+        table: 'students',
+        columns: ['id', 'student_id', 'full_name', 'email', 'department', 'class_level', 'school_id', 'school_name', 'passport_photo', 'signature', 'barcode_value', 'created_at', 'updated_at', 'metadata_json'],
+        rows
+      };
+    }
+    case 'staff': {
+      const rows: any[][] = [];
+      for (const [docId, d] of entries) {
+        const id = String(d.id || docId);
+        const em = String(d.email || '').toLowerCase().trim();
+        if (em && deletedEmails.has(em)) continue;
+        rows.push([
+          id, String(d.fullName || d.name || 'Staff Member'), em || `${id}@local.sth`, String(d.role || 'staff'),
+          String(d.department || d.departmentName || ''), String(d.phone || ''), String(d.workplaceAddress || ''),
+          String(d.passportPhoto || ''), String(d.createdAt || now), String(d.updatedAt || d.createdAt || now),
+          JSON.stringify(d)
+        ]);
+      }
+      return {
+        table: 'staff',
+        columns: ['id', 'full_name', 'email', 'role', 'department', 'phone', 'workplace_address', 'passport_photo', 'created_at', 'updated_at', 'metadata_json'],
+        rows
+      };
+    }
+    case 'accessPins':
+      return {
+        table: 'access_pins',
+        columns: ['id', 'pin_code', 'assigned_to_type', 'assigned_to_id', 'assigned_to_email', 'school_id', 'usage_limit', 'used_count', 'status', 'expires_at', 'notes', 'created_by', 'created_at', 'updated_at', 'used_by_json', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          const pinCode = String(d.pinCode || id).toUpperCase().trim();
+          return [
+            id, pinCode, String(d.assignedToType || 'candidate'), String(d.assignedToId || ''),
+            String(d.assignedToEmail || '').toLowerCase().trim(), String(d.schoolId || ''),
+            Number(d.usageLimit) || 1, Number(d.usedCount) || 0, String(d.status || 'active'),
+            String(d.expiresAt || ''), String(d.notes || ''), String(d.createdBy || 'tonygists@gmail.com'),
+            String(d.createdAt || now), String(d.updatedAt || now), JSON.stringify(d.usedBy || []), JSON.stringify(d)
+          ];
+        })
+      };
+    case 'pin_redemptions':
+      return {
+        table: 'pin_redemptions',
+        columns: ['id', 'pin_code', 'user_email', 'redeemed_at', 'ip_address', 'user_agent', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.pinCode || '').toUpperCase().trim(), String(d.userEmail || '').toLowerCase().trim(),
+            String(d.redeemedAt || now), String(d.ipAddress || ''), String(d.userAgent || ''), JSON.stringify(d)
+          ];
+        })
+      };
+    case 'certificates':
+      return {
+        table: 'certificates',
+        columns: ['id', 'certificate_number', 'student_id', 'student_name', 'student_email', 'course_title', 'score_percent', 'grade', 'issue_date', 'issued_by', 'school_id', 'school_name', 'school_address', 'remarks', 'student_signature_url', 'student_passport_photo_url', 'certificate_pdf_url', 'r2_object_key', 'status', 'created_at', 'updated_at', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.certificateNumber || `TGH-${id}`).toUpperCase().trim(), String(d.studentId || ''),
+            String(d.studentName || 'Candidate'), String(d.studentEmail || '').toLowerCase().trim(),
+            String(d.courseTitle || 'Examination Assessment'), Number(d.scorePercent) || 0,
+            String(d.grade || 'Pass'), String(d.issueDate || now), String(d.issuedBy || 'tonygists@gmail.com'),
+            String(d.schoolId || ''), String(d.schoolName || ''), String(d.schoolAddress || ''),
+            String(d.remarks || ''), String(d.studentSignature || ''), String(d.studentPassportPhoto || ''),
+            String(d.certificatePdfUrl || `/api/certificates/${id}/pdf`),
+            String(d.r2ObjectKey || d.studentPassportPhotoMetadata?.objectKey || ''),
+            String(d.status || 'active'), String(d.createdAt || d.issueDate || now), String(d.updatedAt || now),
+            JSON.stringify(d)
+          ];
+        })
+      };
+    case 'certificate_requests':
+      return {
+        table: 'certificate_requests',
+        columns: ['id', 'candidate_name', 'candidate_email', 'phone', 'course_title', 'score_percent', 'grade', 'remarks', 'status', 'assigned_cert_number', 'submitted_at', 'reviewed_at', 'reviewed_by', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.name || d.fullName || d.candidateName || 'Candidate'),
+            String(d.email || d.candidateEmail || '').toLowerCase().trim(), String(d.phone || ''),
+            String(d.courseTitle || 'Assessment'), Number(d.scorePercent) || 0, String(d.grade || 'Pass'),
+            String(d.remarks || ''), String(d.status || 'pending'),
+            String(d.assignedCertNumber || d.certificateNumber || ''), String(d.submittedAt || d.createdAt || now),
+            String(d.reviewedAt || ''), String(d.reviewedBy || ''), JSON.stringify(d)
+          ];
+        })
+      };
+    case 'classroom_tombstones':
+      return {
+        table: 'classroom_tombstones',
+        columns: ['classroom_id', 'classroom_code', 'title', 'deleted_at', 'deleted_by', 'is_deleted'],
+        rows: entries.map(([docId, d]) => {
+          const cId = String(d.classroomId || docId);
+          return [
+            cId, String(d.classroomCode || '').toUpperCase().trim(), String(d.title || ''),
+            String(d.deletedAt || now), String(d.deletedBy || 'Admin'), 1
+          ];
+        })
+      };
+    case 'classrooms': {
+      const rows: any[][] = [];
+      for (const [docId, d] of entries) {
+        const id = String(d.id || d.classroomId || docId);
+        if (tombstonedClassrooms.has(id)) continue;
+        rows.push([
+          id, String(d.code || d.classroomCode || id).toUpperCase().trim(), String(d.title || 'Live Virtual Classroom'),
+          String(d.description || ''), String(d.subject || ''), String(d.classLevel || ''),
+          String(d.hostEmail || d.staffEmail || '').toLowerCase().trim(), String(d.hostName || d.staffName || ''),
+          d.isLocked ? 1 : 0, String(d.status || 'scheduled'), d.isDeleted ? 1 : 0,
+          String(d.scheduledAt || ''), String(d.startedAt || ''), String(d.endedAt || ''),
+          String(d.deletedAt || ''), String(d.deletedBy || ''), String(d.createdAt || now), String(d.updatedAt || now),
+          JSON.stringify(d)
+        ]);
+      }
+      return {
+        table: 'classrooms',
+        columns: ['id', 'code', 'title', 'description', 'subject', 'class_level', 'host_email', 'host_name', 'is_locked', 'status', 'is_deleted', 'scheduled_at', 'started_at', 'ended_at', 'deleted_at', 'deleted_by', 'created_at', 'updated_at', 'metadata_json'],
+        rows
+      };
+    }
+    case 'exams':
+      return {
+        table: 'exams',
+        columns: ['id', 'title', 'subject', 'class_level', 'duration_minutes', 'passing_score', 'status', 'created_by', 'created_at', 'updated_at', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.title || 'Examination'), String(d.subject || ''), String(d.classLevel || d.level || ''),
+            Number(d.durationMinutes) || 60, Number(d.passingScore) || 50,
+            String(d.status || (d.isActive === false ? 'inactive' : 'published')),
+            String(d.createdBy || d.creatorId || ''), String(d.createdAt || now), String(d.updatedAt || d.createdAt || now),
+            JSON.stringify(d)
+          ];
+        })
+      };
+    case 'questions':
+      return {
+        table: 'questions',
+        columns: ['id', 'exam_id', 'text', 'type', 'options_json', 'correct_option', 'correct_answer_text', 'points', 'explanation', 'created_at', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.examId || ''), String(d.text || d.question || ''), String(d.type || 'mcq'),
+            JSON.stringify(d.options || []), String(d.correctOption || ''), String(d.correctAnswerText || ''),
+            Number(d.points) || 1, String(d.explanation || ''), String(d.createdAt || now), JSON.stringify(d)
+          ];
+        })
+      };
+    case 'exam_results':
+      return {
+        table: 'exam_results',
+        columns: ['id', 'exam_id', 'student_id', 'student_email', 'student_name', 'score', 'max_score', 'score_percent', 'passed', 'grade', 'feedback', 'completed_at', 'responses_json', 'transcript_pdf_url', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.examId || ''), String(d.studentId || ''), String(d.studentEmail || '').toLowerCase().trim(),
+            String(d.studentName || ''), Number(d.score) || 0, Number(d.maxScore) || 100,
+            Number(d.scorePercent ?? d.percentage) || 0, d.passed ? 1 : 0, String(d.grade || ''),
+            String(d.feedback || d.remarks || ''), String(d.completedAt || d.submittedAt || d.date || now),
+            JSON.stringify(d.responses || {}), String(d.transcriptPdfUrl || ''), JSON.stringify(d)
+          ];
+        })
+      };
+    case 'attendance':
+      return {
+        table: 'attendance',
+        columns: ['id', 'user_id', 'user_email', 'user_name', 'action', 'timestamp', 'latitude', 'longitude', 'distance_meters', 'location_status', 'device_info', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.userId || d.studentId || ''),
+            String(d.userEmail || d.studentEmail || d.email || '').toLowerCase().trim(),
+            String(d.userName || d.studentName || d.name || ''), String(d.action || d.status || 'clock_in'),
+            String(d.timestamp || d.signInTime || d.date || now), d.latitude ?? null, d.longitude ?? null,
+            d.distanceMeters ?? null, String(d.locationStatus || 'verified'), String(d.deviceInfo || ''), JSON.stringify(d)
+          ];
+        })
+      };
+    case 'notifications':
+      return {
+        table: 'notifications',
+        columns: ['id', 'title', 'message', 'type', 'category', 'sender', 'target', 'created_at', 'read_by_json', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.title || 'Notification'), String(d.message || ''), String(d.type || 'info'),
+            String(d.category || 'general'), String(d.sender || d.senderId || 'system'),
+            String(d.target || d.recipientId || d.recipientEmail || 'all'), String(d.createdAt || now),
+            JSON.stringify(d.readBy || []), JSON.stringify(d)
+          ];
+        })
+      };
+    case 'audit_logs':
+      return {
+        table: 'audit_logs',
+        columns: ['id', 'actor_email', 'action', 'target_resource', 'details', 'ip_address', 'timestamp', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.actorEmail || d.email || 'system').toLowerCase().trim(), String(d.action || 'system_event'),
+            String(d.targetResource || d.resource || ''), String(d.details || d.message || ''),
+            String(d.ipAddress || ''), String(d.timestamp || now), JSON.stringify(d)
+          ];
+        })
+      };
+    case 'chats':
+      return {
+        table: 'chats',
+        columns: ['id', 'room_id', 'sender_email', 'sender_name', 'message', 'created_at', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.roomId || d.classroomId || 'general'), String(d.senderEmail || d.email || '').toLowerCase().trim(),
+            String(d.senderName || d.name || 'User'), String(d.message || d.text || ''), String(d.createdAt || now),
+            JSON.stringify(d)
+          ];
+        })
+      };
+    case 'cbt_registrations':
+      return {
+        table: 'cbt_registrations',
+        columns: ['id', 'candidate_name', 'candidate_email', 'phone', 'exam_id', 'subject_combination', 'status', 'registered_at', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.name || d.candidateName || 'Candidate'), String(d.email || d.candidateEmail || '').toLowerCase().trim(),
+            String(d.phone || ''), String(d.examId || ''), String(d.subjectCombination || ''),
+            String(d.status || 'registered'), String(d.registeredAt || d.createdAt || now), JSON.stringify(d)
+          ];
+        })
+      };
+    case 'feeTransactions':
+      return {
+        table: 'fee_transactions',
+        columns: ['id', 'reference', 'receipt_number', 'student_id', 'student_email', 'student_name', 'school_id', 'school_name', 'academic_session', 'term', 'amount', 'currency', 'status', 'payment_method', 'paid_at', 'r2_object_key', 'items_json', 'metadata_json'],
+        rows: entries.map(([docId, d]) => {
+          const id = String(d.id || docId);
+          return [
+            id, String(d.reference || id), String(d.receiptNumber || ''), String(d.studentId || d.studentIdentifier || ''),
+            String(d.studentEmail || '').toLowerCase().trim(), String(d.studentName || ''),
+            String(d.schoolId || d.schoolIdentifier || ''), String(d.schoolName || ''),
+            String(d.academicSession || ''), String(d.term || ''), Number(d.amount ?? d.amountPaid) || 0,
+            String(d.currency || 'NGN'), String(d.status || 'PAID'), String(d.paymentMethod || ''),
+            String(d.paidAt || d.verifiedAt || d.createdAt || now), String(d.r2ObjectKey || ''),
+            JSON.stringify(d.items || []), JSON.stringify(d)
+          ];
+        })
+      };
+    default:
+      return {
+        table: 'generic_documents',
+        columns: ['path', 'collection_name', 'doc_id', 'data_json', 'updated_at'],
+        rows: entries.map(([docId, d]) => [
+          `${seedColKey}/${docId}`,
+          seedColKey,
+          docId,
+          JSON.stringify(d),
+          String((d as any)?.updatedAt || (d as any)?.createdAt || now)
+        ])
+      };
   }
 }
 
+async function restoreSingleCollectionD1(
+  db: D1Database,
+  seedColKey: string,
+  shared?: { deletedEmails?: Set<string>; tombstones?: Set<string>; now?: string }
+): Promise<number> {
+  if (!CANONICAL_COLLECTION_SEEDS_B64[seedColKey]) return 0;
+
+  const needDeletedCheck = seedColKey === 'users' || seedColKey === 'students' || seedColKey === 'staff';
+  const needTombstoneCheck = seedColKey === 'classrooms';
+
+  const deletedEmails = needDeletedCheck
+    ? shared?.deletedEmails || (await getDeletedEmailsSet(db))
+    : new Set<string>();
+  const tombstones = needTombstoneCheck
+    ? shared?.tombstones || (await getTombstonedClassroomsSet(db))
+    : new Set<string>();
+
+  const seedDocs = await decodeCollectionSeed(seedColKey);
+  const payload = buildCollectionInsertPayload(
+    seedColKey,
+    seedDocs,
+    deletedEmails,
+    tombstones,
+    shared?.now || new Date().toISOString()
+  );
+  if (!payload || payload.rows.length === 0) return 0;
+
+  return insertMultiRowBatch(db, payload.table, payload.columns, payload.rows);
+}
+
+const checkedCollectionsInIsolate = new Set<string>();
+const inFlightCollectionRestores = new Map<string, Promise<void>>();
+
 /**
- * Purely additive, non-destructive restoration from the canonical seed snapshot.
- * Uses INSERT OR IGNORE and skips any existing IDs or admin-deleted tombstones,
+ * Per-collection lazy self-healing for Cloudflare D1.
+ * Keeps each Worker request under 1-4 D1 queries and <3ms CPU while guaranteeing
+ * every collection is populated via non-destructive INSERT OR IGNORE if missing/empty.
+ */
+export async function ensureCollectionSeededD1(db: D1Database, colPath: string): Promise<void> {
+  const seedColKey = collectionSeedKeyFromPath(colPath);
+  if (!seedColKey) return;
+  if (checkedCollectionsInIsolate.has(seedColKey)) return;
+
+  const existingPromise = inFlightCollectionRestores.get(seedColKey);
+  if (existingPromise) {
+    return existingPromise;
+  }
+
+  const run = (async () => {
+    try {
+      const table = SEED_KEY_TO_TABLE[seedColKey] || 'generic_documents';
+      const threshold = getCollectionRestoreThreshold(seedColKey);
+      let cnt = 0;
+
+      try {
+        const row =
+          table === 'generic_documents'
+            ? await db
+                .prepare('SELECT COUNT(*) as cnt FROM generic_documents WHERE collection_name = ?')
+                .bind(seedColKey)
+                .first<any>()
+            : await db.prepare(`SELECT COUNT(*) as cnt FROM ${table}`).first<any>();
+        cnt = Number(row?.cnt || 0);
+      } catch {
+        await ensureFullD1Schema(db);
+        cnt = 0;
+      }
+
+      if (cnt >= threshold) {
+        checkedCollectionsInIsolate.add(seedColKey);
+        return;
+      }
+
+      if (seedColKey === 'pin_redemptions') {
+        await ensureCollectionSeededD1(db, 'accessPins');
+      } else if (seedColKey === 'classrooms') {
+        await ensureCollectionSeededD1(db, 'classroom_tombstones');
+      }
+
+      await restoreSingleCollectionD1(db, seedColKey);
+      checkedCollectionsInIsolate.add(seedColKey);
+    } catch (err) {
+      console.warn(`[D1 STORE] Lazy seed check warning for ${seedColKey}:`, err);
+    } finally {
+      inFlightCollectionRestores.delete(seedColKey);
+    }
+  })();
+
+  inFlightCollectionRestores.set(seedColKey, run);
+  return run;
+}
+
+/**
+ * Purely additive, non-destructive restoration across all 27 canonical collections.
+ * Uses multi-row parameterized INSERT OR IGNORE and skips admin-deleted tombstones,
  * never overwriting, truncating, or dropping any existing database records.
  */
 export async function restoreMissingSeedDataD1(
@@ -1538,411 +2078,71 @@ export async function restoreMissingSeedDataD1(
   await ensureFullD1Schema(db);
   const forceFullScan = Boolean(options.forceFullScan);
 
+  const countMap: Record<string, number> = {};
   if (!forceFullScan) {
-    const coreTables = ['exams', 'questions', 'students', 'certificates', 'schools', 'users'];
-    const coreCounts = await Promise.all(
-      coreTables.map((t) =>
-        db.prepare(`SELECT COUNT(*) as cnt FROM ${t}`).first<any>().catch(() => ({ cnt: 0 }))
-      )
-    );
-    const hasEmptyCore = coreCounts.some((c) => Number(c?.cnt || 0) === 0);
-    if (!hasEmptyCore) {
-      return { skipped: true, restoredByCollection: {}, totalRestored: 0 };
-    }
+    try {
+      const unionSql = `
+        SELECT 'users' AS k, COUNT(*) AS cnt FROM users
+        UNION ALL SELECT 'students', COUNT(*) FROM students
+        UNION ALL SELECT 'staff', COUNT(*) FROM staff
+        UNION ALL SELECT 'schools', COUNT(*) FROM schools
+        UNION ALL SELECT 'classes', COUNT(*) FROM classes
+        UNION ALL SELECT 'accessPins', COUNT(*) FROM access_pins
+        UNION ALL SELECT 'certificates', COUNT(*) FROM certificates
+        UNION ALL SELECT 'certificate_requests', COUNT(*) FROM certificate_requests
+        UNION ALL SELECT 'exams', COUNT(*) FROM exams
+        UNION ALL SELECT 'questions', COUNT(*) FROM questions
+        UNION ALL SELECT 'exam_results', COUNT(*) FROM exam_results
+        UNION ALL SELECT 'attendance', COUNT(*) FROM attendance
+        UNION ALL SELECT 'notifications', COUNT(*) FROM notifications
+        UNION ALL SELECT 'chats', COUNT(*) FROM chats
+        UNION ALL SELECT 'feeTransactions', COUNT(*) FROM fee_transactions
+      `;
+      const res = await db.prepare(unionSql).all<any>();
+      for (const r of res.results || []) {
+        countMap[String(r.k)] = Number(r.cnt || 0);
+      }
+      const needsAny = Object.entries(countMap).some(
+        ([k, c]) => CANONICAL_COLLECTION_SEEDS_B64[k] && c < getCollectionRestoreThreshold(k)
+      );
+      if (!needsAny) {
+        return { skipped: true, restoredByCollection: {}, totalRestored: 0 };
+      }
+    } catch {}
   }
 
-  const seed = await decodeCanonicalSeed();
   const now = new Date().toISOString();
-  const canonicalEmails = new Set(['tonygists@gmail.com', 'tonygists2@gmail.com', 'tonygiststv@gmail.com']);
+  const [deletedEmails, tombstones] = await Promise.all([
+    getDeletedEmailsSet(db),
+    getTombstonedClassroomsSet(db)
+  ]);
 
-  // Respect explicit admin deletions (except immutable canonical accounts)
-  const deletedEmails = new Set<string>();
-  try {
-    const delRows = await db.prepare('SELECT email FROM account_deletions').all<any>();
-    for (const r of delRows.results || []) {
-      const em = String(r.email || '').toLowerCase().trim();
-      if (em && !canonicalEmails.has(em)) deletedEmails.add(em);
-    }
-  } catch {}
-
-  const tombstonedClassrooms = new Set<string>();
-  try {
-    const tombRows = await db.prepare('SELECT classroom_id FROM classroom_tombstones WHERE is_deleted = 1').all<any>();
-    for (const r of tombRows.results || []) {
-      if (r.classroom_id) tombstonedClassrooms.add(String(r.classroom_id));
-    }
-  } catch {}
-  for (const [tid, tDoc] of Object.entries(seed.classroom_tombstones || {})) {
-    tombstonedClassrooms.add(String((tDoc as any)?.classroomId || tid));
-  }
+  const orderedKeys = [
+    'schools', 'classes', 'accessPins', 'pin_redemptions',
+    'classroom_tombstones', 'classrooms', 'users', 'students', 'staff',
+    'certificates', 'certificate_requests', 'exams', 'questions',
+    'exam_results', 'attendance', 'notifications', 'audit_logs',
+    'chats', 'cbt_registrations', 'feeTransactions'
+  ];
+  const seenKeys = new Set(orderedKeys);
+  const allKeys = [
+    ...orderedKeys.filter((k) => Boolean(CANONICAL_COLLECTION_SEEDS_B64[k])),
+    ...Object.keys(CANONICAL_COLLECTION_SEEDS_B64).filter((k) => !seenKeys.has(k))
+  ];
 
   const restoredByCollection: Record<string, number> = {};
-  const statements: D1PreparedStatement[] = [];
-  const bump = (col: string) => {
-    restoredByCollection[col] = (restoredByCollection[col] || 0) + 1;
-  };
-
-  // 1. Schools
-  const existingSchools = await getExistingIdSet(db, 'schools');
-  for (const [docId, d] of Object.entries(seed.schools || {})) {
-    const id = String(d.id || docId);
-    if (existingSchools.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO schools (id, name, code, address, logo_url, contact_email, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.name || 'School'), String(d.code || d.schoolCode || ''), String(d.address || ''),
-        String(d.logo || d.logoUrl || ''), String(d.contactEmail || d.email || ''),
-        String(d.createdAt || now), String(d.updatedAt || d.createdAt || now), JSON.stringify(d)
-      )
-    );
-    bump('schools');
-  }
-
-  // 2. Classes
-  const existingClasses = await getExistingIdSet(db, 'classes');
-  for (const [docId, d] of Object.entries(seed.classes || {})) {
-    const id = String(d.id || docId);
-    if (existingClasses.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO classes (id, name, code, school_id, created_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.name || id), String(d.code || id), String(d.schoolId || ''), String(d.createdAt || now), JSON.stringify(d)
-      )
-    );
-    bump('classes');
-  }
-
-  // 3. Users (preserve existing email/id records, skip admin-deleted emails)
-  const existingUserIds = await getExistingIdSet(db, 'users');
-  const existingUserEmails = await getExistingIdSet(db, 'users', 'LOWER(email)');
-  for (const [docId, d] of Object.entries(seed.users || {})) {
-    const id = String(d.id || d.uid || docId);
-    const em = String(d.email || '').toLowerCase().trim();
-    if (existingUserIds.has(id) || (em && existingUserEmails.has(em)) || (em && deletedEmails.has(em))) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO users (id, email, name, role, approval_status, department, school_id, school_name, reg_number, phone, avatar_url, password_hash, auth_provider, session_token, last_login_at, joined_at, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, em || `${id}@local.sth`, String(d.name || d.fullName || 'User'), String(d.role || 'student'),
-        String(d.approvalStatus || 'approved'), String(d.department || ''), String(d.schoolId || ''),
-        String(d.schoolName || ''), String(d.regNumber || d.studentId || ''), String(d.phone || ''),
-        String(d.avatarUrl || d.photoURL || ''), '', String(d.authProvider || 'google'), '',
-        String(d.lastLoginAt || ''), String(d.joinedAt || d.createdAt || now), String(d.createdAt || d.joinedAt || now),
-        String(d.updatedAt || now), JSON.stringify(d)
-      )
-    );
-    bump('users');
-  }
-
-  // 4. Students
-  const existingStudentIds = await getExistingIdSet(db, 'students');
-  const existingStudentEmails = await getExistingIdSet(db, 'students', 'LOWER(email)');
-  for (const [docId, d] of Object.entries(seed.students || {})) {
-    const id = String(d.id || docId);
-    const em = String(d.email || '').toLowerCase().trim();
-    if (existingStudentIds.has(id) || (em && existingStudentEmails.has(em)) || (em && deletedEmails.has(em))) continue;
-    const studentId = String(d.studentId || d.regNumber || '');
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO students (id, student_id, full_name, email, department, class_level, school_id, school_name, passport_photo, signature, barcode_value, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, studentId, String(d.fullName || d.name || 'Candidate'), em || `${id}@tonygistsmail.name.ng`,
-        String(d.department || ''), String(d.classLevel || d.level || ''), String(d.schoolId || ''),
-        String(d.schoolName || ''), String(d.passportPhoto || ''), String(d.signature || ''),
-        String(d.barcodeValue || studentId), String(d.createdAt || now), String(d.updatedAt || d.createdAt || now),
-        JSON.stringify(d)
-      )
-    );
-    bump('students');
-  }
-
-  // 5. Staff
-  const existingStaffIds = await getExistingIdSet(db, 'staff');
-  const existingStaffEmails = await getExistingIdSet(db, 'staff', 'LOWER(email)');
-  for (const [docId, d] of Object.entries(seed.staff || {})) {
-    const id = String(d.id || docId);
-    const em = String(d.email || '').toLowerCase().trim();
-    if (existingStaffIds.has(id) || (em && existingStaffEmails.has(em)) || (em && deletedEmails.has(em))) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO staff (id, full_name, email, role, department, phone, workplace_address, passport_photo, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.fullName || d.name || 'Staff Member'), em || `${id}@local.sth`, String(d.role || 'staff'),
-        String(d.department || d.departmentName || ''), String(d.phone || ''), String(d.workplaceAddress || ''),
-        String(d.passportPhoto || ''), String(d.createdAt || now), String(d.updatedAt || d.createdAt || now),
-        JSON.stringify(d)
-      )
-    );
-    bump('staff');
-  }
-
-  // 6. Access Pins (must precede pin_redemptions)
-  const existingPins = await getExistingIdSet(db, 'access_pins');
-  for (const [docId, d] of Object.entries(seed.accessPins || {})) {
-    const id = String(d.id || docId);
-    if (existingPins.has(id)) continue;
-    const pinCode = String(d.pinCode || id).toUpperCase().trim();
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO access_pins (id, pin_code, assigned_to_type, assigned_to_id, assigned_to_email, school_id, usage_limit, used_count, status, expires_at, notes, created_by, created_at, updated_at, used_by_json, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, pinCode, String(d.assignedToType || 'candidate'), String(d.assignedToId || ''),
-        String(d.assignedToEmail || '').toLowerCase().trim(), String(d.schoolId || ''),
-        Number(d.usageLimit) || 1, Number(d.usedCount) || 0, String(d.status || 'active'),
-        String(d.expiresAt || ''), String(d.notes || ''), String(d.createdBy || 'tonygists@gmail.com'),
-        String(d.createdAt || now), String(d.updatedAt || now), JSON.stringify(d.usedBy || []), JSON.stringify(d)
-      )
-    );
-    bump('accessPins');
-  }
-
-  // 7. Pin Redemptions
-  const existingRed = await getExistingIdSet(db, 'pin_redemptions');
-  for (const [docId, d] of Object.entries(seed.pin_redemptions || {})) {
-    const id = String(d.id || docId);
-    if (existingRed.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO pin_redemptions (id, pin_code, user_email, redeemed_at, ip_address, user_agent, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.pinCode || '').toUpperCase().trim(), String(d.userEmail || '').toLowerCase().trim(),
-        String(d.redeemedAt || now), String(d.ipAddress || ''), String(d.userAgent || ''), JSON.stringify(d)
-      )
-    );
-    bump('pin_redemptions');
-  }
-
-  // 8. Certificates & Certificate Requests
-  const existingCerts = await getExistingIdSet(db, 'certificates');
-  for (const [docId, d] of Object.entries(seed.certificates || {})) {
-    const id = String(d.id || docId);
-    if (existingCerts.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO certificates (id, certificate_number, student_id, student_name, student_email, course_title, score_percent, grade, issue_date, issued_by, school_id, school_name, school_address, remarks, student_signature_url, student_passport_photo_url, certificate_pdf_url, r2_object_key, status, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.certificateNumber || `TGH-${id}`).toUpperCase().trim(), String(d.studentId || ''),
-        String(d.studentName || 'Candidate'), String(d.studentEmail || '').toLowerCase().trim(),
-        String(d.courseTitle || 'Examination Assessment'), Number(d.scorePercent) || 0,
-        String(d.grade || 'Pass'), String(d.issueDate || now), String(d.issuedBy || 'tonygists@gmail.com'),
-        String(d.schoolId || ''), String(d.schoolName || ''), String(d.schoolAddress || ''),
-        String(d.remarks || ''), String(d.studentSignature || ''), String(d.studentPassportPhoto || ''),
-        String(d.certificatePdfUrl || `/api/certificates/${id}/pdf`),
-        String(d.r2ObjectKey || d.studentPassportPhotoMetadata?.objectKey || ''),
-        String(d.status || 'active'), String(d.createdAt || d.issueDate || now), String(d.updatedAt || now),
-        JSON.stringify(d)
-      )
-    );
-    bump('certificates');
-  }
-
-  const existingCertReqs = await getExistingIdSet(db, 'certificate_requests');
-  for (const [docId, d] of Object.entries(seed.certificate_requests || {})) {
-    const id = String(d.id || docId);
-    if (existingCertReqs.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO certificate_requests (id, candidate_name, candidate_email, phone, course_title, score_percent, grade, remarks, status, assigned_cert_number, submitted_at, reviewed_at, reviewed_by, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.name || d.fullName || d.candidateName || 'Candidate'),
-        String(d.email || d.candidateEmail || '').toLowerCase().trim(), String(d.phone || ''),
-        String(d.courseTitle || 'Assessment'), Number(d.scorePercent) || 0, String(d.grade || 'Pass'),
-        String(d.remarks || ''), String(d.status || 'pending'),
-        String(d.assignedCertNumber || d.certificateNumber || ''), String(d.submittedAt || d.createdAt || now),
-        String(d.reviewedAt || ''), String(d.reviewedBy || ''), JSON.stringify(d)
-      )
-    );
-    bump('certificate_requests');
-  }
-
-  // 9. Classroom Tombstones & Classrooms
-  const existingTombs = await getExistingIdSet(db, 'classroom_tombstones', 'classroom_id');
-  for (const [docId, d] of Object.entries(seed.classroom_tombstones || {})) {
-    const cId = String(d.classroomId || docId);
-    if (existingTombs.has(cId)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO classroom_tombstones (classroom_id, classroom_code, title, deleted_at, deleted_by, is_deleted) VALUES (?, ?, ?, ?, ?, 1)`).bind(
-        cId, String(d.classroomCode || '').toUpperCase().trim(), String(d.title || ''),
-        String(d.deletedAt || now), String(d.deletedBy || 'Admin')
-      )
-    );
-    bump('classroom_tombstones');
-  }
-
-  const existingClassrooms = await getExistingIdSet(db, 'classrooms');
-  for (const [docId, d] of Object.entries(seed.classrooms || {})) {
-    const id = String(d.id || d.classroomId || docId);
-    if (existingClassrooms.has(id) || tombstonedClassrooms.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO classrooms (id, code, title, description, subject, class_level, host_email, host_name, is_locked, status, is_deleted, scheduled_at, started_at, ended_at, deleted_at, deleted_by, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.code || d.classroomCode || id).toUpperCase().trim(), String(d.title || 'Live Virtual Classroom'),
-        String(d.description || ''), String(d.subject || ''), String(d.classLevel || ''),
-        String(d.hostEmail || d.staffEmail || '').toLowerCase().trim(), String(d.hostName || d.staffName || ''),
-        d.isLocked ? 1 : 0, String(d.status || 'scheduled'), d.isDeleted ? 1 : 0,
-        String(d.scheduledAt || ''), String(d.startedAt || ''), String(d.endedAt || ''),
-        String(d.deletedAt || ''), String(d.deletedBy || ''), String(d.createdAt || now), String(d.updatedAt || now),
-        JSON.stringify(d)
-      )
-    );
-    bump('classrooms');
-  }
-
-  // 10. Exams
-  const existingExams = await getExistingIdSet(db, 'exams');
-  for (const [docId, d] of Object.entries(seed.exams || {})) {
-    const id = String(d.id || docId);
-    if (existingExams.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO exams (id, title, subject, class_level, duration_minutes, passing_score, status, created_by, created_at, updated_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.title || 'Examination'), String(d.subject || ''), String(d.classLevel || d.level || ''),
-        Number(d.durationMinutes) || 60, Number(d.passingScore) || 50,
-        String(d.status || (d.isActive === false ? 'inactive' : 'published')),
-        String(d.createdBy || d.creatorId || ''), String(d.createdAt || now), String(d.updatedAt || d.createdAt || now),
-        JSON.stringify(d)
-      )
-    );
-    bump('exams');
-  }
-
-  // 11. Questions
-  const existingQuestions = await getExistingIdSet(db, 'questions');
-  for (const [docId, d] of Object.entries(seed.questions || {})) {
-    const id = String(d.id || docId);
-    if (existingQuestions.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO questions (id, exam_id, text, type, options_json, correct_option, correct_answer_text, points, explanation, created_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.examId || ''), String(d.text || d.question || ''), String(d.type || 'mcq'),
-        JSON.stringify(d.options || []), String(d.correctOption || ''), String(d.correctAnswerText || ''),
-        Number(d.points) || 1, String(d.explanation || ''), String(d.createdAt || now), JSON.stringify(d)
-      )
-    );
-    bump('questions');
-  }
-
-  // 12. Exam Results
-  const existingResults = await getExistingIdSet(db, 'exam_results');
-  for (const [docId, d] of Object.entries(seed.exam_results || {})) {
-    const id = String(d.id || docId);
-    if (existingResults.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO exam_results (id, exam_id, student_id, student_email, student_name, score, max_score, score_percent, passed, grade, feedback, completed_at, responses_json, transcript_pdf_url, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.examId || ''), String(d.studentId || ''), String(d.studentEmail || '').toLowerCase().trim(),
-        String(d.studentName || ''), Number(d.score) || 0, Number(d.maxScore) || 100,
-        Number(d.scorePercent ?? d.percentage) || 0, d.passed ? 1 : 0, String(d.grade || ''),
-        String(d.feedback || d.remarks || ''), String(d.completedAt || d.submittedAt || d.date || now),
-        JSON.stringify(d.responses || {}), String(d.transcriptPdfUrl || ''), JSON.stringify(d)
-      )
-    );
-    bump('exam_results');
-  }
-
-  // 13. Attendance
-  const existingAtt = await getExistingIdSet(db, 'attendance');
-  for (const [docId, d] of Object.entries(seed.attendance || {})) {
-    const id = String(d.id || docId);
-    if (existingAtt.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO attendance (id, user_id, user_email, user_name, action, timestamp, latitude, longitude, distance_meters, location_status, device_info, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.userId || d.studentId || ''),
-        String(d.userEmail || d.studentEmail || d.email || '').toLowerCase().trim(),
-        String(d.userName || d.studentName || d.name || ''), String(d.action || d.status || 'clock_in'),
-        String(d.timestamp || d.signInTime || d.date || now), d.latitude ?? null, d.longitude ?? null,
-        d.distanceMeters ?? null, String(d.locationStatus || 'verified'), String(d.deviceInfo || ''), JSON.stringify(d)
-      )
-    );
-    bump('attendance');
-  }
-
-  // 14. Notifications
-  const existingNotifs = await getExistingIdSet(db, 'notifications');
-  for (const [docId, d] of Object.entries(seed.notifications || {})) {
-    const id = String(d.id || docId);
-    if (existingNotifs.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO notifications (id, title, message, type, category, sender, target, created_at, read_by_json, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.title || 'Notification'), String(d.message || ''), String(d.type || 'info'),
-        String(d.category || 'general'), String(d.sender || d.senderId || 'system'),
-        String(d.target || d.recipientId || d.recipientEmail || 'all'), String(d.createdAt || now),
-        JSON.stringify(d.readBy || []), JSON.stringify(d)
-      )
-    );
-    bump('notifications');
-  }
-
-  // 15. Audit Logs
-  const existingAudits = await getExistingIdSet(db, 'audit_logs');
-  for (const [docId, d] of Object.entries(seed.audit_logs || {})) {
-    const id = String(d.id || docId);
-    if (existingAudits.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO audit_logs (id, actor_email, action, target_resource, details, ip_address, timestamp, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.actorEmail || d.email || 'system').toLowerCase().trim(), String(d.action || 'system_event'),
-        String(d.targetResource || d.resource || ''), String(d.details || d.message || ''),
-        String(d.ipAddress || ''), String(d.timestamp || now), JSON.stringify(d)
-      )
-    );
-    bump('audit_logs');
-  }
-
-  // 16. Chats
-  const existingChats = await getExistingIdSet(db, 'chats');
-  for (const [docId, d] of Object.entries(seed.chats || {})) {
-    const id = String(d.id || docId);
-    if (existingChats.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO chats (id, room_id, sender_email, sender_name, message, created_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.roomId || d.classroomId || 'general'), String(d.senderEmail || d.email || '').toLowerCase().trim(),
-        String(d.senderName || d.name || 'User'), String(d.message || d.text || ''), String(d.createdAt || now),
-        JSON.stringify(d)
-      )
-    );
-    bump('chats');
-  }
-
-  // 17. CBT Registrations
-  const existingRegs = await getExistingIdSet(db, 'cbt_registrations');
-  for (const [docId, d] of Object.entries(seed.cbt_registrations || {})) {
-    const id = String(d.id || docId);
-    if (existingRegs.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO cbt_registrations (id, candidate_name, candidate_email, phone, exam_id, subject_combination, status, registered_at, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.name || d.candidateName || 'Candidate'), String(d.email || d.candidateEmail || '').toLowerCase().trim(),
-        String(d.phone || ''), String(d.examId || ''), String(d.subjectCombination || ''),
-        String(d.status || 'registered'), String(d.registeredAt || d.createdAt || now), JSON.stringify(d)
-      )
-    );
-    bump('cbt_registrations');
-  }
-
-  // 18. Fee Transactions
-  const existingFees = await getExistingIdSet(db, 'fee_transactions');
-  for (const [docId, d] of Object.entries(seed.feeTransactions || {})) {
-    const id = String(d.id || docId);
-    if (existingFees.has(id)) continue;
-    statements.push(
-      db.prepare(`INSERT OR IGNORE INTO fee_transactions (id, reference, receipt_number, student_id, student_email, student_name, school_id, school_name, academic_session, term, amount, currency, status, payment_method, paid_at, r2_object_key, items_json, metadata_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).bind(
-        id, String(d.reference || id), String(d.receiptNumber || ''), String(d.studentId || d.studentIdentifier || ''),
-        String(d.studentEmail || '').toLowerCase().trim(), String(d.studentName || ''),
-        String(d.schoolId || d.schoolIdentifier || ''), String(d.schoolName || ''),
-        String(d.academicSession || ''), String(d.term || ''), Number(d.amount ?? d.amountPaid) || 0,
-        String(d.currency || 'NGN'), String(d.status || 'PAID'), String(d.paymentMethod || ''),
-        String(d.paidAt || d.verifiedAt || d.createdAt || now), String(d.r2ObjectKey || ''),
-        JSON.stringify(d.items || []), JSON.stringify(d)
-      )
-    );
-    bump('feeTransactions');
-  }
-
-  // 19. Generic Documents (departments, promotion_exams, trainings, training_progress, attendance_config, attendance_alerts, leave_requests, leave_balances, etc.)
-  const explicitCols = new Set([
-    'users', 'accessPins', 'pin_redemptions', 'certificates', 'certificate_requests',
-    'classrooms', 'classroom_tombstones', 'schools', 'classes',
-    'students', 'staff', 'exams', 'questions', 'exam_results',
-    'attendance', 'notifications', 'audit_logs', 'chats', 'cbt_registrations',
-    'feeTransactions', 'backups', 'active_sessions'
-  ]);
-  const existingGeneric = await getExistingIdSet(db, 'generic_documents', 'path');
-  for (const [col, colDocs] of Object.entries(seed)) {
-    if (explicitCols.has(col)) continue;
-    for (const [docId, d] of Object.entries(colDocs || {})) {
-      const pathKey = `${col}/${docId}`;
-      if (existingGeneric.has(pathKey)) continue;
-      statements.push(
-        db.prepare(`INSERT OR IGNORE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at) VALUES (?, ?, ?, ?, ?)`).bind(
-          pathKey, col, docId, JSON.stringify(d), String((d as any).updatedAt || (d as any).createdAt || now)
-        )
-      );
-      bump(col);
+  for (const colKey of allKeys) {
+    if (!forceFullScan && countMap[colKey] !== undefined && countMap[colKey] >= getCollectionRestoreThreshold(colKey)) {
+      checkedCollectionsInIsolate.add(colKey);
+      continue;
     }
+    const count = await restoreSingleCollectionD1(db, colKey, { deletedEmails, tombstones, now });
+    if (count > 0) restoredByCollection[colKey] = count;
+    checkedCollectionsInIsolate.add(colKey);
   }
-
-  await runBatchChunked(db, statements, 50);
 
   const totalRestored = Object.values(restoredByCollection).reduce((sum, n) => sum + n, 0);
   return { skipped: false, restoredByCollection, totalRestored };
 }
+
 

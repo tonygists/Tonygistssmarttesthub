@@ -16,6 +16,7 @@ import {
   query, 
   where,
   runTransaction,
+  refreshAllSnapshotListeners,
   db,
   auth,
   handleFirestoreError, 
@@ -232,6 +233,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
   const [submissionsSearchQuery, setSubmissionsSearchQuery] = useState('');
   const [poolQuestions, setPoolQuestions] = useState<PoolQuestion[]>([]);
   const [loading, setLoading] = useState(true);
+  const [dbSyncWarning, setDbSyncWarning] = useState('');
 
   // School database states
   const [schools, setSchools] = useState<School[]>([]);
@@ -677,14 +679,20 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     
     // Set up snapshot listeners for live real-time feel
     console.log("Setting up snapshot listeners for Admin...");
-    
+    const reportListenerError = (colName: string, err: unknown) => {
+      console.warn(`[ADMIN SYNC] Listener warning for ${colName}:`, err);
+      setDbSyncWarning(`Database sync interrupted while loading ${colName}. Click Restore / Retry below to sync records.`);
+      setLoading(false);
+    };
+
     const unsubscribeExams = onSnapshot(collection(db, 'exams'), (snap) => {
       const examsList: Exam[] = [];
       snap.forEach((docSnap) => {
         examsList.push({ ...docSnap.data() as Exam, id: docSnap.id });
       });
       setExams(examsList);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'exams'));
+      if (examsList.length > 0) setDbSyncWarning('');
+    }, (err) => reportListenerError('exams', err));
 
     const unsubscribeUsers = onSnapshot(collection(db, 'users'), (snap) => {
       const rawStudentsList: CBTUser[] = [];
@@ -721,7 +729,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
 
       setStudents(studentsList);
       setAllAdmins(adminsList);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'users'));
+      if (studentsList.length > 0) setDbSyncWarning('');
+    }, (err) => reportListenerError('users', err));
 
     const unsubscribeAttendance = onSnapshot(collection(db, 'attendance'), (snap) => {
       const attList: AttendanceRecord[] = [];
@@ -729,7 +738,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         attList.push({ ...docSnap.data() as AttendanceRecord, id: docSnap.id });
       });
       setAttendance(attList);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'attendance'));
+    }, (err) => reportListenerError('attendance', err));
 
     const unsubscribeResults = onSnapshot(collection(db, 'exam_results'), (snap) => {
       const resList: ExamResult[] = [];
@@ -754,7 +763,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       }
       setResults(uniqueResults);
       setLoading(false);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'exam_results'));
+    }, (err) => reportListenerError('exam_results', err));
 
     const unsubscribePoolQuestions = onSnapshot(collection(db, 'questions'), (snap) => {
       const qList: PoolQuestion[] = [];
@@ -762,7 +771,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         qList.push({ ...docSnap.data() as PoolQuestion, id: docSnap.id });
       });
       setPoolQuestions(qList);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'questions'));
+    }, (err) => reportListenerError('questions', err));
 
     const unsubscribeStudentRecords = onSnapshot(collection(db, 'students'), (snap) => {
       const recordsList: Student[] = [];
@@ -770,7 +779,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         recordsList.push({ ...docSnap.data() as Student, id: docSnap.id });
       });
       setStudentRecords(recordsList);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'students'));
+    }, (err) => reportListenerError('students', err));
 
     const unsubscribeSchools = onSnapshot(collection(db, 'schools'), (snap) => {
       const schoolsList: any[] = [];
@@ -778,7 +787,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         schoolsList.push({ ...docSnap.data(), id: docSnap.id });
       });
       setSchools(schoolsList);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'schools'));
+    }, (err) => reportListenerError('schools', err));
 
     const unsubscribeClasses = onSnapshot(collection(db, 'classes'), (snap) => {
       const classList: any[] = [];
@@ -786,12 +795,12 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         classList.push({ id: docSnap.id, ...docSnap.data() });
       });
       setClasses(classList);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'classes'));
+    }, (err) => reportListenerError('classes', err));
 
     const checkAndSeedClasses = async () => {
       try {
         const qSnap = await getDocs(collection(db, 'classes'));
-        if (qSnap.empty) {
+        if (!qSnap._fromError && qSnap.empty) {
           const defaults = [
             { id: "JSS1", name: "Junior Secondary 1 (JSS1)", code: "JSS1" },
             { id: "JSS2", name: "Junior Secondary 2 (JSS2)", code: "JSS2" },
@@ -886,7 +895,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         pinsList.push({ ...docSnap.data(), id: docSnap.id });
       });
       setAccessPins(pinsList);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'accessPins'));
+    }, (err) => reportListenerError('accessPins', err));
 
     return () => {
       unsubscribeExams();
@@ -921,7 +930,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         questionsList.push({ ...docSnap.data() as Question, id: docSnap.id });
       });
       setExamQuestions(questionsList);
-    }, (err) => handleFirestoreError(err, OperationType.LIST, `exams/${selectedExamId}/questions`));
+    }, (err) => console.warn(`[ADMIN SYNC] Exam questions listener warning for ${selectedExamId}:`, err));
 
     return () => unsubscribeQuestions();
   }, [selectedExamId]);
@@ -1806,6 +1815,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       setRestoreMsg(
         `Database verified & restored (${restoredTotal} missing records added). Active totals: ${counts.exams ?? 0} Exams, ${counts.questions ?? 0} Questions, ${counts.students ?? 0} Students, ${counts.certificates ?? 0} Certificates.`
       );
+      setDbSyncWarning('');
+      refreshAllSnapshotListeners();
       setSuperAdminMsg(`Platform data restoration finished (${restoredTotal} missing records restored).`);
       setTimeout(() => setSuperAdminMsg(''), 6000);
     } catch (err: any) {
@@ -4704,6 +4715,49 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
                   <h1 className="text-2xl font-bold font-sans text-neutral-900">Welcome back, {adminUser.name}</h1>
                   <p className="text-neutral-500 mt-1">Here is a quick snapshot of the computer-based testing metrics today.</p>
                 </div>
+
+                {!loading && (exams.length === 0 || visibleStudents.length === 0 || dbSyncWarning || restoreMsg || restoreError) && (
+                  <div className={`p-4 rounded-2xl border shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${
+                    restoreMsg && !dbSyncWarning && exams.length > 0
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-amber-50 border-amber-300 text-amber-950'
+                  }`}>
+                    <div className="flex items-start gap-3">
+                      <Database className="w-5 h-5 mt-0.5 shrink-0 text-amber-700" />
+                      <div>
+                        <p className="font-semibold text-sm">
+                          {dbSyncWarning
+                            ? dbSyncWarning
+                            : restoreMsg
+                            ? restoreMsg
+                            : 'Platform database records are not yet reflected in this dashboard view.'}
+                        </p>
+                        {restoreError && (
+                          <p className="text-xs text-rose-700 mt-1 font-medium">{restoreError}</p>
+                        )}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => refreshAllSnapshotListeners()}
+                        className="px-3 py-2 rounded-lg text-xs font-semibold border border-amber-300 bg-white text-amber-900 hover:bg-amber-100 transition inline-flex items-center gap-1.5"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Retry Sync
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isRestoring}
+                        onClick={handleRestoreCanonicalDatabase}
+                        className="px-3.5 py-2 rounded-lg text-xs font-semibold bg-neutral-900 text-white hover:bg-neutral-800 disabled:opacity-60 transition inline-flex items-center gap-1.5"
+                      >
+                        <Database className="w-3.5 h-3.5" />
+                        {isRestoring ? 'Restoring Records...' : 'Restore All Platform Records Now'}
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 {/* Scorecards */}
                 <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">

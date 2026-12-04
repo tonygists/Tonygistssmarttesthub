@@ -15,6 +15,7 @@ import {
   D1Database,
   ensureSupportTables,
   ensureFullD1Schema,
+  ensureCollectionSeededD1,
   restoreMissingSeedDataD1,
   getDocD1,
   queryCollectionD1,
@@ -22,20 +23,38 @@ import {
   deleteDocD1
 } from './d1-store';
 
-let seedRestorePromise: Promise<void> | null = null;
-async function ensureSeedRestoredOnce(db: D1Database): Promise<void> {
-  if (!seedRestorePromise) {
-    seedRestorePromise = (async () => {
-      try {
-        await ensureFullD1Schema(db);
-        await restoreMissingSeedDataD1(db, { forceFullScan: false });
-      } catch (err) {
-        console.warn('[WORKER SEED] Auto-restore check warning:', err);
-        seedRestorePromise = null;
-      }
-    })();
+async function getCoreTableCountsD1(db: D1Database, includeExtended = false): Promise<Record<string, number>> {
+  const counts: Record<string, number> = {};
+  try {
+    const baseSql = `
+      SELECT 'users' AS k, COUNT(*) AS cnt FROM users
+      UNION ALL SELECT 'students', COUNT(*) FROM students
+      UNION ALL SELECT 'staff', COUNT(*) FROM staff
+      UNION ALL SELECT 'schools', COUNT(*) FROM schools
+      UNION ALL SELECT 'classes', COUNT(*) FROM classes
+      UNION ALL SELECT 'access_pins', COUNT(*) FROM access_pins
+      UNION ALL SELECT 'certificates', COUNT(*) FROM certificates
+      UNION ALL SELECT 'exams', COUNT(*) FROM exams
+      UNION ALL SELECT 'questions', COUNT(*) FROM questions
+      UNION ALL SELECT 'exam_results', COUNT(*) FROM exam_results
+      UNION ALL SELECT 'notifications', COUNT(*) FROM notifications
+    `;
+    const fullSql = includeExtended
+      ? `${baseSql}
+        UNION ALL SELECT 'attendance', COUNT(*) FROM attendance
+        UNION ALL SELECT 'chats', COUNT(*) FROM chats
+        UNION ALL SELECT 'fee_transactions', COUNT(*) FROM fee_transactions`
+      : baseSql;
+
+    const res = await db.prepare(fullSql).all<any>();
+    for (const r of res.results || []) {
+      counts[String(r.k)] = Number(r.cnt || 0);
+    }
+  } catch {
+    // Fallback if a table has not been initialized yet
+    await ensureFullD1Schema(db);
   }
-  await seedRestorePromise;
+  return counts;
 }
 
 export type R2Bucket = any;
@@ -279,11 +298,12 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
 
 function stripSensitiveFields(colPath: string, doc: any, isAdmin: boolean): any {
   if (!doc || typeof doc !== 'object') return doc;
+  const shouldStripPin = !isAdmin && (colPath.startsWith('students') || colPath.startsWith('users')) && 'pin' in doc;
+  const hasPasswordHash = 'passwordHash' in doc;
+  if (!shouldStripPin && !hasPasswordHash) return doc;
   const copy = { ...doc };
-  delete copy.passwordHash;
-  if (!isAdmin && (colPath.startsWith('students') || colPath.startsWith('users'))) {
-    delete copy.pin;
-  }
+  if (hasPasswordHash) delete copy.passwordHash;
+  if (shouldStripPin) delete copy.pin;
   return copy;
 }
 
@@ -610,20 +630,6 @@ export default {
         return raw;
       };
 
-      // Non-destructive, one-time per-isolate D1 seed check for database-backed API routes
-      if (
-        url.pathname === '/api/cloudflare/status' ||
-        url.pathname.startsWith('/api/auth/') ||
-        url.pathname.startsWith('/api/db/') ||
-        url.pathname.startsWith('/api/certificates') ||
-        url.pathname.startsWith('/api/pins') ||
-        url.pathname.startsWith('/api/school-fees/') ||
-        url.pathname.startsWith('/api/admin/') ||
-        url.pathname.startsWith('/api/classrooms')
-      ) {
-        await ensureSeedRestoredOnce(env.DB);
-      }
-
       // -------------------------------------------------------------
       // ROUTE: Health & Cloudflare Infrastructure Status
       // -------------------------------------------------------------
@@ -641,19 +647,8 @@ export default {
       }
 
       if (url.pathname === '/api/cloudflare/status') {
-        const counts: Record<string, number> = {};
-        const tables = [
-          'users', 'students', 'staff', 'schools', 'classes', 'access_pins',
-          'certificates', 'exams', 'questions', 'exam_results', 'notifications'
-        ];
-        for (const t of tables) {
-          try {
-            const row = await env.DB.prepare(`SELECT COUNT(*) as cnt FROM ${t}`).first<any>();
-            counts[t] = Number(row?.cnt || 0);
-          } catch {
-            counts[t] = 0;
-          }
-        }
+        await restoreMissingSeedDataD1(env.DB, { forceFullScan: false });
+        const counts = await getCoreTableCountsD1(env.DB, false);
         return jsonResponse(request, {
           success: true,
           platform: 'Cloudflare Workers + D1 + R2',
@@ -689,6 +684,11 @@ export default {
           return jsonResponse(request, { success: false, error: 'uid or email is required' }, 400);
         }
 
+        await Promise.all([
+          ensureCollectionSeededD1(env.DB, 'users'),
+          ensureCollectionSeededD1(env.DB, 'students'),
+          ensureCollectionSeededD1(env.DB, 'staff')
+        ]);
         const result = await resolveCanonicalAccountD1(env.DB, { uid, email, displayName });
         return jsonResponse(request, { success: true, ...result });
       }
@@ -703,6 +703,11 @@ export default {
           return jsonResponse(request, { success: false, error: 'uid or email required' }, 400);
         }
 
+        await Promise.all([
+          ensureCollectionSeededD1(env.DB, 'users'),
+          ensureCollectionSeededD1(env.DB, 'students'),
+          ensureCollectionSeededD1(env.DB, 'staff')
+        ]);
         const result = await resolveCanonicalAccountD1(env.DB, { uid, email });
         return jsonResponse(request, { success: true, ...result });
       }
@@ -918,19 +923,7 @@ export default {
           if (em) await resolveCanonicalAccountD1(env.DB, { uid: stu.id, email: em, displayName: stu.fullName });
         }
 
-        const tableCounts: Record<string, number> = {};
-        const countTables = [
-          'exams', 'questions', 'students', 'certificates', 'schools', 'staff', 'users',
-          'exam_results', 'attendance', 'access_pins', 'classes', 'notifications', 'chats', 'fee_transactions'
-        ];
-        for (const t of countTables) {
-          try {
-            const row = await env.DB.prepare(`SELECT COUNT(*) as cnt FROM ${t}`).first<any>();
-            tableCounts[t] = Number(row?.cnt || 0);
-          } catch {
-            tableCounts[t] = 0;
-          }
-        }
+        const tableCounts = await getCoreTableCountsD1(env.DB, true);
 
         return jsonResponse(request, {
           success: true,
@@ -1080,6 +1073,7 @@ export default {
           return jsonResponse(request, { success: false, error: 'Please enter your Access PIN.' }, 400);
         }
 
+        await ensureCollectionSeededD1(env.DB, 'accessPins');
         const pinRecord = await env.DB.prepare('SELECT * FROM access_pins WHERE pin_code = ?').bind(rawPin).first<any>();
         if (!pinRecord) {
           return jsonResponse(request, { success: false, error: 'Invalid or expired access PIN.' }, 404);
@@ -1162,6 +1156,7 @@ export default {
       }
 
       if (request.method === 'GET' && url.pathname === '/api/pins') {
+        await ensureCollectionSeededD1(env.DB, 'accessPins');
         const search = url.searchParams.get('q') || '';
         const status = url.searchParams.get('status');
         const limit = parseInt(url.searchParams.get('limit') || '100', 10);
@@ -1212,6 +1207,7 @@ export default {
       // -------------------------------------------------------------
 
       if (request.method === 'GET' && url.pathname === '/api/certificates') {
+        await ensureCollectionSeededD1(env.DB, 'certificates');
         const queryStr = url.searchParams.get('q') || '';
         let sql = 'SELECT * FROM certificates WHERE 1=1';
         const params: any[] = [];
@@ -1226,6 +1222,7 @@ export default {
       }
 
       if (request.method === 'GET' && url.pathname.startsWith('/api/certificates/')) {
+        await ensureCollectionSeededD1(env.DB, 'certificates');
         const key = decodeURIComponent(url.pathname.replace('/api/certificates/', '')).trim();
         if (key.endsWith('/pdf')) {
           const certId = key.replace('/pdf', '');
@@ -1260,6 +1257,8 @@ export default {
       // -------------------------------------------------------------
 
       if (request.method === 'GET' && url.pathname === '/api/classrooms') {
+        await ensureCollectionSeededD1(env.DB, 'classroom_tombstones');
+        await ensureCollectionSeededD1(env.DB, 'classrooms');
         const list = await env.DB.prepare('SELECT * FROM classrooms WHERE is_deleted = 0 ORDER BY created_at DESC').all();
         return jsonResponse(request, { success: true, classrooms: list.results });
       }
@@ -1274,6 +1273,9 @@ export default {
           const doId = env.CLASSROOM_ROOM.idFromName(roomId);
           return env.CLASSROOM_ROOM.get(doId).fetch(request);
         }
+
+        await ensureCollectionSeededD1(env.DB, 'classroom_tombstones');
+        await ensureCollectionSeededD1(env.DB, 'classrooms');
 
         const tomb = await env.DB.prepare('SELECT * FROM classroom_tombstones WHERE classroom_id = ? OR classroom_code = ?')
           .bind(idOrCode, idOrCode.toUpperCase())

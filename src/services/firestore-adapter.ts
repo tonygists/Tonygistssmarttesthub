@@ -143,11 +143,13 @@ class QuerySnapshot {
   docs: DocumentSnapshot[];
   empty: boolean;
   size: number;
+  _fromError?: boolean;
 
-  constructor(docs: DocumentSnapshot[]) {
+  constructor(docs: DocumentSnapshot[], fromError = false) {
     this.docs = docs;
     this.empty = docs.length === 0;
     this.size = docs.length;
+    this._fromError = fromError;
   }
 
   forEach(callback: (doc: DocumentSnapshot) => void) {
@@ -199,10 +201,10 @@ export async function getDocs(queryOrColRef: any) {
       const id = d.id || d.uid || d.classroomId || d.examId || '';
       return new DocumentSnapshot(id, doc(null, `${path}/${id}`), d, false);
     });
-    return new QuerySnapshot(docs);
+    return new QuerySnapshot(docs, false);
   } catch (err) {
     console.error('getDocs error:', err);
-    return new QuerySnapshot([]);
+    return new QuerySnapshot([], true);
   }
 }
 
@@ -361,6 +363,12 @@ function triggerSnapshotListeners(path: string) {
   }
 }
 
+export function refreshAllSnapshotListeners() {
+  snapshotListeners.forEach((listeners) => {
+    listeners.forEach((cb) => cb());
+  });
+}
+
 export function onSnapshot(queryOrDocRef: any, onNext: any, onError?: any): any {
   const path = queryOrDocRef.path;
   const isDoc = queryOrDocRef.type === 'doc';
@@ -376,6 +384,10 @@ export function onSnapshot(queryOrDocRef: any, onNext: any, onError?: any): any 
         onNext(snap);
       } else {
         const snap = await getDocs(queryOrDocRef);
+        if (snap._fromError) {
+          if (onError) onError(new Error(`Transient database error fetching ${path} snapshot`));
+          return;
+        }
         onNext(snap);
       }
     } catch (err) {
