@@ -1,0 +1,8 @@
+{
+  "firestore": [
+    {
+      "database": "ai-studio-tonygistssmartte-bf0106b2-f427-4750-82ec-28adc7be01fd",
+      "rules": "firestore.rules"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "TonyGists Smart Test Hub",
+  "description": "TonyGists Smart Test Hub (STH) is an online examination, CBT and assessment platform for schools, students and staff. Create, manage and take secure online tests, examinations and assessments.",
+  "requestFramePermissions": [
+    "camera",
+    "microphone",
+    "geolocation"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
