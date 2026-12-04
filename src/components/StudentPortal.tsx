@@ -2147,51 +2147,47 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       const entityKey = studStudentId.trim() || studentUser.uid;
 
       if (studPassportPhoto && studPassportPhoto.startsWith('data:')) {
-        try {
-          const r2Res = await uploadToR2({
-            base64Data: studPassportPhoto,
-            fileName: 'passport_photo.jpg',
-            category: 'students',
-            entityId: entityKey,
-            subfolder: 'profile'
-          });
-          finalPassportPhoto = r2Res.downloadUrl;
-          passportPhotoMeta = {
-            storageProvider: r2Res.storageProvider,
-            objectKey: r2Res.objectKey,
-            fileName: r2Res.fileName,
-            contentType: r2Res.contentType,
-            size: r2Res.size,
-            uploadedAt: r2Res.uploadedAt,
-            downloadUrl: r2Res.downloadUrl
-          };
-        } catch (r2Err) {
-          console.warn('R2 upload fallback for student photo:', r2Err);
-        }
+        const r2Res = await uploadToR2({
+          base64Data: studPassportPhoto,
+          fileName: 'passport_photo.jpg',
+          category: 'students',
+          entityId: entityKey,
+          subfolder: 'profile',
+          replaceObjectKey: studentProfile?.passportPhotoMetadata?.objectKey || studentProfile?.passportPhoto
+        });
+        finalPassportPhoto = r2Res.downloadUrl;
+        passportPhotoMeta = {
+          storageProvider: r2Res.storageProvider,
+          bucketName: r2Res.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+          objectKey: r2Res.objectKey,
+          fileName: r2Res.fileName,
+          contentType: r2Res.contentType,
+          size: r2Res.size,
+          uploadedAt: r2Res.uploadedAt,
+          downloadUrl: r2Res.downloadUrl
+        };
       }
 
       if (studSignature && studSignature.startsWith('data:')) {
-        try {
-          const r2Res = await uploadToR2({
-            base64Data: studSignature,
-            fileName: 'signature.png',
-            category: 'students',
-            entityId: entityKey,
-            subfolder: 'signature'
-          });
-          finalSignature = r2Res.downloadUrl;
-          signatureMeta = {
-            storageProvider: r2Res.storageProvider,
-            objectKey: r2Res.objectKey,
-            fileName: r2Res.fileName,
-            contentType: r2Res.contentType,
-            size: r2Res.size,
-            uploadedAt: r2Res.uploadedAt,
-            downloadUrl: r2Res.downloadUrl
-          };
-        } catch (r2Err) {
-          console.warn('R2 upload fallback for student signature:', r2Err);
-        }
+        const r2Res = await uploadToR2({
+          base64Data: studSignature,
+          fileName: 'signature.png',
+          category: 'students',
+          entityId: entityKey,
+          subfolder: 'signature',
+          replaceObjectKey: studentProfile?.signatureMetadata?.objectKey || studentProfile?.signature
+        });
+        finalSignature = r2Res.downloadUrl;
+        signatureMeta = {
+          storageProvider: r2Res.storageProvider,
+          bucketName: r2Res.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+          objectKey: r2Res.objectKey,
+          fileName: r2Res.fileName,
+          contentType: r2Res.contentType,
+          size: r2Res.size,
+          uploadedAt: r2Res.uploadedAt,
+          downloadUrl: r2Res.downloadUrl
+        };
       }
 
       const currentSaveIso = new Date().toISOString();

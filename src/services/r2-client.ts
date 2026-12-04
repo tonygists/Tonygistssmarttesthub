@@ -2,7 +2,8 @@ import { auth } from '../firebase';
 
 export interface R2UploadResponse {
   success: boolean;
-  storageProvider: 'cloudflare-r2' | 'local-storage-fallback';
+  storageProvider: 'cloudflare-r2';
+  bucketName?: string;
   objectKey: string;
   fileName: string;
   contentType: string;
@@ -16,7 +17,7 @@ export interface R2UploadResponse {
 
 export interface R2StorageStatus {
   configured: boolean;
-  provider: 'cloudflare-r2' | 'local-storage-fallback';
+  provider: 'cloudflare-r2';
   bucketName: string;
   accountIdMasked?: string;
   endpointMasked?: string;
@@ -122,17 +123,18 @@ function pathWithoutExt(name: string): string {
 }
 
 /**
- * Upload a file, Blob, or base64 data directly to Cloudflare R2 using S3 Presigned PUT URL.
- * File bytes travel directly from the browser to Cloudflare R2 with ZERO Google Cloud egress.
+ * Upload a file, Blob, or base64 data directly to Cloudflare R2 using S3 Presigned PUT URL
+ * or the authenticated R2 upload proxy (never falls back to local disk).
  */
 export async function uploadToR2(options: {
   fileOrBlob?: File | Blob;
   base64Data?: string;
   fileName: string;
-  category?: 'students' | 'staff' | 'schools' | 'exams' | 'questions' | 'learning-materials' | 'certificates' | 'reports' | 'uploads' | string;
+  category?: 'students' | 'staff' | 'schools' | 'exams' | 'questions' | 'learning-materials' | 'certificates' | 'transcripts' | 'reports' | 'uploads' | string;
   entityId?: string;
   subfolder?: string;
   customObjectKey?: string;
+  replaceObjectKey?: string;
 }): Promise<R2UploadResponse> {
   const token = await getCurrentUserToken();
   const headers: Record<string, string> = {
@@ -177,10 +179,10 @@ export async function uploadToR2(options: {
     });
 
     if (signRes.ok) {
-      const { uploadUrl } = await signRes.json();
+      const { uploadUrl, bucketName } = await signRes.json();
 
       // 2. Direct browser-to-R2 upload via HTTP PUT
-      if (uploadUrl.startsWith('http://') || uploadUrl.startsWith('https://')) {
+      if (uploadUrl && (uploadUrl.startsWith('http://') || uploadUrl.startsWith('https://'))) {
         const r2Res = await fetch(uploadUrl, {
           method: 'PUT',
           headers: {
@@ -190,10 +192,17 @@ export async function uploadToR2(options: {
         });
 
         if (r2Res.ok) {
+          if (options.replaceObjectKey && options.replaceObjectKey !== objectKey) {
+            const oldKey = options.replaceObjectKey.replace(/^\/api\/r2\/file\//, '').replace(/^\/+/, '');
+            if (oldKey && oldKey !== objectKey) {
+              await deleteFromR2(oldKey).catch(() => false);
+            }
+          }
           const downloadUrl = `/api/r2/file/${objectKey}`;
           return {
             success: true,
             storageProvider: 'cloudflare-r2',
+            bucketName: bucketName || 'tonygists-smart-test-hubtonygists2gmail',
             objectKey,
             fileName: options.fileName,
             contentType,
@@ -206,10 +215,9 @@ export async function uploadToR2(options: {
       }
     }
   } catch (directErr) {
-    console.warn('Direct presigned R2 upload failed, attempting fallback...', directErr);
+    console.warn('Direct presigned R2 PUT skipped (using R2 server proxy):', directErr);
   }
 
-  // Fallback to server route if direct presigned PUT is unavailable in dev sandbox
   let base64String = options.base64Data;
   if (!base64String && options.fileOrBlob) {
     base64String = await new Promise<string>((resolve, reject) => {
@@ -230,16 +238,21 @@ export async function uploadToR2(options: {
       entityId: options.entityId || auth.currentUser?.uid || 'general',
       subfolder: options.subfolder || '',
       customObjectKey: objectKey,
+      replaceObjectKey: options.replaceObjectKey,
       contentType
     })
   });
 
   if (!res.ok) {
     const errBody = await res.json().catch(() => ({}));
-    throw new Error(errBody.error || `Upload failed with HTTP status ${res.status}`);
+    throw new Error(errBody.error || `Cloudflare R2 upload failed with HTTP status ${res.status}`);
   }
 
-  return await res.json();
+  const result = await res.json();
+  if (result.storageProvider !== 'cloudflare-r2') {
+    throw new Error('Upload did not target Cloudflare R2 storage.');
+  }
+  return result;
 }
 
 /**

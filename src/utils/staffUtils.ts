@@ -174,51 +174,47 @@ export async function saveStaffMember(
   let signatureMeta: any = existingRecord?.data.signatureMetadata;
 
   if (params.passportPhoto && params.passportPhoto.startsWith('data:')) {
-    try {
-      const r2Res = await uploadToR2({
-        base64Data: params.passportPhoto,
-        fileName: 'passport_photo.jpg',
-        category: 'staff',
-        entityId: entityKey,
-        subfolder: 'profile'
-      });
-      finalPassportPhoto = r2Res.downloadUrl;
-      passportPhotoMeta = {
-        storageProvider: r2Res.storageProvider,
-        objectKey: r2Res.objectKey,
-        fileName: r2Res.fileName,
-        contentType: r2Res.contentType,
-        size: r2Res.size,
-        uploadedAt: r2Res.uploadedAt,
-        downloadUrl: r2Res.downloadUrl
-      };
-    } catch (r2Err) {
-      console.warn('R2 upload failed for staff photo in saveStaffMember:', r2Err);
-    }
+    const r2Res = await uploadToR2({
+      base64Data: params.passportPhoto,
+      fileName: 'passport_photo.jpg',
+      category: 'staff',
+      entityId: entityKey,
+      subfolder: 'profile',
+      replaceObjectKey: existingRecord?.data.passportPhotoMetadata?.objectKey || existingRecord?.data.passportPhoto
+    });
+    finalPassportPhoto = r2Res.downloadUrl;
+    passportPhotoMeta = {
+      storageProvider: r2Res.storageProvider,
+      bucketName: r2Res.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+      objectKey: r2Res.objectKey,
+      fileName: r2Res.fileName,
+      contentType: r2Res.contentType,
+      size: r2Res.size,
+      uploadedAt: r2Res.uploadedAt,
+      downloadUrl: r2Res.downloadUrl
+    };
   }
 
   if (params.signature && params.signature.startsWith('data:')) {
-    try {
-      const r2Res = await uploadToR2({
-        base64Data: params.signature,
-        fileName: 'signature.png',
-        category: 'staff',
-        entityId: entityKey,
-        subfolder: 'signature'
-      });
-      finalSignature = r2Res.downloadUrl;
-      signatureMeta = {
-        storageProvider: r2Res.storageProvider,
-        objectKey: r2Res.objectKey,
-        fileName: r2Res.fileName,
-        contentType: r2Res.contentType,
-        size: r2Res.size,
-        uploadedAt: r2Res.uploadedAt,
-        downloadUrl: r2Res.downloadUrl
-      };
-    } catch (r2Err) {
-      console.warn('R2 upload failed for staff signature in saveStaffMember:', r2Err);
-    }
+    const r2Res = await uploadToR2({
+      base64Data: params.signature,
+      fileName: 'signature.png',
+      category: 'staff',
+      entityId: entityKey,
+      subfolder: 'signature',
+      replaceObjectKey: existingRecord?.data.signatureMetadata?.objectKey || existingRecord?.data.signature
+    });
+    finalSignature = r2Res.downloadUrl;
+    signatureMeta = {
+      storageProvider: r2Res.storageProvider,
+      bucketName: r2Res.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+      objectKey: r2Res.objectKey,
+      fileName: r2Res.fileName,
+      contentType: r2Res.contentType,
+      size: r2Res.size,
+      uploadedAt: r2Res.uploadedAt,
+      downloadUrl: r2Res.downloadUrl
+    };
   }
 
   if (finalPassportPhoto) {
@@ -251,17 +247,15 @@ export async function saveStaffMember(
     staffPayload.assignedSubjects = params.assignedSubjects || existingRecord?.data.assignedSubjects || [];
   }
 
-  // If existing record was stored under a different ID (legacy doc), delete old doc if appropriate
+  // Preserve existing record ID if found so foreign keys stay intact, linking new UID as firebaseUid
+  const canonicalDocId = existingRecord ? existingRecord.id : targetUid;
   if (existingRecord && existingRecord.id !== targetUid) {
-    try {
-      await deleteDoc(doc(db, 'staff', existingRecord.id));
-    } catch (delErr) {
-      console.warn('Could not remove legacy staff doc:', existingRecord.id, delErr);
-    }
+    staffPayload.id = canonicalDocId;
+    staffPayload.firebaseUid = targetUid;
   }
 
-  // 3. Save to central staff/{uid}
-  const staffRef = doc(db, 'staff', targetUid);
+  // 3. Save to central staff/{canonicalDocId}
+  const staffRef = doc(db, 'staff', canonicalDocId);
   await setDoc(staffRef, staffPayload, { merge: true });
 
   // 4. Save to central users/{uid} for Auth compatibility
@@ -487,17 +481,8 @@ export async function normalizeAndCleanupDatabase(db: any): Promise<void> {
       joinedAt: canonicalUser2?.joinedAt || studentData2?.createdAt || new Date().toISOString()
     };
 
-    // Save canonical user record
+    // Save canonical user record (never delete existing records)
     await setDoc(doc(db, 'users', canonicalUid2), mergedUser2, { merge: true });
-
-    // Deduplicate any other users/ records with same email
-    if (!snap2.empty && snap2.docs.length > 1) {
-      for (const d of snap2.docs) {
-        if (d.id !== canonicalUid2) {
-          await deleteDoc(doc(db, 'users', d.id)).catch(() => {});
-        }
-      }
-    }
 
     // 2. Normalize tonygiststv@gmail.com (staff)
     const emailTv = 'tonygiststv@gmail.com';
@@ -540,19 +525,12 @@ export async function normalizeAndCleanupDatabase(db: any): Promise<void> {
     // Save canonical user record
     await setDoc(doc(db, 'users', canonicalUidTv), mergedUserTv, { merge: true });
 
-    // Also sync and ensure staff/{uid} has the exact same status to prevent split-brain!
-    if (canonicalUidTv) {
-      await setDoc(doc(db, 'staff', canonicalUidTv), {
-        approvalStatus: canonicalApprovalStatus
-      }, { merge: true }).catch(() => {});
-    }
-
-    // Deduplicate any other users/ records with same email
-    if (!snapTv.empty && snapTv.docs.length > 1) {
-      for (const d of snapTv.docs) {
-        if (d.id !== canonicalUidTv) {
-          await deleteDoc(doc(db, 'users', d.id)).catch(() => {});
-        }
+    // Also sync staff records' approvalStatus non-destructively to prevent split-brain
+    if (!snapStaffTv.empty) {
+      for (const sDoc of snapStaffTv.docs) {
+        await setDoc(doc(db, 'staff', sDoc.id), {
+          approvalStatus: canonicalApprovalStatus
+        }, { merge: true }).catch(() => {});
       }
     }
 

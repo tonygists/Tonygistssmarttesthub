@@ -28,7 +28,7 @@ import StudentPromotionManagement from './StudentPromotionManagement';
 import { AdminClassroomMonitor } from './classroom/AdminClassroomMonitor';
 import { R2StorageMigrationPanel } from './admin/R2StorageMigrationPanel';
 import AdminSchoolFeesPanel from './AdminSchoolFeesPanel';
-import { uploadToR2 } from '../services/r2-client';
+import { uploadToR2, deleteFromR2 } from '../services/r2-client';
 import * as XLSX from 'xlsx';
 import { 
   Users, 
@@ -1163,6 +1163,22 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     }
   };
 
+  const cleanupR2Keys = async (candidates: Array<string | undefined | null>) => {
+    const keys = new Set<string>();
+    for (const raw of candidates) {
+      if (!raw || typeof raw !== 'string') continue;
+      if (raw.startsWith('/api/r2/file/')) {
+        const clean = raw.replace(/^\/api\/r2\/file\//, '').split('?')[0];
+        if (clean) keys.add(clean);
+      } else if (!raw.startsWith('data:') && !raw.startsWith('http://') && !raw.startsWith('https://') && raw.includes('/')) {
+        keys.add(raw.replace(/^\/+/, ''));
+      }
+    }
+    if (keys.size > 0) {
+      await Promise.allSettled(Array.from(keys).map((k) => deleteFromR2(k).catch(() => false)));
+    }
+  };
+
   const handleDeleteCertificate = async (certId: string, certNum: string) => {
     if (!window.confirm(`Are you absolutely sure you want to revoke and delete Certificate ${certNum}?`)) {
       return;
@@ -1170,7 +1186,17 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     setCertSuccessMsg('');
     setCertErrorMsg('');
     try {
+      const targetCert = certificates.find(c => c.id === certId) as any;
       await deleteDoc(doc(db, 'certificates', certId));
+      if (targetCert) {
+        await cleanupR2Keys([
+          targetCert.r2ObjectKey,
+          targetCert.studentPassportPhotoMetadata?.objectKey,
+          targetCert.studentSignatureMetadata?.objectKey,
+          targetCert.studentPassportPhoto,
+          targetCert.studentSignature
+        ]);
+      }
       setCertSuccessMsg(`Certificate ${certNum} successfully revoked and deleted.`);
       setTimeout(() => setCertSuccessMsg(''), 5000);
     } catch (err: any) {
@@ -1464,27 +1490,24 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       let logoMetadata: any = undefined;
 
       if (newSchoolLogo && newSchoolLogo.startsWith('data:')) {
-        try {
-          const r2Res = await uploadToR2({
-            base64Data: newSchoolLogo,
-            fileName: 'school_logo.png',
-            category: 'schools',
-            entityId: schoolId,
-            subfolder: 'logo'
-          });
-          finalLogoUrl = r2Res.downloadUrl;
-          logoMetadata = {
-            storageProvider: r2Res.storageProvider,
-            objectKey: r2Res.objectKey,
-            fileName: r2Res.fileName,
-            contentType: r2Res.contentType,
-            size: r2Res.size,
-            uploadedAt: r2Res.uploadedAt,
-            downloadUrl: r2Res.downloadUrl
-          };
-        } catch (r2Err) {
-          console.warn('R2 upload failed for new school logo:', r2Err);
-        }
+        const r2Res = await uploadToR2({
+          base64Data: newSchoolLogo,
+          fileName: 'school_logo.png',
+          category: 'schools',
+          entityId: schoolId,
+          subfolder: 'logo'
+        });
+        finalLogoUrl = r2Res.downloadUrl;
+        logoMetadata = {
+          storageProvider: r2Res.storageProvider,
+          bucketName: r2Res.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+          objectKey: r2Res.objectKey,
+          fileName: r2Res.fileName,
+          contentType: r2Res.contentType,
+          size: r2Res.size,
+          uploadedAt: r2Res.uploadedAt,
+          downloadUrl: r2Res.downloadUrl
+        };
       }
 
       await setDoc(doc(db, 'schools', schoolId), {
@@ -1532,28 +1555,27 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       let finalEditLogoUrl = editSchoolLogo || '';
       let logoMetadata: any = undefined;
 
+      const existingSchool = schools.find(s => s.id === editingSchoolId);
       if (editSchoolLogo && editSchoolLogo.startsWith('data:')) {
-        try {
-          const r2Res = await uploadToR2({
-            base64Data: editSchoolLogo,
-            fileName: 'school_logo.png',
-            category: 'schools',
-            entityId: editingSchoolId,
-            subfolder: 'logo'
-          });
-          finalEditLogoUrl = r2Res.downloadUrl;
-          logoMetadata = {
-            storageProvider: r2Res.storageProvider,
-            objectKey: r2Res.objectKey,
-            fileName: r2Res.fileName,
-            contentType: r2Res.contentType,
-            size: r2Res.size,
-            uploadedAt: r2Res.uploadedAt,
-            downloadUrl: r2Res.downloadUrl
-          };
-        } catch (r2Err) {
-          console.warn('R2 upload failed for updated school logo:', r2Err);
-        }
+        const r2Res = await uploadToR2({
+          base64Data: editSchoolLogo,
+          fileName: 'school_logo.png',
+          category: 'schools',
+          entityId: editingSchoolId,
+          subfolder: 'logo',
+          replaceObjectKey: existingSchool?.logoMetadata?.objectKey || existingSchool?.logo
+        });
+        finalEditLogoUrl = r2Res.downloadUrl;
+        logoMetadata = {
+          storageProvider: r2Res.storageProvider,
+          bucketName: r2Res.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+          objectKey: r2Res.objectKey,
+          fileName: r2Res.fileName,
+          contentType: r2Res.contentType,
+          size: r2Res.size,
+          uploadedAt: r2Res.uploadedAt,
+          downloadUrl: r2Res.downloadUrl
+        };
       }
 
       const updateData: any = {
@@ -1598,7 +1620,14 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     setSuperAdminError('');
     setSuperAdminMsg('');
     try {
+      const targetSchool = schools.find(s => s.id === schoolId);
       await deleteDoc(doc(db, 'schools', schoolId));
+      if (targetSchool) {
+        await cleanupR2Keys([
+          targetSchool.logoMetadata?.objectKey,
+          targetSchool.logo
+        ]);
+      }
       
       const studentsOfThisSchool = studentRecords.filter(s => s.schoolId === schoolId);
       for (const stud of studentsOfThisSchool) {
@@ -1926,8 +1955,20 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
   const handleDeleteStudent = async (studentId: string) => {
     if (!window.confirm('Delete student record? This cannot be undone.')) return;
     try {
+      const targetUser = students.find(u => u.uid === studentId) as any;
+      const targetRec = studentRecords.find(s => s.id === studentId || (targetUser?.email && s.email?.toLowerCase().trim() === targetUser.email.toLowerCase().trim()));
       await deleteDoc(doc(db, 'users', studentId));
       await deleteDoc(doc(db, 'students', studentId)).catch(() => {});
+      await cleanupR2Keys([
+        targetUser?.passportPhotoMetadata?.objectKey,
+        targetUser?.signatureMetadata?.objectKey,
+        targetUser?.passportPhoto,
+        targetUser?.signature,
+        targetRec?.passportPhotoMetadata?.objectKey,
+        targetRec?.signatureMetadata?.objectKey,
+        targetRec?.passportPhoto,
+        targetRec?.signature
+      ]);
     } catch (err: any) {
       alert('Error: ' + err.message);
     }
@@ -3022,52 +3063,49 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       let finalSignature = studSignature || '';
       let signatureMeta: any = undefined;
 
+      const editingStudentRec = editingStudentId ? studentRecords.find(s => s.id === editingStudentId) : undefined;
       if (studPassportPhoto && studPassportPhoto.startsWith('data:')) {
-        try {
-          const r2Res = await uploadToR2({
-            base64Data: studPassportPhoto,
-            fileName: 'passport_photo.jpg',
-            category: 'students',
-            entityId: entityKey,
-            subfolder: 'profile'
-          });
-          finalPassportPhoto = r2Res.downloadUrl;
-          passportPhotoMeta = {
-            storageProvider: r2Res.storageProvider,
-            objectKey: r2Res.objectKey,
-            fileName: r2Res.fileName,
-            contentType: r2Res.contentType,
-            size: r2Res.size,
-            uploadedAt: r2Res.uploadedAt,
-            downloadUrl: r2Res.downloadUrl
-          };
-        } catch (r2Err) {
-          console.warn('R2 upload failed for student photo in admin submit:', r2Err);
-        }
+        const r2Res = await uploadToR2({
+          base64Data: studPassportPhoto,
+          fileName: 'passport_photo.jpg',
+          category: 'students',
+          entityId: entityKey,
+          subfolder: 'profile',
+          replaceObjectKey: editingStudentRec?.passportPhotoMetadata?.objectKey || editingStudentRec?.passportPhoto
+        });
+        finalPassportPhoto = r2Res.downloadUrl;
+        passportPhotoMeta = {
+          storageProvider: r2Res.storageProvider,
+          bucketName: r2Res.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+          objectKey: r2Res.objectKey,
+          fileName: r2Res.fileName,
+          contentType: r2Res.contentType,
+          size: r2Res.size,
+          uploadedAt: r2Res.uploadedAt,
+          downloadUrl: r2Res.downloadUrl
+        };
       }
 
       if (studSignature && studSignature.startsWith('data:')) {
-        try {
-          const r2Res = await uploadToR2({
-            base64Data: studSignature,
-            fileName: 'signature.png',
-            category: 'students',
-            entityId: entityKey,
-            subfolder: 'signature'
-          });
-          finalSignature = r2Res.downloadUrl;
-          signatureMeta = {
-            storageProvider: r2Res.storageProvider,
-            objectKey: r2Res.objectKey,
-            fileName: r2Res.fileName,
-            contentType: r2Res.contentType,
-            size: r2Res.size,
-            uploadedAt: r2Res.uploadedAt,
-            downloadUrl: r2Res.downloadUrl
-          };
-        } catch (r2Err) {
-          console.warn('R2 upload failed for student signature in admin submit:', r2Err);
-        }
+        const r2Res = await uploadToR2({
+          base64Data: studSignature,
+          fileName: 'signature.png',
+          category: 'students',
+          entityId: entityKey,
+          subfolder: 'signature',
+          replaceObjectKey: editingStudentRec?.signatureMetadata?.objectKey || editingStudentRec?.signature
+        });
+        finalSignature = r2Res.downloadUrl;
+        signatureMeta = {
+          storageProvider: r2Res.storageProvider,
+          bucketName: r2Res.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+          objectKey: r2Res.objectKey,
+          fileName: r2Res.fileName,
+          contentType: r2Res.contentType,
+          size: r2Res.size,
+          uploadedAt: r2Res.uploadedAt,
+          downloadUrl: r2Res.downloadUrl
+        };
       }
 
       const currentSaveIso = new Date().toISOString();
@@ -3187,8 +3225,20 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       return;
     }
     try {
+      const targetRec = studentRecords.find(s => s.id === id);
+      const targetUser = students.find(u => u.uid === id || (targetRec?.email && u.email?.toLowerCase().trim() === targetRec.email.toLowerCase().trim())) as any;
       await deleteDoc(doc(db, 'students', id));
       await deleteDoc(doc(db, 'users', id)).catch(() => {});
+      await cleanupR2Keys([
+        targetRec?.passportPhotoMetadata?.objectKey,
+        targetRec?.signatureMetadata?.objectKey,
+        targetRec?.passportPhoto,
+        targetRec?.signature,
+        targetUser?.passportPhotoMetadata?.objectKey,
+        targetUser?.signatureMetadata?.objectKey,
+        targetUser?.passportPhoto,
+        targetUser?.signature
+      ]);
       setStudentSuccessMsg(`Student record "${name}" deleted successfully.`);
     } catch (err: any) {
       alert('Failed to delete student: ' + err.message);

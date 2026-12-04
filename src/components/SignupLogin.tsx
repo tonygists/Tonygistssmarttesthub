@@ -4,7 +4,7 @@ import {
   GoogleAuthProvider,
   signOut 
 } from 'firebase/auth';
-import { auth, db, doc, setDoc, getDoc, collection, query, where, getDocs, deleteDoc, runTransaction } from '../firebase';
+import { auth, db, doc, setDoc, getDoc, collection, query, where, getDocs, runTransaction } from '../firebase';
 import { GraduationCap, Chrome, HelpCircle, Shield, Award, Activity, CheckCircle } from 'lucide-react';
 // @ts-ignore
 import heroBannerUrl from '../assets/images/homepage_hero_banner_1788936877621.jpg';
@@ -75,47 +75,59 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
       const isSuperAdmin = isSuperAdminEmail(normalizedEmail);
       const userRef = doc(db, 'users', uid);
 
-      // 1. Search existing record across users (canonical), then staff, then students
-      const canonical = await getCanonicalUser(db, normalizedEmail);
+      // 1. Authoritative server-side profile sync across users, staff, and students
       let existingData: any = null;
-
-      if (canonical) {
-        existingData = {
-          uid,
-          name: canonical.name,
-          email: normalizedEmail,
-          role: canonical.role,
-          approvalStatus: canonical.approvalStatus,
-          ...canonical.data
-        };
-
-        if (!isLogin) {
-          // If the user is actively registering, respect the chosen registration role!
-          existingData.role = role;
-          await setDoc(userRef, { role }, { merge: true });
-        }
-
-        // Deduplicate cleanup: if old docs exist under different ids, delete them
-        const qUsers = query(collection(db, 'users'), where('email', '==', normalizedEmail));
-        const usersSnap = await getDocs(qUsers);
-        for (const oldDoc of usersSnap.docs) {
-          if (oldDoc.id !== uid) {
-            try {
-              await deleteDoc(doc(db, 'users', oldDoc.id));
-            } catch (delErr) {
-              console.warn('Failed to clean up old user document:', oldDoc.id, delErr);
-            }
+      let deletedByAdmin = false;
+      try {
+        const idToken = await auth.currentUser?.getIdToken().catch(() => '');
+        const syncRes = await fetch('/api/auth/sync-profile', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(idToken ? { Authorization: `Bearer ${idToken}` } : {})
+          },
+          body: JSON.stringify({ uid, email: normalizedEmail, displayName })
+        });
+        if (syncRes.ok) {
+          const syncJson = await syncRes.json();
+          deletedByAdmin = Boolean(syncJson?.deletedByAdmin);
+          if (syncJson?.exists && syncJson?.user) {
+            existingData = {
+              ...syncJson.user,
+              uid: syncJson.user.uid || syncJson.user.id || uid,
+              firebaseUid: uid
+            };
           }
+        }
+      } catch (syncErr) {
+        console.warn('[SignupLogin] Server profile sync fallback:', syncErr);
+      }
+
+      if (!existingData && !deletedByAdmin) {
+        const canonical = await getCanonicalUser(db, normalizedEmail);
+        if (canonical) {
+          existingData = {
+            ...canonical.data,
+            uid: canonical.uid || uid,
+            firebaseUid: uid,
+            name: canonical.name,
+            email: normalizedEmail,
+            role: isSuperAdmin ? 'admin' : canonical.role,
+            approvalStatus: isSuperAdmin ? 'approved' : canonical.approvalStatus
+          };
         }
       }
 
       if (existingData) {
-        // Let the user's role be whatever it was registered as - do not change their role
-        const resolvedRole: 'student' | 'admin' | 'staff' = existingData.role || 'student';
+        // Preserve canonical role unless Super Admin email
+        const resolvedRole: 'student' | 'admin' | 'staff' = isSuperAdmin
+          ? 'admin'
+          : (existingData.role || 'student');
+        const canonicalUid = existingData.uid || uid;
 
-        // If staff account, sync/ensure staff/{uid} exists
+        // If staff account, ensure staff profile stays synced non-destructively
         if (resolvedRole === 'staff') {
-          await syncStaffProfileOnLogin(db, { uid, email: normalizedEmail, displayName: existingData.name }, existingData);
+          await syncStaffProfileOnLogin(db, { uid: canonicalUid, email: normalizedEmail, displayName: existingData.name }, existingData);
         }
 
         // Validate approval status for non-super admins
@@ -144,17 +156,20 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
           }
         }
 
-        // Keep local user profile linked on users/{uid}
+        // Link Firebase UID onto canonical record without deleting or mutating regNumber/role
+        const canonicalRef = doc(db, 'users', canonicalUid);
         const profileToSave = {
           ...existingData,
-          uid,
+          uid: canonicalUid,
+          firebaseUid: uid,
           email: normalizedEmail,
           name: existingData.name || displayName || normalizedEmail.split('@')[0]
         };
-        await setDoc(userRef, profileToSave, { merge: true });
+        await setDoc(canonicalRef, profileToSave, { merge: true });
 
         onAuthSuccess({
-          uid,
+          ...profileToSave,
+          uid: canonicalUid,
           email: normalizedEmail,
           name: existingData.name || displayName || 'User',
           role: resolvedRole,
@@ -163,6 +178,14 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
           joinedAt: existingData.joinedAt,
           approvalStatus: existingData.approvalStatus || 'approved'
         });
+        return;
+      }
+
+      if (deletedByAdmin && !isSuperAdmin) {
+        setError("Profile Doesn't Exist: This account was deleted by the administrator.");
+        setInfoMessage('If you believe this is an error, please contact the Super Admin (tonygists@gmail.com).');
+        await signOut(auth);
+        setLoading(false);
         return;
       }
 
@@ -508,86 +531,32 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
     }
 
     try {
-      // Query students collection for matching regNumber and pin
-      const studentsRef = collection(db, 'students');
-      const q = query(studentsRef, where('studentId', '==', regNum));
-      const snap = await getDocs(q);
+      // Server-side Student Reg# + PIN authentication (issues signed session token)
+      const authRes = await fetch('/api/auth/student-login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ regNumber: regNum, pin })
+      });
+      const authData = await authRes.json().catch(() => null);
 
-      if (snap.empty) {
-        setError('Invalid Registration Number or PIN.');
+      if (!authRes.ok || !authData?.success || !authData?.user) {
+        setError(authData?.error || 'Invalid Registration Number or PIN.');
         setLoading(false);
         return;
       }
 
-      const studentDoc = snap.docs[0];
-      const studentData = studentDoc.data();
-
-      if (studentData.pin !== pin) {
-        setError('Invalid Registration Number or PIN.');
-        setLoading(false);
-        return;
-      }
-
-      if (studentData.status === 'inactive') {
-        setError('Your student account is currently deactivated. Contact your administrator.');
-        setLoading(false);
-        return;
-      }
-
-      // Check if school is active
-      const schoolId = studentData.schoolId;
-      if (schoolId) {
-        const schoolRef = doc(db, 'schools', schoolId);
-        const schoolSnap = await getDoc(schoolRef);
-        if (schoolSnap.exists()) {
-          const schoolData = schoolSnap.data();
-          if ((schoolData.status || 'active') !== 'active') {
-            setError('Your school account is currently inactive. Login is restricted.');
-            setLoading(false);
-            return;
-          }
-        }
-      }
-
-      // Resolve user profile inside 'users' collection to ensure it exists
-      const userRef = doc(db, 'users', studentDoc.id);
-      const userSnap = await getDoc(userRef);
-      let userProfile = userSnap.exists() ? userSnap.data() : null;
-
-      if (!userProfile) {
-        userProfile = {
-          uid: studentDoc.id,
-          name: studentData.fullName || studentData.name || 'Student',
-          email: studentData.email || `student-${regNum.toLowerCase()}@tonygistsmail.name.ng`,
-          role: 'student' as const,
-          regNumber: regNum,
-          department: studentData.department || studentData.level || 'General',
-          schoolId: studentData.schoolId || '',
-          schoolName: studentData.schoolName || '',
-          joinedAt: studentData.createdAt || new Date().toISOString(),
-          approvalStatus: 'approved' as const,
-          registeredMethod: 'reg_pin'
-        };
-        await setDoc(userRef, userProfile);
+      if (authData.token) {
+        localStorage.setItem('cbt_pin_session_token', authData.token);
       }
 
       setInfoMessage('🎉 Login successful! Loading dashboard...');
       setTimeout(() => {
         onAuthSuccess({
-          uid: studentDoc.id,
-          email: userProfile.email,
-          name: userProfile.name,
-          role: 'student' as const,
-          regNumber: regNum,
-          department: userProfile.department,
-          schoolId: userProfile.schoolId,
-          schoolName: userProfile.schoolName,
-          joinedAt: userProfile.joinedAt,
-          approvalStatus: 'approved' as const
+          ...authData.user,
+          registeredMethod: 'reg_pin'
         });
         setLoading(false);
-      }, 1000);
-
+      }, 600);
     } catch (err: any) {
       console.error('Student login error:', err);
       setError('Login failed: ' + err.message);

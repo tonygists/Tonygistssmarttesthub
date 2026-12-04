@@ -24,8 +24,16 @@ import {
   cleanupLegacyStorageFields
 } from './src/services/r2-migration-engine';
 import { registerSchoolFeesRoutes } from './src/services/school-fees-service';
-import { verifyFirebaseBearerToken } from './src/services/server-auth';
+import {
+  verifyFirebaseBearerToken,
+  verifyRequestAuth,
+  issuePinSessionToken
+} from './src/services/server-auth';
 import { sendLoginAlertEmail } from './src/services/login-alert-service';
+import {
+  hydrateMemoryFromD1,
+  isD1RestConfigured
+} from './src/services/d1-rest-bridge';
 
 dotenv.config();
 
@@ -304,7 +312,14 @@ app.set('trust proxy', true);
 
 // Global Cross-Origin Resource Sharing (CORS) handler
 app.use((req, res, next) => {
-  res.header('Access-Control-Allow-Origin', '*');
+  const origin = req.headers.origin;
+  if (origin && /^https?:\/\//.test(origin)) {
+    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Access-Control-Allow-Credentials', 'true');
+  } else {
+    res.header('Access-Control-Allow-Origin', 'https://sth.tonygists.name.ng');
+  }
+  res.header('Vary', 'Origin');
   res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, PATCH');
   res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
   if (req.method === 'OPTIONS') {
@@ -1456,6 +1471,39 @@ app.post('/api/auth/notify-email', async (req, res) => {
               contentType: 'application/pdf'
             }
           ];
+
+          if (isR2Configured()) {
+            const entityKey = String(resultId || email || 'general').replace(/[^a-zA-Z0-9._-]/g, '_');
+            const transcriptKey = sanitizeObjectKey('transcripts', entityKey, 'pdf', safeFilename);
+            const existingResult = resultId ? dbDocs.get(`exam_results/${resultId}`) : null;
+            uploadToR2({
+              buffer: pdfBuffer,
+              key: transcriptKey,
+              contentType: 'application/pdf',
+              fileName: safeFilename,
+              uploadedBy: 'transcript-dispatcher',
+              replaceObjectKey: existingResult?.transcriptR2Key
+            })
+              .then((r2Res) => {
+                if (resultId && existingResult) {
+                  existingResult.transcriptR2Key = r2Res.objectKey;
+                  existingResult.transcriptPdfUrl = r2Res.downloadUrl;
+                  existingResult.transcriptPdfMetadata = {
+                    storageProvider: r2Res.storageProvider,
+                    bucketName: r2Res.bucketName,
+                    objectKey: r2Res.objectKey,
+                    fileName: r2Res.fileName,
+                    contentType: r2Res.contentType,
+                    size: r2Res.size,
+                    uploadedAt: r2Res.uploadedAt,
+                    downloadUrl: r2Res.downloadUrl
+                  };
+                  dbDocs.set(`exam_results/${resultId}`, existingResult);
+                  saveDbToDisk();
+                }
+              })
+              .catch((r2Err) => console.warn('[R2 TRANSCRIPT ARCHIVE WARNING]', r2Err?.message || r2Err));
+          }
         }
       } else if (pdfBase64 && typeof pdfBase64 === 'string') {
         const cleanBase64 = pdfBase64.includes(',') ? pdfBase64.split(',')[1] : pdfBase64;
@@ -2200,24 +2248,404 @@ function mergeData(existing: any, update: any): any {
   return result;
 }
 
+const SUPER_ADMIN_EMAIL = 'tonygists@gmail.com';
+
+function findDocByEmail(prefix: string, email: string): { path: string; doc: DbDoc } | null {
+  const norm = email.toLowerCase().trim();
+  if (!norm) return null;
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith(prefix) && v?.email && String(v.email).toLowerCase().trim() === norm) {
+      return { path: k, doc: v };
+    }
+  }
+  return null;
+}
+
+function findUserDocByAnyUid(uid: string): { path: string; doc: DbDoc } | null {
+  if (!uid) return null;
+  const direct = dbDocs.get(`users/${uid}`);
+  if (direct) return { path: `users/${uid}`, doc: direct };
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('users/')) {
+      if (
+        v?.firebaseUid === uid ||
+        v?.uid === uid ||
+        (Array.isArray(v?.linkedUids) && v.linkedUids.includes(uid))
+      ) {
+        return { path: k, doc: v };
+      }
+    }
+  }
+  return null;
+}
+
+function sanitizeDbDoc(colPath: string, doc: any, isAdminCaller: boolean): any {
+  if (!doc || typeof doc !== 'object') return doc;
+  const copy = { ...doc };
+  delete copy.passwordHash;
+  if (!isAdminCaller && (colPath.startsWith('students') || colPath.startsWith('users'))) {
+    delete copy.pin;
+  }
+  return copy;
+}
+
+function resolveCanonicalAccountMemory(params: { uid?: string; email?: string; displayName?: string }): {
+  exists: boolean;
+  deletedByAdmin: boolean;
+  deletionReason?: string;
+  user: any | null;
+} {
+  const uid = String(params.uid || '').trim();
+  const email = String(params.email || '').toLowerCase().trim();
+  const displayName = String(params.displayName || '').trim();
+  const isSuperAdmin = email === SUPER_ADMIN_EMAIL;
+
+  let userMatch = uid ? findUserDocByAnyUid(uid) : null;
+  if (!userMatch && email) {
+    userMatch = findDocByEmail('users/', email);
+  }
+
+  let studentMatch = uid && dbDocs.get(`students/${uid}`) ? { path: `students/${uid}`, doc: dbDocs.get(`students/${uid}`)! } : null;
+  if (!studentMatch && email) {
+    studentMatch = findDocByEmail('students/', email);
+  }
+
+  let staffMatch = uid && dbDocs.get(`staff/${uid}`) ? { path: `staff/${uid}`, doc: dbDocs.get(`staff/${uid}`)! } : null;
+  if (!staffMatch && email) {
+    staffMatch = findDocByEmail('staff/', email);
+  }
+
+  let changed = false;
+
+  if (!userMatch && (studentMatch || staffMatch)) {
+    const source = (staffMatch || studentMatch)!.doc;
+    const inferredRole = staffMatch ? 'staff' : 'student';
+    const canonicalId = uid || source.uid || source.id;
+    const reconstructed: DbDoc = {
+      id: canonicalId,
+      uid: canonicalId,
+      ...(uid ? { firebaseUid: uid } : {}),
+      email: String(source.email || email).toLowerCase().trim(),
+      name: source.fullName || source.name || displayName || email.split('@')[0],
+      role: isSuperAdmin ? 'admin' : (source.role || inferredRole),
+      approvalStatus: isSuperAdmin ? 'approved' : (source.approvalStatus || 'approved'),
+      regNumber: source.studentId || source.staffId || source.regNumber || '',
+      staffId: source.staffId || '',
+      studentId: source.studentId || '',
+      department: source.department || source.departmentName || '',
+      schoolId: source.schoolId || '',
+      schoolName: source.schoolName || '',
+      joinedAt: source.createdAt || new Date().toISOString()
+    };
+    dbDocs.set(`users/${canonicalId}`, reconstructed);
+    userMatch = { path: `users/${canonicalId}`, doc: reconstructed };
+    changed = true;
+  }
+
+  if (!userMatch && isSuperAdmin) {
+    const adminId = uid || 'GIAEHjdE3hPdJaMPw2Tow95qeoL2';
+    const adminDoc: DbDoc = {
+      id: adminId,
+      uid: adminId,
+      firebaseUid: uid || adminId,
+      email: SUPER_ADMIN_EMAIL,
+      name: displayName || 'Tony Gists (Super Admin)',
+      role: 'admin',
+      approvalStatus: 'approved',
+      regNumber: 'TG/ADMIN/012',
+      department: 'STUDENT AFFAIRS',
+      joinedAt: new Date().toISOString()
+    };
+    dbDocs.set(`users/${adminId}`, adminDoc);
+    userMatch = { path: `users/${adminId}`, doc: adminDoc };
+    changed = true;
+  }
+
+  if (!userMatch) {
+    let deletionRecord: any = uid ? dbDocs.get(`account_deletions/${uid}`) : null;
+    if (!deletionRecord && email) {
+      for (const [k, v] of dbDocs.entries()) {
+        if (k.startsWith('account_deletions/') && v?.email && String(v.email).toLowerCase().trim() === email) {
+          deletionRecord = v;
+          break;
+        }
+      }
+    }
+    return {
+      exists: false,
+      deletedByAdmin: Boolean(deletionRecord),
+      deletionReason: deletionRecord?.reason,
+      user: null
+    };
+  }
+
+  const u = userMatch.doc;
+  const stu = studentMatch?.doc;
+  const stf = staffMatch?.doc;
+  const canonicalRole = isSuperAdmin ? 'admin' : (u.role || (stf ? 'staff' : 'student'));
+  const enriched: DbDoc = {
+    ...u,
+    id: u.id || userMatch.path.split('/').pop(),
+    uid: u.uid || u.id || userMatch.path.split('/').pop(),
+    email: (u.email || email).toLowerCase().trim(),
+    role: canonicalRole,
+    approvalStatus: isSuperAdmin ? 'approved' : (u.approvalStatus || 'approved'),
+    regNumber: u.regNumber || stu?.studentId || stf?.staffId || '',
+    staffId: u.staffId || stf?.staffId || '',
+    studentId: u.studentId || stu?.studentId || '',
+    schoolId: u.schoolId || stu?.schoolId || stf?.schoolId || '',
+    schoolName: u.schoolName || stu?.schoolName || stf?.schoolName || ''
+  };
+
+  if (uid && u.firebaseUid !== uid) {
+    enriched.firebaseUid = uid;
+    enriched.lastLoginAt = new Date().toISOString();
+    dbDocs.set(userMatch.path, enriched);
+    changed = true;
+  }
+
+  if (changed) {
+    saveDbToDisk();
+  }
+
+  return {
+    exists: true,
+    deletedByAdmin: false,
+    user: sanitizeDbDoc('users', enriched, false)
+  };
+}
+
+function restoreAndSynchronizeAccounts(): {
+  totalUsers: number;
+  totalStudents: number;
+  totalStaff: number;
+  restoredCount: number;
+  synchronizedCount: number;
+} {
+  let restoredCount = 0;
+  let synchronizedCount = 0;
+  let totalUsers = 0;
+  let totalStudents = 0;
+  let totalStaff = 0;
+
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('users/') && v) {
+      totalUsers++;
+      const em = String(v.email || '').toLowerCase().trim();
+      let updated = false;
+      if (!v.approvalStatus) {
+        v.approvalStatus = 'approved';
+        updated = true;
+      }
+      if (em === SUPER_ADMIN_EMAIL && v.role !== 'admin') {
+        v.role = 'admin';
+        v.approvalStatus = 'approved';
+        updated = true;
+      }
+      if (updated) {
+        dbDocs.set(k, v);
+        synchronizedCount++;
+      }
+      if (em) {
+        for (const [dk, dv] of dbDocs.entries()) {
+          if (dk.startsWith('account_deletions/') && dv?.email && String(dv.email).toLowerCase().trim() === em) {
+            dbDocs.delete(dk);
+          }
+        }
+      }
+    }
+  }
+
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('staff/') && v?.email) {
+      totalStaff++;
+      const em = String(v.email).toLowerCase().trim();
+      const userMatch = findDocByEmail('users/', em);
+      if (!userMatch) {
+        resolveCanonicalAccountMemory({ uid: v.uid || v.id, email: em, displayName: v.fullName });
+        restoredCount++;
+      } else if (userMatch.doc.approvalStatus && v.approvalStatus !== userMatch.doc.approvalStatus) {
+        v.approvalStatus = userMatch.doc.approvalStatus;
+        dbDocs.set(k, v);
+        synchronizedCount++;
+      }
+    }
+  }
+
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('students/') && v?.email) {
+      totalStudents++;
+      const em = String(v.email).toLowerCase().trim();
+      if (!findDocByEmail('users/', em)) {
+        resolveCanonicalAccountMemory({ uid: v.id, email: em, displayName: v.fullName });
+        restoredCount++;
+      }
+    }
+  }
+
+  if (restoredCount > 0 || synchronizedCount > 0) {
+    saveDbToDisk();
+  }
+
+  return { totalUsers, totalStudents, totalStaff, restoredCount, synchronizedCount };
+}
+
+restoreAndSynchronizeAccounts();
+
+// Auth Profile Sync & Restoration Endpoints (matches Cloudflare Worker parity)
+app.post('/api/auth/sync-profile', async (req, res) => {
+  try {
+    const fbUser = await verifyFirebaseBearerToken(req);
+    const body = req.body || {};
+    const uid = fbUser?.uid || String(body.uid || '').trim();
+    const email = (fbUser?.email || String(body.email || '')).toLowerCase().trim();
+    const displayName = String(body.displayName || body.name || '').trim();
+
+    if (!uid && !email) {
+      return res.status(400).json({ success: false, error: 'uid or email is required' });
+    }
+
+    const result = resolveCanonicalAccountMemory({ uid, email, displayName });
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'sync-profile failed' });
+  }
+});
+
+app.get('/api/auth/session-status', async (req, res) => {
+  try {
+    const fbUser = await verifyFirebaseBearerToken(req);
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    const uid = authCtx?.uid || fbUser?.uid || String(req.query.uid || '').trim();
+    const email = (authCtx?.email || fbUser?.email || String(req.query.email || '')).toLowerCase().trim();
+
+    if (!uid && !email) {
+      return res.status(400).json({ success: false, error: 'uid or email is required' });
+    }
+
+    const result = resolveCanonicalAccountMemory({ uid, email });
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'session-status failed' });
+  }
+});
+
+app.post('/api/auth/student-login', (req, res) => {
+  try {
+    const regNumber = String(req.body?.regNumber || '').trim().toUpperCase();
+    const pin = String(req.body?.pin || '').trim();
+
+    if (!regNumber || !pin) {
+      return res.status(400).json({ success: false, error: 'Registration Number and PIN are required.' });
+    }
+
+    let studentDoc: any = null;
+    for (const [k, v] of dbDocs.entries()) {
+      if (k.startsWith('students/') && v && String(v.studentId || v.regNumber || '').trim().toUpperCase() === regNumber) {
+        studentDoc = v;
+        break;
+      }
+    }
+
+    if (!studentDoc || String(studentDoc.pin || '') !== pin) {
+      return res.status(401).json({ success: false, error: 'Invalid Registration Number or PIN.' });
+    }
+
+    if (studentDoc.status === 'inactive') {
+      return res.status(403).json({ success: false, error: 'Your student account is currently deactivated. Contact your administrator.' });
+    }
+
+    if (studentDoc.schoolId) {
+      const schoolDoc = dbDocs.get(`schools/${studentDoc.schoolId}`);
+      if (schoolDoc && (schoolDoc.status || 'active') !== 'active') {
+        return res.status(403).json({ success: false, error: 'Your school account is currently inactive. Login is restricted.' });
+      }
+    }
+
+    let userProfile = dbDocs.get(`users/${studentDoc.id}`) || findDocByEmail('users/', studentDoc.email || '')?.doc || null;
+    if (!userProfile) {
+      userProfile = {
+        uid: studentDoc.id,
+        id: studentDoc.id,
+        name: studentDoc.fullName || studentDoc.name || 'Student',
+        email: studentDoc.email || `student-${regNumber.toLowerCase()}@tonygistsmail.name.ng`,
+        role: 'student',
+        regNumber,
+        department: studentDoc.department || studentDoc.level || 'General',
+        schoolId: studentDoc.schoolId || '',
+        schoolName: studentDoc.schoolName || '',
+        joinedAt: studentDoc.createdAt || new Date().toISOString(),
+        approvalStatus: 'approved',
+        registeredMethod: 'reg_pin'
+      };
+      dbDocs.set(`users/${studentDoc.id}`, userProfile);
+      saveDbToDisk();
+    }
+
+    const token = issuePinSessionToken({
+      uid: userProfile.id || studentDoc.id,
+      email: userProfile.email,
+      role: 'student'
+    });
+
+    return res.json({
+      success: true,
+      token,
+      user: {
+        uid: userProfile.id || studentDoc.id,
+        email: userProfile.email,
+        name: userProfile.name || studentDoc.fullName,
+        role: 'student',
+        regNumber,
+        department: userProfile.department || studentDoc.department,
+        schoolId: userProfile.schoolId || studentDoc.schoolId || '',
+        schoolName: userProfile.schoolName || studentDoc.schoolName || '',
+        joinedAt: userProfile.joinedAt || studentDoc.createdAt,
+        approvalStatus: 'approved',
+        registeredMethod: 'reg_pin'
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Student login failed' });
+  }
+});
+
+app.post('/api/admin/restore-accounts', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Administrator access required.' });
+  }
+  const summary = restoreAndSynchronizeAccounts();
+  return res.json({ success: true, ...summary, d1RestConnected: isD1RestConfigured() });
+});
+
 // GET Single Document
-app.get('/api/db/doc', (req, res) => {
+app.get('/api/db/doc', async (req, res) => {
   const pathVal = req.query.path as string;
   if (!pathVal) {
     return res.status(400).json({ error: 'path parameter is required' });
   }
   const normalized = pathVal.replace(/^\/+|\/+$/g, '').trim();
-  const docObj = dbDocs.get(normalized) || null;
-  return res.json({ success: true, doc: docObj });
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  let docObj = dbDocs.get(normalized) || null;
+  if (!docObj && normalized.startsWith('users/')) {
+    const uid = normalized.slice('users/'.length);
+    docObj = findUserDocByAnyUid(uid)?.doc || null;
+  }
+  return res.json({
+    success: true,
+    doc: docObj ? sanitizeDbDoc(normalized, docObj, Boolean(authCtx?.isAdmin)) : null
+  });
 });
 
 // QUERY Collection
-app.post('/api/db/query', (req, res) => {
+app.post('/api/db/query', async (req, res) => {
   const { path: colPath, constraints = [] } = req.body;
   if (!colPath) {
     return res.status(400).json({ error: 'path parameter is required' });
   }
 
+  const authCtx = await verifyRequestAuth(req, dbDocs);
   const normalizedColPath = colPath.replace(/^\/+|\/+$/g, '').trim();
   const matchingDocs: any[] = [];
 
@@ -2257,26 +2685,53 @@ app.post('/api/db/query', (req, res) => {
     filtered = filtered.slice(0, limitVal.value);
   }
 
-  return res.json({ success: true, docs: filtered });
+  return res.json({
+    success: true,
+    docs: filtered.map((d) => sanitizeDbDoc(normalizedColPath, d, Boolean(authCtx?.isAdmin)))
+  });
 });
 
 // SET Document (UPSERT)
-app.post('/api/db/doc', (req, res) => {
+app.post('/api/db/doc', async (req, res) => {
   const { path: docPath, data, merge = false } = req.body;
   if (!docPath) {
     return res.status(400).json({ error: 'path is required' });
   }
 
-  const normalized = docPath.replace(/^\/+|\/+$/g, '').trim();
-  const docId = normalized.split('/').pop() || '';
-  
-  const existing = dbDocs.get(normalized) || null;
-  let finalDoc: any;
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  let normalized = docPath.replace(/^\/+|\/+$/g, '').trim();
+  let docId = normalized.split('/').pop() || '';
+  let existing = dbDocs.get(normalized) || null;
 
+  // Preserve canonical user record if writing to a new UID with matching existing email
+  if (!existing && normalized.startsWith('users/') && data?.email) {
+    const byEmail = findDocByEmail('users/', String(data.email));
+    if (byEmail) {
+      normalized = byEmail.path;
+      docId = byEmail.path.split('/').pop() || docId;
+      existing = byEmail.doc;
+    }
+  }
+
+  if (normalized.startsWith('users/')) {
+    const targetEmail = String(data?.email || existing?.email || '').toLowerCase().trim();
+    const requestedRole = String(data?.role || '').toLowerCase();
+    if (targetEmail === SUPER_ADMIN_EMAIL && requestedRole && requestedRole !== 'admin' && requestedRole !== 'super_admin') {
+      return res.status(403).json({ error: 'Super Admin role cannot be downgraded.' });
+    }
+    if ((requestedRole === 'admin' || requestedRole === 'super_admin') && targetEmail !== SUPER_ADMIN_EMAIL && !authCtx?.isAdmin) {
+      return res.status(403).json({ error: 'Only an authorized administrator can assign admin privileges.' });
+    }
+    if (data?.approvalStatus === 'approved' && existing?.approvalStatus === 'pending' && !authCtx?.isAdmin && targetEmail !== SUPER_ADMIN_EMAIL) {
+      return res.status(403).json({ error: 'Only an administrator can approve pending accounts.' });
+    }
+  }
+
+  let finalDoc: any;
   if (merge && existing) {
     finalDoc = mergeData(existing, data);
   } else {
-    finalDoc = { id: docId, ...data };
+    finalDoc = { ...(existing || {}), ...data, id: docId };
   }
 
   if (!finalDoc.id) finalDoc.id = docId;
@@ -2292,17 +2747,25 @@ app.post('/api/db/doc', (req, res) => {
   }
 
   saveDbToDisk();
-  return res.json({ success: true, doc: finalDoc });
+  return res.json({ success: true, doc: sanitizeDbDoc(normalized, finalDoc, Boolean(authCtx?.isAdmin)) });
 });
 
 // ADD Document (Generate ID)
-app.post('/api/db/collection', (req, res) => {
+app.post('/api/db/collection', async (req, res) => {
   const { path: colPath, data } = req.body;
   if (!colPath) {
     return res.status(400).json({ error: 'path is required' });
   }
 
   const normalizedCol = colPath.replace(/^\/+|\/+$/g, '').trim();
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (normalizedCol === 'users') {
+    const reqRole = String(data?.role || '').toLowerCase();
+    const targetEmail = String(data?.email || '').toLowerCase().trim();
+    if ((reqRole === 'admin' || reqRole === 'super_admin') && targetEmail !== SUPER_ADMIN_EMAIL && !authCtx?.isAdmin) {
+      return res.status(403).json({ error: 'Only an authorized administrator can assign admin privileges.' });
+    }
+  }
   const autoId = 'doc_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
   const fullDocPath = `${normalizedCol}/${autoId}`;
 
@@ -2322,12 +2785,41 @@ app.post('/api/db/collection', (req, res) => {
 });
 
 // DELETE Document
-app.delete('/api/db/doc', (req, res) => {
+app.delete('/api/db/doc', async (req, res) => {
   const pathVal = req.query.path as string;
   if (!pathVal) {
     return res.status(400).json({ error: 'path is required' });
   }
   const normalized = pathVal.replace(/^\/+|\/+$/g, '').trim();
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+
+  if (
+    (normalized.startsWith('users/') ||
+      normalized.startsWith('students/') ||
+      normalized.startsWith('staff/') ||
+      normalized.startsWith('schools/') ||
+      normalized.startsWith('certificates/')) &&
+    !authCtx?.isAdmin
+  ) {
+    return res.status(403).json({ error: 'Administrator authentication required for deletion.' });
+  }
+
+  const existing = dbDocs.get(normalized);
+  if (normalized.startsWith('users/') && existing) {
+    if (String(existing.email || '').toLowerCase().trim() === SUPER_ADMIN_EMAIL) {
+      return res.status(403).json({ error: 'Super Admin account cannot be deleted.' });
+    }
+    const delId = existing.id || normalized.split('/').pop() || 'unknown';
+    dbDocs.set(`account_deletions/${delId}`, {
+      id: delId,
+      email: String(existing.email || '').toLowerCase().trim(),
+      role: existing.role || '',
+      deletedBy: authCtx?.email || 'admin',
+      deletedAt: new Date().toISOString(),
+      reason: 'admin_deleted'
+    });
+  }
+
   const deleted = dbDocs.delete(normalized);
   
   // Handle questions deleted index
@@ -2348,8 +2840,9 @@ app.delete('/api/db/doc', (req, res) => {
 });
 
 // BATCH Operations
-app.post('/api/db/batch', (req, res) => {
+app.post('/api/db/batch', async (req, res) => {
   const { operations = [] } = req.body;
+  const authCtx = await verifyRequestAuth(req, dbDocs);
   
   for (const op of operations) {
     const { type, path: docPath, data, merge = false } = op;
@@ -2359,12 +2852,19 @@ app.post('/api/db/batch', (req, res) => {
     const docId = normalized.split('/').pop() || '';
 
     if (type === 'set') {
+      if (normalized.startsWith('users/')) {
+        const reqRole = String(data?.role || '').toLowerCase();
+        const targetEmail = String(data?.email || '').toLowerCase().trim();
+        if ((reqRole === 'admin' || reqRole === 'super_admin') && targetEmail !== SUPER_ADMIN_EMAIL && !authCtx?.isAdmin) {
+          return res.status(403).json({ error: 'Role escalation blocked.' });
+        }
+      }
       const existing = dbDocs.get(normalized) || null;
       let finalDoc: any;
       if (merge && existing) {
         finalDoc = mergeData(existing, data);
       } else {
-        finalDoc = { id: docId, ...data };
+        finalDoc = { ...(existing || {}), ...data, id: docId };
       }
       if (!finalDoc.id) finalDoc.id = docId;
       dbDocs.set(normalized, finalDoc);
@@ -2377,12 +2877,33 @@ app.post('/api/db/batch', (req, res) => {
         dbDocs.set(subPath, finalDoc);
       }
     } else if (type === 'delete') {
+      if (
+        (normalized.startsWith('users/') || normalized.startsWith('students/') || normalized.startsWith('staff/')) &&
+        !authCtx?.isAdmin
+      ) {
+        return res.status(403).json({ error: 'Administrator authentication required for batch deletion.' });
+      }
+      const existing = dbDocs.get(normalized);
+      if (normalized.startsWith('users/') && existing) {
+        if (String(existing.email || '').toLowerCase().trim() === SUPER_ADMIN_EMAIL) {
+          return res.status(403).json({ error: 'Super Admin account cannot be deleted.' });
+        }
+        const delId = existing.id || docId;
+        dbDocs.set(`account_deletions/${delId}`, {
+          id: delId,
+          email: String(existing.email || '').toLowerCase().trim(),
+          role: existing.role || '',
+          deletedBy: authCtx?.email || 'admin',
+          deletedAt: new Date().toISOString(),
+          reason: 'admin_deleted'
+        });
+      }
       dbDocs.delete(normalized);
       const segments = normalized.split('/');
       if (segments[0] === 'questions') {
-        const docId = segments[1];
+        const qDocId = segments[1];
         for (const [k] of dbDocs.entries()) {
-          if (k.endsWith(`/questions/${docId}`)) {
+          if (k.endsWith(`/questions/${qDocId}`)) {
             dbDocs.delete(k);
           }
         }
@@ -2696,11 +3217,21 @@ app.get('/api/certificates/:id/pdf', async (req, res) => {
         key: objectKey,
         contentType: 'application/pdf',
         fileName: `Certificate_${certNumber}.pdf`,
-        uploadedBy: 'cloudflare-worker-pdf-generator'
-      }).then(() => {
-        // Update certificate record with r2ObjectKey
-        cert.r2ObjectKey = objectKey;
+        uploadedBy: 'cloudflare-worker-pdf-generator',
+        replaceObjectKey: cert.r2ObjectKey
+      }).then((r2Res) => {
+        cert.r2ObjectKey = r2Res.objectKey;
         cert.certificatePdfUrl = `/api/certificates/${cert.id}/pdf`;
+        cert.certificatePdfMetadata = {
+          storageProvider: r2Res.storageProvider,
+          bucketName: r2Res.bucketName,
+          objectKey: r2Res.objectKey,
+          fileName: r2Res.fileName,
+          contentType: r2Res.contentType,
+          size: r2Res.size,
+          uploadedAt: r2Res.uploadedAt,
+          downloadUrl: r2Res.downloadUrl
+        };
         saveDbToDisk();
       }).catch(err => {
         console.warn('Background R2 certificate upload warning:', err);
@@ -2754,10 +3285,10 @@ app.get('/api/cloudflare/status', (req, res) => {
         tableCounts
       },
       r2Storage: {
-        status: r2Configured ? 'active' : 'local-storage-fallback',
+        status: r2Configured ? 'active' : 'unconfigured',
         bucketName: r2Cfg.bucketName,
         zeroGoogleEgress: true,
-        endpoint: r2Cfg.endpoint ? 'Cloudflare R2 S3-Compatible API' : 'Edge-worker mediated'
+        endpoint: r2Cfg.endpoint || 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com'
       },
       durableObjects: {
         status: 'configured',
@@ -2778,6 +3309,33 @@ app.get('/api/cloudflare/status', (req, res) => {
   });
 });
 
+app.post('/api/cloudflare/test-r2', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator authentication required to run R2 diagnostics.' });
+    }
+    const cfg = getR2Config();
+    if (!isR2Configured()) {
+      return res.status(503).json({
+        success: false,
+        bucketName: cfg.bucketName,
+        endpoint: cfg.endpoint,
+        message: 'Cloudflare R2 credentials are not configured.'
+      });
+    }
+    const objects = await listR2Objects('', 10);
+    return res.json({
+      success: true,
+      bucketName: cfg.bucketName,
+      endpoint: cfg.endpoint,
+      message: `Connected to Cloudflare R2 bucket "${cfg.bucketName}" (${objects.length} sample objects listed).`
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err?.message || 'R2 connection test failed.' });
+  }
+});
+
 // ==========================================
 // SCHOOL FEES & PAYSTACK PAYMENT GATEWAY
 // ==========================================
@@ -2787,17 +3345,22 @@ registerSchoolFeesRoutes(app, { dbDocs, saveDbToDisk });
 // CLOUDFLARE R2 SECURE SERVER-SIDE ENDPOINTS
 // ==========================================
 
-// 1. R2 Direct Upload Endpoint
+// 1. R2 Direct Upload Endpoint (Strict Cloudflare R2 — No Local Fallback)
 app.post('/api/r2/upload', async (req, res) => {
   try {
-    const { fileName, fileData, category, entityId, subfolder, customObjectKey, contentType: explicitType } = req.body;
+    if (!isR2Configured()) {
+      return res.status(503).json({
+        error: 'Cloudflare R2 storage is not configured. Missing R2_ACCESS_KEY_ID or R2_SECRET_ACCESS_KEY.'
+      });
+    }
+
+    const { fileName, fileData, category, entityId, subfolder, customObjectKey, replaceObjectKey, contentType: explicitType } = req.body;
     if (!fileData) {
       return res.status(400).json({ error: 'fileData is required' });
     }
 
     const authUser = await verifyFirebaseBearerToken(req);
 
-    // Extract binary buffer from base64
     let buffer: Buffer;
     let detectedMime = explicitType || 'application/octet-stream';
 
@@ -2814,37 +3377,30 @@ app.post('/api/r2/upload', async (req, res) => {
       buffer = Buffer.from(fileData, 'base64');
     }
 
-    // Size limit check (25MB max for exam attachments / documents)
     if (buffer.length > 25 * 1024 * 1024) {
       return res.status(400).json({ error: 'File size exceeds maximum permitted limit (25MB).' });
     }
 
-    // MIME type check
     if (detectedMime && !isAllowedMimeType(detectedMime)) {
       console.warn(`[R2 UPLOAD] Warning: Unrecognized MIME type ${detectedMime}, continuing with caution.`);
     }
 
-    // Generate clean, predictable R2 object key
-    let objectKey: string;
-    if (customObjectKey) {
-      // Clean custom key preventing path traversal
-      objectKey = customObjectKey.replace(/\.\./g, '').replace(/^\/+/, '');
-    } else {
-      objectKey = sanitizeObjectKey(
-        category || 'uploads',
-        entityId || authUser?.uid || 'general',
-        subfolder || '',
-        fileName || 'file.bin'
-      );
-    }
+    const objectKey = customObjectKey
+      ? String(customObjectKey).replace(/\.\./g, '').replace(/^\/+/, '')
+      : sanitizeObjectKey(
+          category || 'uploads',
+          entityId || authUser?.uid || 'general',
+          subfolder || '',
+          fileName || 'file.bin'
+        );
 
-    // Execute upload to Cloudflare R2
     const uploadResult = await uploadToR2({
       buffer,
       key: objectKey,
       contentType: detectedMime,
       fileName: fileName || path.basename(objectKey),
-      uploadedBy: authUser?.email || authUser?.uid || 'authenticated-client'
+      uploadedBy: authUser?.email || authUser?.uid || 'authenticated-client',
+      replaceObjectKey: replaceObjectKey ? String(replaceObjectKey) : undefined
     });
 
     return res.json({
@@ -2857,73 +3413,140 @@ app.post('/api/r2/upload', async (req, res) => {
   }
 });
 
-// 2. Stream / Download File from R2 with Zero Cloud Run Egress (302 Direct to R2)
+// 1b. Replace File in R2 (PUT /api/r2/file)
+app.put('/api/r2/file', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx) {
+      return res.status(401).json({ error: 'Authentication required to replace R2 objects.' });
+    }
+    if (!isR2Configured()) {
+      return res.status(503).json({ error: 'Cloudflare R2 storage is not configured.' });
+    }
+
+    const { objectKey, replaceObjectKey, fileData, fileName, contentType: explicitType } = req.body || {};
+    if (!objectKey || !fileData) {
+      return res.status(400).json({ error: 'objectKey and fileData are required' });
+    }
+
+    const cleanKey = String(objectKey).replace(/\.\./g, '').replace(/^\/+/, '');
+    let buffer: Buffer;
+    let detectedMime = explicitType || 'application/octet-stream';
+    if (String(fileData).startsWith('data:')) {
+      const match = String(fileData).match(/^data:([^;]+);base64,(.+)$/);
+      if (match) {
+        detectedMime = match[1];
+        buffer = Buffer.from(match[2], 'base64');
+      } else {
+        const parts = String(fileData).split(';base64,');
+        buffer = Buffer.from(parts[1] || parts[0], 'base64');
+      }
+    } else {
+      buffer = Buffer.from(String(fileData), 'base64');
+    }
+
+    const uploadResult = await uploadToR2({
+      buffer,
+      key: cleanKey,
+      contentType: detectedMime,
+      fileName: fileName || path.basename(cleanKey),
+      uploadedBy: authCtx.email || authCtx.uid,
+      replaceObjectKey: replaceObjectKey ? String(replaceObjectKey) : undefined
+    });
+
+    return res.json({
+      success: true,
+      replacedKey: replaceObjectKey || cleanKey,
+      ...uploadResult
+    });
+  } catch (err: any) {
+    console.error('[R2 REPLACE ERROR]', err);
+    return res.status(500).json({ error: err?.message || 'Failed to replace R2 object' });
+  }
+});
+
+// 2a. HEAD Check File in R2
+app.head('/api/r2/file/*', async (req, res) => {
+  try {
+    if (!isR2Configured()) {
+      return res.status(503).end();
+    }
+    const rawKey = req.params[0];
+    if (!rawKey) return res.status(400).end();
+    const cleanKey = decodeURIComponent(rawKey).replace(/\.\./g, '').replace(/^\/+/, '');
+    const head = await headR2Object(cleanKey);
+    if (!head) return res.status(404).end();
+    res.setHeader('Content-Type', head.contentType || 'application/octet-stream');
+    res.setHeader('Content-Length', String(head.size || 0));
+    if (head.etag) res.setHeader('ETag', head.etag);
+    return res.status(200).end();
+  } catch {
+    return res.status(404).end();
+  }
+});
+
+// 2b. Stream / Redirect File from R2 (Zero Cloud Run Egress by default, or ?proxy=1)
 app.get('/api/r2/file/*', async (req, res) => {
   try {
+    if (!isR2Configured()) {
+      return res.status(503).send('Cloudflare R2 storage is not configured.');
+    }
     const rawKey = req.params[0];
     if (!rawKey) {
       return res.status(400).send('Object key required');
     }
-    const cleanKey = rawKey.replace(/\.\./g, '').replace(/^\/+/, '');
-
-    // Zero Google Cloud Egress: Redirect client browser directly to Cloudflare R2
-    if (isR2Configured()) {
-      const presignedUrl = await getSignedR2DownloadUrl(cleanKey, 3600);
-      return res.redirect(302, presignedUrl);
+    const cleanKey = decodeURIComponent(rawKey).replace(/\.\./g, '').replace(/^\/+/, '');
+    const head = await headR2Object(cleanKey);
+    if (!head) {
+      return res.status(404).send(`File not found in Cloudflare R2: ${cleanKey}`);
     }
 
-    // Local sandbox fallback for dev environments
-    const { stream, buffer, contentType, contentLength, etag } = await downloadFromR2(cleanKey);
+    if (req.query.proxy === '1') {
+      const { stream, buffer, contentType, contentLength, etag } = await downloadFromR2(cleanKey);
+      res.setHeader('Content-Type', contentType || 'application/octet-stream');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      if (etag) res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      if (stream) return stream.pipe(res);
+      if (buffer) return res.send(buffer);
+      return res.status(404).send('File not found in Cloudflare R2');
+    }
 
-    res.setHeader('Content-Type', contentType || 'application/octet-stream');
-    if (contentLength) {
-      res.setHeader('Content-Length', contentLength);
-    }
-    if (etag) {
-      res.setHeader('ETag', etag);
-    }
-    res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
-
-    if (stream) {
-      stream.pipe(res);
-    } else if (buffer) {
-      res.send(buffer);
-    } else {
-      res.status(404).send('File not found');
-    }
+    const presignedUrl = await getSignedR2DownloadUrl(cleanKey, 3600);
+    return res.redirect(302, presignedUrl);
   } catch (err: any) {
     console.error('[R2 FILE GET ERROR]', err);
     return res.status(404).send(`File not found: ${err.message}`);
   }
 });
 
-// 3. Forced Download File Endpoint with Zero Cloud Run Egress (302 Direct to R2)
+// 3. Forced Download File Endpoint from R2
 app.get('/api/r2/download/*', async (req, res) => {
   try {
+    if (!isR2Configured()) {
+      return res.status(503).send('Cloudflare R2 storage is not configured.');
+    }
     const rawKey = req.params[0];
     if (!rawKey) return res.status(400).send('Object key required');
-    const cleanKey = rawKey.replace(/\.\./g, '').replace(/^\/+/, '');
+    const cleanKey = decodeURIComponent(rawKey).replace(/\.\./g, '').replace(/^\/+/, '');
+    const head = await headR2Object(cleanKey);
+    if (!head) {
+      return res.status(404).send(`File not found in Cloudflare R2: ${cleanKey}`);
+    }
     const fileName = path.basename(cleanKey);
 
-    // Zero Google Cloud Egress: Redirect client browser directly to Cloudflare R2
-    if (isR2Configured()) {
-      const presignedUrl = await getSignedR2DownloadUrl(cleanKey, 3600);
-      return res.redirect(302, presignedUrl);
+    if (req.query.proxy === '1') {
+      const { stream, buffer, contentType, contentLength } = await downloadFromR2(cleanKey);
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileName)}"`);
+      res.setHeader('Content-Type', contentType || 'application/octet-stream');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      if (stream) return stream.pipe(res);
+      if (buffer) return res.send(buffer);
+      return res.status(404).send('File not found in Cloudflare R2');
     }
 
-    const { stream, buffer, contentType, contentLength } = await downloadFromR2(cleanKey);
-
-    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileName)}"`);
-    res.setHeader('Content-Type', contentType || 'application/octet-stream');
-    if (contentLength) res.setHeader('Content-Length', contentLength);
-
-    if (stream) {
-      stream.pipe(res);
-    } else if (buffer) {
-      res.send(buffer);
-    } else {
-      res.status(404).send('File not found');
-    }
+    const presignedUrl = await getSignedR2DownloadUrl(cleanKey, 3600);
+    return res.redirect(302, presignedUrl);
   } catch (err: any) {
     return res.status(404).send(`Download failed: ${err.message}`);
   }
@@ -2932,11 +3555,18 @@ app.get('/api/r2/download/*', async (req, res) => {
 // 4. Delete File from R2
 app.delete('/api/r2/file', async (req, res) => {
   try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx) {
+      return res.status(401).json({ error: 'Authentication required to delete R2 objects.' });
+    }
+    if (!isR2Configured()) {
+      return res.status(503).json({ error: 'Cloudflare R2 storage is not configured.' });
+    }
     const { objectKey } = req.body;
     if (!objectKey) {
       return res.status(400).json({ error: 'objectKey is required' });
     }
-    const cleanKey = objectKey.replace(/\.\./g, '').replace(/^\/+/, '');
+    const cleanKey = String(objectKey).replace(/^\/api\/r2\/file\//, '').replace(/\.\./g, '').replace(/^\/+/, '');
     await deleteFromR2(cleanKey);
     return res.json({ success: true, deletedKey: cleanKey });
   } catch (err: any) {
@@ -2948,18 +3578,22 @@ app.delete('/api/r2/file', async (req, res) => {
 // 5. Presigned URL Generation Endpoint
 app.post('/api/r2/signed-url', async (req, res) => {
   try {
+    if (!isR2Configured()) {
+      return res.status(503).json({ error: 'Cloudflare R2 storage is not configured.' });
+    }
     const { operation, objectKey, contentType, expiresInSeconds } = req.body;
     if (!objectKey) {
       return res.status(400).json({ error: 'objectKey is required' });
     }
-    const cleanKey = objectKey.replace(/\.\./g, '').replace(/^\/+/, '');
+    const cleanKey = String(objectKey).replace(/\.\./g, '').replace(/^\/+/, '');
 
     if (operation === 'upload') {
       const result = await getSignedR2UploadUrl(cleanKey, contentType || 'application/octet-stream', expiresInSeconds || 900);
       return res.json(result);
     } else {
+      const cfg = getR2Config();
       const url = await getSignedR2DownloadUrl(cleanKey, expiresInSeconds || 3600);
-      return res.json({ url, objectKey: cleanKey });
+      return res.json({ url, objectKey: cleanKey, bucketName: cfg.bucketName });
     }
   } catch (err: any) {
     console.error('[R2 SIGNED URL ERROR]', err);
@@ -2972,16 +3606,25 @@ app.get('/api/r2/status', async (req, res) => {
   try {
     const cfg = getR2Config();
     const configured = isR2Configured();
+    if (!configured) {
+      return res.status(503).json({
+        configured: false,
+        provider: 'cloudflare-r2',
+        bucketName: cfg.bucketName,
+        endpoint: cfg.endpoint,
+        error: 'Cloudflare R2 storage is not configured.'
+      });
+    }
     const prefix = req.query.prefix as string | undefined;
     const items = await listR2Objects(prefix, 100);
     const totalSize = items.reduce((acc, it) => acc + (it.size || 0), 0);
 
     return res.json({
-      configured,
-      provider: configured ? 'cloudflare-r2' : 'local-storage-fallback',
+      configured: true,
+      provider: 'cloudflare-r2',
       bucketName: cfg.bucketName,
       accountIdMasked: cfg.accountId ? `${cfg.accountId.substring(0, 4)}...${cfg.accountId.substring(cfg.accountId.length - 4)}` : undefined,
-      endpointMasked: cfg.endpoint ? `https://${cfg.accountId ? cfg.accountId.substring(0, 4) + '...' : ''}.r2.cloudflarestorage.com` : undefined,
+      endpointMasked: cfg.endpoint,
       totalFiles: items.length,
       totalSizeBytes: totalSize,
       items
@@ -2994,6 +3637,10 @@ app.get('/api/r2/status', async (req, res) => {
 // 7. Migration Execution Endpoint
 app.post('/api/r2/migrate', async (req, res) => {
   try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ error: 'Administrator access required.' });
+    }
     const { retryFailedOnly, dryRun } = req.body || {};
     // Trigger asynchronous zero-loss migration
     const reportPromise = runZeroLossR2Migration(dbDocs, saveDbToDisk, { retryFailedOnly, dryRun });
@@ -3020,8 +3667,12 @@ app.get('/api/r2/migration-status', (req, res) => {
 });
 
 // 9. Administrator Legacy Storage Cleanup Endpoint
-app.post('/api/r2/cleanup-legacy', (req, res) => {
+app.post('/api/r2/cleanup-legacy', async (req, res) => {
   try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ error: 'Administrator access required.' });
+    }
     const result = cleanupLegacyStorageFields(dbDocs, saveDbToDisk);
     return res.json({
       success: true,
@@ -3035,9 +3686,12 @@ app.post('/api/r2/cleanup-legacy', (req, res) => {
   }
 });
 
-// LEGACY STORAGE UPLOAD COMPATIBILITY (Transparently delegates to R2)
+// LEGACY STORAGE UPLOAD COMPATIBILITY (Transparently delegates strictly to Cloudflare R2)
 app.post('/api/storage/upload', async (req, res) => {
   try {
+    if (!isR2Configured()) {
+      return res.status(503).json({ error: 'Cloudflare R2 storage is not configured.' });
+    }
     const { fileName, fileData, path: uploadPath } = req.body;
     if (!fileData) {
       return res.status(400).json({ error: 'fileData is required' });
@@ -3138,6 +3792,20 @@ app.post('/api/migration/run', async (req, res) => {
 
 // Integrate Vite middleware for assets/routes in developer vs production
 async function setupLifecycle() {
+  if (isD1RestConfigured()) {
+    try {
+      const hydration = await hydrateMemoryFromD1(dbDocs);
+      if (hydration.connected) {
+        console.log(`[D1 REST BRIDGE] Hydrated ${hydration.importedCount} records from Cloudflare D1.`);
+        restoreAndSynchronizeAccounts();
+      } else if (hydration.error) {
+        console.warn('[D1 REST BRIDGE] Startup hydration skipped:', hydration.error);
+      }
+    } catch (d1Err) {
+      console.warn('[D1 REST BRIDGE] Hydration warning:', d1Err);
+    }
+  }
+
   const isProd = process.env.NODE_ENV === "production";
 
   if (!isProd) {

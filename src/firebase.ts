@@ -3,10 +3,25 @@ import { getAuth, setPersistence, browserLocalPersistence } from 'firebase/auth'
 import firebaseConfig from '../firebase-applet-config.json';
 
 import { getStorage } from './services/storage-adapter';
+import { setAuthTokenProvider } from './services/firestore-adapter';
 
 // Initialize Firebase App for client Auth
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
+
+setAuthTokenProvider(async () => {
+  try {
+    if (auth.currentUser) {
+      return await auth.currentUser.getIdToken();
+    }
+  } catch {
+    // Ignore token fetch errors
+  }
+  if (typeof window !== 'undefined') {
+    return localStorage.getItem('cbt_pin_session_token');
+  }
+  return null;
+});
 
 // Explicitly set browserLocalPersistence for Auth
 if (typeof window !== 'undefined') {

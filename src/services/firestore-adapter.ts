@@ -1,6 +1,36 @@
 // Custom client-side Firestore adapter to redirect all data queries to our server API
 const API_BASE = '/api/db';
 
+let authTokenProvider: (() => Promise<string | null>) | null = null;
+export function setAuthTokenProvider(provider: () => Promise<string | null>) {
+  authTokenProvider = provider;
+}
+
+async function getAuthHeaders(includeJsonContentType = false): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (includeJsonContentType) {
+    headers['Content-Type'] = 'application/json';
+  }
+  try {
+    if (authTokenProvider) {
+      const token = await authTokenProvider();
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+        return headers;
+      }
+    }
+    if (typeof window !== 'undefined') {
+      const pinToken = localStorage.getItem('cbt_pin_session_token');
+      if (pinToken) {
+        headers['Authorization'] = `Bearer ${pinToken}`;
+      }
+    }
+  } catch {
+    // Best-effort auth header
+  }
+  return headers;
+}
+
 export function collection(dbInstance: any, path: string, ...segments: string[]): any {
   const fullPath = [path, ...segments].filter(Boolean).join('/');
   return {
@@ -86,11 +116,13 @@ class DocumentSnapshot {
   id: string;
   ref: any;
   _data: any;
+  _fromError?: boolean;
 
-  constructor(id: string, ref: any, data: any) {
+  constructor(id: string, ref: any, data: any, fromError = false) {
     this.id = id;
     this.ref = ref;
     this._data = data;
+    this._fromError = fromError;
   }
 
   exists() {
@@ -134,13 +166,14 @@ class QuerySnapshot {
 // REST call helpers
 export async function getDoc(docRef: any) {
   try {
-    const res = await fetch(`${API_BASE}/doc?path=${encodeURIComponent(docRef.path)}`);
-    if (!res.ok) throw new Error(`getDoc failed: ${res.statusText}`);
+    const headers = await getAuthHeaders(false);
+    const res = await fetch(`${API_BASE}/doc?path=${encodeURIComponent(docRef.path)}`, { headers });
+    if (!res.ok) throw new Error(`getDoc failed: ${res.status} ${res.statusText}`);
     const body = await res.json();
-    return new DocumentSnapshot(docRef.id, docRef, body.doc);
+    return new DocumentSnapshot(docRef.id, docRef, body.doc, false);
   } catch (err) {
     console.error('getDoc error:', err);
-    return new DocumentSnapshot(docRef.id, docRef, null);
+    return new DocumentSnapshot(docRef.id, docRef, null, true);
   }
 }
 
@@ -153,17 +186,18 @@ export async function getDocs(queryOrColRef: any) {
       body.constraints = queryOrColRef.constraints;
     }
 
+    const headers = await getAuthHeaders(true);
     const res = await fetch(`${API_BASE}/query`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(body)
     });
 
-    if (!res.ok) throw new Error(`getDocs failed: ${res.statusText}`);
+    if (!res.ok) throw new Error(`getDocs failed: ${res.status} ${res.statusText}`);
     const data = await res.json();
     const docs = (data.docs || []).map((d: any) => {
       const id = d.id || d.uid || d.classroomId || d.examId || '';
-      return new DocumentSnapshot(id, doc(null, `${path}/${id}`), d);
+      return new DocumentSnapshot(id, doc(null, `${path}/${id}`), d, false);
     });
     return new QuerySnapshot(docs);
   } catch (err) {
@@ -175,16 +209,20 @@ export async function getDocs(queryOrColRef: any) {
 export async function setDoc(docRef: any, data: any, options?: { merge?: boolean }) {
   try {
     const serialized = serializeData(data);
+    const headers = await getAuthHeaders(true);
     const res = await fetch(`${API_BASE}/doc`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         path: docRef.path,
         data: serialized,
         merge: options?.merge ?? false
       })
     });
-    if (!res.ok) throw new Error(`setDoc failed: ${res.statusText}`);
+    if (!res.ok) {
+      const errData = await res.json().catch(() => null);
+      throw new Error(errData?.error || `setDoc failed: ${res.statusText}`);
+    }
     const result = await res.json();
     
     // Notify onSnapshot listeners
@@ -199,15 +237,19 @@ export async function setDoc(docRef: any, data: any, options?: { merge?: boolean
 export async function addDoc(colRef: any, data: any) {
   try {
     const serialized = serializeData(data);
+    const headers = await getAuthHeaders(true);
     const res = await fetch(`${API_BASE}/collection`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify({
         path: colRef.path,
         data: serialized
       })
     });
-    if (!res.ok) throw new Error(`addDoc failed: ${res.statusText}`);
+    if (!res.ok) {
+      const errData = await res.json().catch(() => null);
+      throw new Error(errData?.error || `addDoc failed: ${res.statusText}`);
+    }
     const result = await res.json();
     
     // Notify onSnapshot listeners
@@ -229,10 +271,15 @@ export async function updateDoc(docRef: any, data: any) {
 
 export async function deleteDoc(docRef: any) {
   try {
+    const headers = await getAuthHeaders(false);
     const res = await fetch(`${API_BASE}/doc?path=${encodeURIComponent(docRef.path)}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      headers
     });
-    if (!res.ok) throw new Error(`deleteDoc failed: ${res.statusText}`);
+    if (!res.ok) {
+      const errData = await res.json().catch(() => null);
+      throw new Error(errData?.error || `deleteDoc failed: ${res.statusText}`);
+    }
     const result = await res.json();
     
     // Notify onSnapshot listeners
@@ -278,12 +325,16 @@ export function writeBatch(dbInstance: any): any {
     },
     async commit() {
       try {
+        const headers = await getAuthHeaders(true);
         const res = await fetch(`${API_BASE}/batch`, {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers,
           body: JSON.stringify({ operations: ops })
         });
-        if (!res.ok) throw new Error(`batch commit failed: ${res.statusText}`);
+        if (!res.ok) {
+          const errData = await res.json().catch(() => null);
+          throw new Error(errData?.error || `batch commit failed: ${res.statusText}`);
+        }
         
         // Notify listeners for all updated paths
         ops.forEach(op => triggerSnapshotListeners(op.path));
@@ -318,6 +369,10 @@ export function onSnapshot(queryOrDocRef: any, onNext: any, onError?: any): any 
     try {
       if (isDoc) {
         const snap = await getDoc(queryOrDocRef);
+        if (snap._fromError) {
+          if (onError) onError(new Error('Transient database error fetching document snapshot'));
+          return;
+        }
         onNext(snap);
       } else {
         const snap = await getDocs(queryOrDocRef);

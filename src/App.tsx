@@ -78,12 +78,17 @@ export default function App() {
   }, [currentUser, currentPath, loading]);
 
   useEffect(() => {
-    // Check if there is a cached custom database-backed PIN user session
+    // Check if there is a cached custom database-backed PIN / Reg#+PIN user session
     const cachedUser = localStorage.getItem('cbt_user');
+    const pinToken = localStorage.getItem('cbt_pin_session_token');
     if (cachedUser) {
       try {
-        const parsed = JSON.parse(cachedUser) as CBTUser;
-        if (parsed && parsed.uid && parsed.uid.startsWith('pin_user_')) {
+        const parsed = JSON.parse(cachedUser) as CBTUser & { registeredMethod?: string };
+        const isPinSession =
+          Boolean(parsed?.uid && parsed.uid.startsWith('pin_user_')) ||
+          parsed?.registeredMethod === 'reg_pin' ||
+          Boolean(pinToken);
+        if (parsed && parsed.uid && isPinSession) {
           setCurrentUser(parsed);
           setLoading(false);
         }
@@ -97,19 +102,51 @@ export default function App() {
       if (firebaseUser) {
         try {
           const email = (firebaseUser.email || '').toLowerCase().trim();
-          const userRef = doc(db, 'users', firebaseUser.uid);
+          const idToken = await firebaseUser.getIdToken().catch(() => '');
           let userData: CBTUser | null = null;
+          let deletedByAdmin = false;
 
-          if (email) {
+          // 1. Authoritative server-side profile sync (checks users, students, staff, firebaseUid, email, and tombstones)
+          try {
+            const syncRes = await fetch('/api/auth/sync-profile', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(idToken ? { Authorization: `Bearer ${idToken}` } : {})
+              },
+              body: JSON.stringify({
+                uid: firebaseUser.uid,
+                email,
+                displayName: firebaseUser.displayName || ''
+              })
+            });
+            if (syncRes.ok) {
+              const syncJson = await syncRes.json();
+              deletedByAdmin = Boolean(syncJson?.deletedByAdmin);
+              if (syncJson?.exists && syncJson?.user) {
+                userData = {
+                  ...syncJson.user,
+                  uid: syncJson.user.uid || syncJson.user.id || firebaseUser.uid,
+                  firebaseUid: firebaseUser.uid
+                };
+              }
+            }
+          } catch (syncErr) {
+            console.warn('[AUTH SYNC] Falling back to client canonical lookup:', syncErr);
+          }
+
+          // 2. Client canonical fallback if sync-profile returned nothing and not deleted
+          if (!userData && !deletedByAdmin && email) {
             const canonical = await getCanonicalUser(db, email);
             if (canonical) {
               userData = {
+                ...canonical.data,
                 name: canonical.name,
                 email,
                 role: isSuperAdminEmail(email) ? 'admin' : canonical.role,
                 approvalStatus: isSuperAdminEmail(email) ? 'approved' : canonical.approvalStatus,
-                ...canonical.data,
-                uid: firebaseUser.uid // Ensure exact Auth UID is linked
+                uid: canonical.uid || firebaseUser.uid,
+                firebaseUid: firebaseUser.uid
               };
             }
           }
@@ -136,61 +173,73 @@ export default function App() {
               return;
             }
 
-            // Sync canonical user state to authoritative users/{uid}
-            await setDoc(userRef, userData, { merge: true });
+            // Preserve canonical record and link Firebase UID without overwriting regNumber or role
+            const canonicalDocId = userData.uid || firebaseUser.uid;
+            await setDoc(doc(db, 'users', canonicalDocId), {
+              ...userData,
+              firebaseUid: firebaseUser.uid
+            }, { merge: true }).catch(() => {});
 
-            // Let user role be as registered - never change their role
             localStorage.setItem('cbt_user', JSON.stringify(userData));
             setCurrentUser(userData);
-          } else {
-            // If user is explicitly the workspace admin, auto-register
-            if (isSuperAdminEmail(email)) {
-              const localUser: CBTUser = {
-                uid: firebaseUser.uid,
-                name: firebaseUser.displayName || 'Tony Gists Admin',
-                email,
-                role: 'admin',
-                joinedAt: new Date().toISOString(),
-                regNumber: 'TG/ADM/' + new Date().getFullYear() + '/' + Math.floor(100000 + Math.random() * 900000),
-                department: 'Examination Board'
-              };
+          } else if (isSuperAdminEmail(email)) {
+            const userRef = doc(db, 'users', firebaseUser.uid);
+            const localUser: CBTUser = {
+              uid: firebaseUser.uid,
+              name: firebaseUser.displayName || 'Tony Gists (Super Admin)',
+              email,
+              role: 'admin',
+              approvalStatus: 'approved',
+              joinedAt: new Date().toISOString(),
+              regNumber: 'TG/ADMIN/012',
+              department: 'STUDENT AFFAIRS'
+            };
 
-              await setDoc(userRef, localUser);
-              localStorage.setItem('cbt_user', JSON.stringify(localUser));
-              setCurrentUser(localUser);
-            } else {
-              // Profile not yet created or deleted from Firestore. Clear cached stale sessions.
-              localStorage.removeItem('cbt_user');
-              sessionStorage.clear();
-              await signOut(auth).catch(() => {});
-              setCurrentUser(null);
+            await setDoc(userRef, localUser, { merge: true });
+            localStorage.setItem('cbt_user', JSON.stringify(localUser));
+            setCurrentUser(localUser);
+          } else {
+            // Only show deletion message if verified tombstone exists
+            localStorage.removeItem('cbt_user');
+            sessionStorage.clear();
+            if (deletedByAdmin) {
+              sessionStorage.setItem('auth_error', "Profile Doesn't Exist: Your dashboard session has been terminated because this account was deleted by the administrator.");
+              sessionStorage.setItem('auth_info', "If you believe this is an error, please reach out to the Super Admin (tonygists@gmail.com) for assistance.");
             }
+            await signOut(auth).catch(() => {});
+            setCurrentUser(null);
           }
         } catch (err) {
           console.error("Error reading auth profile:", err);
           const email = (firebaseUser.email || '').toLowerCase();
-          const cachedUser = localStorage.getItem('cbt_user');
-          let fallbackRole: 'student' | 'admin' | 'staff' = 'student';
-          if (cachedUser) {
+          const cached = localStorage.getItem('cbt_user');
+          if (cached) {
             try {
-              fallbackRole = JSON.parse(cachedUser).role || fallbackRole;
-            } catch (e) {}
+              const parsed = JSON.parse(cached);
+              setCurrentUser(parsed);
+            } catch {}
+          } else if (isSuperAdminEmail(email)) {
+            setCurrentUser({
+              uid: firebaseUser.uid,
+              name: firebaseUser.displayName || 'Tony Gists Admin',
+              email,
+              role: 'admin',
+              approvalStatus: 'approved',
+              joinedAt: new Date().toISOString()
+            });
           }
-          const fallbackUser = {
-            uid: firebaseUser.uid,
-            name: firebaseUser.displayName || email.split('@')[0] || 'User',
-            email,
-            role: fallbackRole,
-            joinedAt: new Date().toISOString()
-          };
-          setCurrentUser(fallbackUser);
         }
       } else {
         const cached = localStorage.getItem('cbt_user');
+        const activePinToken = localStorage.getItem('cbt_pin_session_token');
         if (cached) {
           try {
-            const parsed = JSON.parse(cached) as CBTUser;
-            if (parsed.uid && parsed.uid.startsWith('pin_user_')) {
+            const parsed = JSON.parse(cached) as CBTUser & { registeredMethod?: string };
+            const isPinSession =
+              Boolean(parsed.uid && parsed.uid.startsWith('pin_user_')) ||
+              parsed.registeredMethod === 'reg_pin' ||
+              Boolean(activePinToken);
+            if (isPinSession) {
               setCurrentUser(parsed);
             } else {
               localStorage.removeItem('cbt_user');
@@ -213,19 +262,55 @@ export default function App() {
   useEffect(() => {
     if (!currentUser) return;
 
-    // Do not run active snapshot listeners on simulated demo accounts
-    if (currentUser.uid.startsWith('demo_')) return;
+    // Do not run deletion polling on simulated demo or local PIN accounts
+    if (currentUser.uid.startsWith('demo_') || currentUser.uid.startsWith('pin_user_')) return;
 
     const userRef = doc(db, 'users', currentUser.uid);
     const unsubscribeSnapshot = onSnapshot(userRef, async (snap) => {
       if (!snap.exists()) {
-        console.warn("Active user profile was deleted or removed from Firestore database.");
-        sessionStorage.setItem('auth_error', "Profile Doesn't Exist: Your dashboard session has been terminated because this account was deleted by the administrator.");
-        sessionStorage.setItem('auth_info', "If you believe this is an error, please reach out to the Super Admin (tonygists@gmail.com) for assistance.");
-        
-        localStorage.removeItem('cbt_user');
-        await signOut(auth);
-        setCurrentUser(null);
+        // Never terminate session unless server explicitly confirms admin deletion
+        try {
+          const token =
+            (await auth.currentUser?.getIdToken().catch(() => '')) ||
+            localStorage.getItem('cbt_pin_session_token') ||
+            '';
+          const statusRes = await fetch(
+            `/api/auth/session-status?uid=${encodeURIComponent(currentUser.uid)}&email=${encodeURIComponent(currentUser.email || '')}`,
+            {
+              headers: token ? { Authorization: `Bearer ${token}` } : {}
+            }
+          );
+          if (!statusRes.ok) {
+            // Transient server/database error — keep active session intact
+            return;
+          }
+          const statusData = await statusRes.json();
+
+          if (statusData.exists && statusData.user) {
+            const recovered: CBTUser = {
+              ...currentUser,
+              ...statusData.user,
+              uid: statusData.user.uid || statusData.user.id || currentUser.uid
+            };
+            localStorage.setItem('cbt_user', JSON.stringify(recovered));
+            if (recovered.uid !== currentUser.uid || recovered.role !== currentUser.role) {
+              setCurrentUser(recovered);
+            }
+            return;
+          }
+
+          if (statusData.deletedByAdmin && !isSuperAdminEmail(currentUser.email)) {
+            console.warn("Active user profile confirmed deleted by administrator.");
+            sessionStorage.setItem('auth_error', "Profile Doesn't Exist: Your dashboard session has been terminated because this account was deleted by the administrator.");
+            sessionStorage.setItem('auth_info', "If you believe this is an error, please reach out to the Super Admin (tonygists@gmail.com) for assistance.");
+            localStorage.removeItem('cbt_user');
+            localStorage.removeItem('cbt_pin_session_token');
+            await signOut(auth).catch(() => {});
+            setCurrentUser(null);
+          }
+        } catch (verifyErr) {
+          console.warn("Session status verification skipped due to network error:", verifyErr);
+        }
       } else {
         const data = snap.data() as CBTUser;
         // Also handle real-time status shifts (e.g., approved -> pending/declined) set by admin
@@ -243,7 +328,8 @@ export default function App() {
           sessionStorage.setItem('auth_error', errMsg);
           
           localStorage.removeItem('cbt_user');
-          await signOut(auth);
+          localStorage.removeItem('cbt_pin_session_token');
+          await signOut(auth).catch(() => {});
           setCurrentUser(null);
         }
       }

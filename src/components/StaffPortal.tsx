@@ -412,51 +412,47 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
       const staffEntityKey = editStaffId.trim() || staffUser.uid || staffDocId;
 
       if (editPassportPhoto && editPassportPhoto.startsWith('data:')) {
-        try {
-          const r2Res = await uploadToR2({
-            base64Data: editPassportPhoto,
-            fileName: 'staff_passport.jpg',
-            category: 'staff',
-            entityId: staffEntityKey,
-            subfolder: 'profile'
-          });
-          finalPassportPhoto = r2Res.downloadUrl;
-          passportPhotoMeta = {
-            storageProvider: r2Res.storageProvider,
-            objectKey: r2Res.objectKey,
-            fileName: r2Res.fileName,
-            contentType: r2Res.contentType,
-            size: r2Res.size,
-            uploadedAt: r2Res.uploadedAt,
-            downloadUrl: r2Res.downloadUrl
-          };
-        } catch (r2Err) {
-          console.warn('R2 upload fallback for staff photo:', r2Err);
-        }
+        const r2Res = await uploadToR2({
+          base64Data: editPassportPhoto,
+          fileName: 'staff_passport.jpg',
+          category: 'staff',
+          entityId: staffEntityKey,
+          subfolder: 'profile',
+          replaceObjectKey: staffProfile?.passportPhotoMetadata?.objectKey || staffProfile?.passportPhoto
+        });
+        finalPassportPhoto = r2Res.downloadUrl;
+        passportPhotoMeta = {
+          storageProvider: r2Res.storageProvider,
+          bucketName: r2Res.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+          objectKey: r2Res.objectKey,
+          fileName: r2Res.fileName,
+          contentType: r2Res.contentType,
+          size: r2Res.size,
+          uploadedAt: r2Res.uploadedAt,
+          downloadUrl: r2Res.downloadUrl
+        };
       }
 
       if (editSignature && editSignature.startsWith('data:')) {
-        try {
-          const r2Res = await uploadToR2({
-            base64Data: editSignature,
-            fileName: 'staff_signature.png',
-            category: 'staff',
-            entityId: staffEntityKey,
-            subfolder: 'signature'
-          });
-          finalSignature = r2Res.downloadUrl;
-          signatureMeta = {
-            storageProvider: r2Res.storageProvider,
-            objectKey: r2Res.objectKey,
-            fileName: r2Res.fileName,
-            contentType: r2Res.contentType,
-            size: r2Res.size,
-            uploadedAt: r2Res.uploadedAt,
-            downloadUrl: r2Res.downloadUrl
-          };
-        } catch (r2Err) {
-          console.warn('R2 upload fallback for staff signature:', r2Err);
-        }
+        const r2Res = await uploadToR2({
+          base64Data: editSignature,
+          fileName: 'staff_signature.png',
+          category: 'staff',
+          entityId: staffEntityKey,
+          subfolder: 'signature',
+          replaceObjectKey: staffProfile?.signatureMetadata?.objectKey || staffProfile?.signature
+        });
+        finalSignature = r2Res.downloadUrl;
+        signatureMeta = {
+          storageProvider: r2Res.storageProvider,
+          bucketName: r2Res.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+          objectKey: r2Res.objectKey,
+          fileName: r2Res.fileName,
+          contentType: r2Res.contentType,
+          size: r2Res.size,
+          uploadedAt: r2Res.uploadedAt,
+          downloadUrl: r2Res.downloadUrl
+        };
       }
 
       const updatedStaffData: StaffMember = {

@@ -20,7 +20,8 @@ export type UserRole =
   | 'staff';
 
 export interface R2FileMetadata {
-  storageProvider: 'cloudflare-r2' | 'local-storage-fallback';
+  storageProvider: 'cloudflare-r2';
+  bucketName?: string;
   objectKey: string;
   fileName: string;
   contentType: string;
@@ -1216,7 +1217,7 @@ export function getClassCode(className: string): string {
 export function isSuperAdminEmail(email: string | undefined | null): boolean {
   if (!email) return false;
   const lower = email.toLowerCase().trim();
-  return lower === 'tonygists@gmail.com' || lower === 'tonygists2@gmail.com';
+  return lower === 'tonygists@gmail.com';
 }
 
 export function hasAdminPermission(user: any, permission: string): boolean {

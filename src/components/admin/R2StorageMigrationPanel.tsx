@@ -248,7 +248,7 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
           </div>
           <div className="mt-2">
             <div className="text-2xl font-black text-slate-900 truncate">
-              {status?.bucketName || 'tonygists-sth-storage'}
+              {status?.bucketName || 'tonygists-smart-test-hubtonygists2gmail'}
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5">
               Zero Google egress &bull; S3 Presigned PUT/GET
@@ -507,8 +507,8 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
               <div><code>npx wrangler d1 execute tonygists-sth-db --file=migrations/0002_seed_data.sql</code></div>
             </div>
             <div className="bg-white p-3 rounded-xl border border-slate-200 font-mono text-[11px] space-y-1">
-              <strong className="text-orange-800 font-bold font-sans block text-xs">Cloudflare R2 Storage Commands:</strong>
-              <div><code>npx wrangler r2 bucket create tonygists-sth-storage</code></div>
+              <strong className="text-orange-800 font-bold font-sans block text-xs">Cloudflare R2 Storage Binding:</strong>
+              <div><code>Bucket: tonygists-smart-test-hubtonygists2gmail</code></div>
               <div><code>npx wrangler deploy</code></div>
               <div className="text-slate-500 text-[10px]">Deploys workers with D1, R2, KV, and Durable Object bindings</div>
             </div>

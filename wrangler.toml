@@ -1,0 +1,48 @@
+# Cloudflare Workers & Pages Configuration for Tony Gists SmartTest Hub
+# Uses existing Cloudflare D1 database and R2 storage bucket (do NOT replace).
+
+name = "tonygists-smart-test-hub"
+main = "cloudflare-worker/worker.ts"
+compatibility_date = "2026-01-01"
+compatibility_flags = ["nodejs_compat"]
+
+[assets]
+directory = "dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/api/*", "/upload", "/file/*", "/download/*", "/health", "/sitemap.xml", "/robots.txt"]
+
+# Existing Cloudflare D1 Database
+[[d1_databases]]
+binding = "DB"
+database_name = "tonygists-sth-db"
+database_id = "9de5ceb4-6d44-4c10-8f16-254e5c424284"
+migrations_dir = "migrations"
+
+# Existing Cloudflare R2 Storage Bucket
+[[r2_buckets]]
+binding = "STH_R2_BUCKET"
+bucket_name = "tonygists-smart-test-hubtonygists2gmail"
+
+# Durable Object for Live Classrooms & WebRTC Signaling
+[[durable_objects.bindings]]
+name = "CLASSROOM_ROOM"
+class_name = "ClassroomRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["ClassroomRoom"]
+
+[vars]
+ENVIRONMENT = "production"
+R2_BUCKET_NAME = "tonygists-smart-test-hubtonygists2gmail"
+R2_ENDPOINT = "https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com"
+CLOUDFLARE_D1_DATABASE_ID = "9de5ceb4-6d44-4c10-8f16-254e5c424284"
+FIREBASE_PROJECT_ID = "studio-5890567761-3a334"
+
+# Secrets to configure via `npx wrangler secret put <NAME>` or Cloudflare Dashboard:
+# - FIREBASE_WEB_API_KEY
+# - SESSION_SECRET
+# - PAYSTACK_SECRET_KEY
+# - PAYSTACK_PUBLIC_KEY
+# - SMTP_USER / SMTP_PASS / RESEND_API_KEY

@@ -1335,11 +1335,11 @@ async function getOrArchiveReceiptPdfBuffer(
 ): Promise<{
   buffer: Buffer;
   objectKey?: string;
-  storageProvider: 'cloudflare-r2' | 'local-storage-fallback' | 'on-demand';
+  storageProvider: 'cloudflare-r2' | 'on-demand';
 }> {
   const fingerprint = computeReceiptFingerprint(receiptData);
 
-  if (tx.r2ObjectKey && tx.receiptFingerprint === fingerprint) {
+  if (tx.r2ObjectKey && tx.receiptFingerprint === fingerprint && isR2Configured()) {
     try {
       const downloaded = await downloadFromR2(tx.r2ObjectKey);
       let buf = downloaded.buffer;
@@ -1350,7 +1350,7 @@ async function getOrArchiveReceiptPdfBuffer(
         return {
           buffer: buf,
           objectKey: tx.r2ObjectKey,
-          storageProvider: isR2Configured() ? 'cloudflare-r2' : 'local-storage-fallback'
+          storageProvider: 'cloudflare-r2'
         };
       }
     } catch (r2ReadErr) {
@@ -1371,44 +1371,26 @@ async function getOrArchiveReceiptPdfBuffer(
   const safeReceiptNo = String(receiptData.receiptNumber || receiptData.transactionReference).replace(/[^a-zA-Z0-9._-]/g, '_');
   const objectKey = `school-fees/${safeSchool}/${safeSession}/${safeTerm}/${safeEmail}/receipts/School-Fees-Receipt-${safeReceiptNo}.pdf`;
 
-  try {
-    const uploadRes = await uploadToR2({
-      buffer: pdfBuffer,
-      key: objectKey,
-      contentType: 'application/pdf',
-      fileName: `School-Fees-Receipt-${safeReceiptNo}.pdf`,
-      uploadedBy
-    });
+  const uploadRes = await uploadToR2({
+    buffer: pdfBuffer,
+    key: objectKey,
+    contentType: 'application/pdf',
+    fileName: `School-Fees-Receipt-${safeReceiptNo}.pdf`,
+    uploadedBy,
+    replaceObjectKey: previousObjectKey && previousObjectKey.startsWith('school-fees/') ? previousObjectKey : undefined
+  });
 
-    // Overwrite any stale legacy R2 receipt object so old R2 URLs never serve outdated receipts
-    if (previousObjectKey && previousObjectKey !== objectKey && previousObjectKey.startsWith('school-fees/')) {
-      uploadToR2({
-        buffer: pdfBuffer,
-        key: previousObjectKey,
-        contentType: 'application/pdf',
-        fileName: `School-Fees-Receipt-${safeReceiptNo}.pdf`,
-        uploadedBy
-      }).catch(() => {});
-    }
-
-    tx.r2ObjectKey = uploadRes.objectKey;
-    tx.receiptFingerprint = fingerprint;
-    tx.receiptPdfUrl = `/api/school-fees/receipt/${encodeURIComponent(receiptData.transactionReference)}/pdf`;
-    dbDocs.set(txKey, tx);
-    saveServerDb(dbDocs);
-    return {
-      buffer: pdfBuffer,
-      objectKey: uploadRes.objectKey,
-      storageProvider: uploadRes.storageProvider
-    };
-  } catch (r2Err) {
-    console.warn('[RECEIPT ARCHIVE] R2 archive upload failed, returning freshly generated PDF:', r2Err);
-    return {
-      buffer: pdfBuffer,
-      objectKey: tx.r2ObjectKey,
-      storageProvider: 'on-demand'
-    };
-  }
+  tx.r2ObjectKey = uploadRes.objectKey;
+  tx.r2BucketName = uploadRes.bucketName;
+  tx.receiptFingerprint = fingerprint;
+  tx.receiptPdfUrl = `/api/school-fees/receipt/${encodeURIComponent(receiptData.transactionReference)}/pdf`;
+  dbDocs.set(txKey, tx);
+  saveServerDb(dbDocs);
+  return {
+    buffer: pdfBuffer,
+    objectKey: uploadRes.objectKey,
+    storageProvider: uploadRes.storageProvider
+  };
 }
 
 async function upgradeExistingFeeReceiptsOnBoot() {

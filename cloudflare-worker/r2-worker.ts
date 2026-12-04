@@ -37,41 +37,56 @@ const ALLOWED_MIME_TYPES = new Set([
   'video/mp4'
 ]);
 
-const CORS_HEADERS = {
-  'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Methods': 'GET, POST, DELETE, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
-  'Access-Control-Max-Age': '86400',
-};
+function getCorsHeaders(request: Request): Record<string, string> {
+  const origin = request.headers.get('Origin');
+  const allowOrigin = origin && /^https?:\/\//.test(origin) ? origin : 'https://sth.tonygists.name.ng';
+  return {
+    'Access-Control-Allow-Origin': allowOrigin,
+    'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With',
+    'Vary': 'Origin',
+    'Access-Control-Max-Age': '86400'
+  };
+}
 
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const corsHeaders = getCorsHeaders(request);
 
     // 1. Handle CORS preflight
     if (request.method === 'OPTIONS') {
-      return new Response(null, { headers: CORS_HEADERS });
+      return new Response(null, { headers: corsHeaders });
+    }
+
+    if (!env.STH_R2_BUCKET) {
+      return new Response(
+        JSON.stringify({ error: 'Cloudflare R2 bucket binding (STH_R2_BUCKET) is not configured.' }),
+        { status: 503, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
+      );
     }
 
     try {
-      // 2. Route: POST /upload
-      if (request.method === 'POST' && url.pathname === '/upload') {
+      // 2. Route: POST /upload or PUT /file (upload / replace)
+      if ((request.method === 'POST' && url.pathname === '/upload') || (request.method === 'PUT' && url.pathname === '/file')) {
         const contentType = request.headers.get('content-type') || '';
         let fileBuffer: ArrayBuffer;
         let mimeType = 'application/octet-stream';
         let fileName = 'file.bin';
         let objectKey = '';
+        let replaceObjectKey = '';
 
         if (contentType.includes('application/json')) {
           const body: any = await request.json();
           fileName = body.fileName || 'file.bin';
           const fileData: string = body.fileData || '';
-          objectKey = body.objectKey || body.customObjectKey || '';
+          objectKey = (body.objectKey || body.customObjectKey || '').replace(/\.\./g, '').replace(/^\/+/, '');
+          replaceObjectKey = String(body.replaceObjectKey || '').replace(/^\/api\/r2\/file\//, '').replace(/\.\./g, '').replace(/^\/+/, '');
 
           if (!fileData) {
             return new Response(JSON.stringify({ error: 'fileData required' }), {
               status: 400,
-              headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+              headers: { ...corsHeaders, 'Content-Type': 'application/json' }
             });
           }
 
@@ -88,7 +103,7 @@ export default {
             } else {
               return new Response(JSON.stringify({ error: 'Malformed base64 data URL' }), {
                 status: 400,
-                headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+                headers: { ...corsHeaders, 'Content-Type': 'application/json' }
               });
             }
           } else {
@@ -104,14 +119,15 @@ export default {
           fileBuffer = await request.arrayBuffer();
           mimeType = contentType || 'application/octet-stream';
           fileName = url.searchParams.get('fileName') || 'upload.bin';
-          objectKey = url.searchParams.get('key') || '';
+          objectKey = (url.searchParams.get('key') || '').replace(/\.\./g, '').replace(/^\/+/, '');
+          replaceObjectKey = (url.searchParams.get('replaceKey') || '').replace(/\.\./g, '').replace(/^\/+/, '');
         }
 
         // Limit size: 25MB max
         if (fileBuffer.byteLength > 25 * 1024 * 1024) {
           return new Response(JSON.stringify({ error: 'File size exceeds 25MB limit' }), {
             status: 400,
-            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' }
           });
         }
 
@@ -133,12 +149,17 @@ export default {
           }
         });
 
+        if (replaceObjectKey && replaceObjectKey !== objectKey) {
+          await env.STH_R2_BUCKET.delete(replaceObjectKey).catch(() => {});
+        }
+
         const downloadUrl = `/file/${objectKey}`;
 
         return new Response(
           JSON.stringify({
             success: true,
             storageProvider: 'cloudflare-r2',
+            bucketName: 'tonygists-smart-test-hubtonygists2gmail',
             objectKey,
             fileName,
             contentType: mimeType,
@@ -148,7 +169,7 @@ export default {
           }),
           {
             status: 200,
-            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' }
           }
         );
       }
@@ -156,17 +177,17 @@ export default {
       // 3. Route: GET /file/* or /download/*
       if (request.method === 'GET' && (url.pathname.startsWith('/file/') || url.pathname.startsWith('/download/'))) {
         const isDownload = url.pathname.startsWith('/download/');
-        const objectKey = url.pathname.replace(/^\/(file|download)\//, '').replace(/\.\./g, '');
+        const objectKey = url.pathname.replace(/^\/(file|download)\//, '').replace(/\.\./g, '').replace(/^\/+/, '');
 
         const object = await env.STH_R2_BUCKET.get(objectKey);
         if (!object) {
           return new Response('File not found', {
             status: 404,
-            headers: CORS_HEADERS
+            headers: corsHeaders
           });
         }
 
-        const headers = new Headers(CORS_HEADERS);
+        const headers = new Headers(corsHeaders);
         object.writeHttpMetadata(headers);
         headers.set('etag', object.httpEtag);
         headers.set('Cache-Control', 'public, max-age=31536000, immutable');
@@ -181,19 +202,26 @@ export default {
 
       // 4. Route: DELETE /file
       if (request.method === 'DELETE' && url.pathname === '/file') {
+        const authHeader = request.headers.get('Authorization') || '';
+        if (!authHeader.startsWith('Bearer ')) {
+          return new Response(JSON.stringify({ error: 'Authentication required' }), {
+            status: 401,
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' }
+          });
+        }
         const body: any = await request.json().catch(() => ({}));
         const objectKey = body.objectKey || url.searchParams.get('key');
         if (!objectKey) {
           return new Response(JSON.stringify({ error: 'objectKey required' }), {
             status: 400,
-            headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+            headers: { ...corsHeaders, 'Content-Type': 'application/json' }
           });
         }
 
-        await env.STH_R2_BUCKET.delete(objectKey.replace(/\.\./g, ''));
+        await env.STH_R2_BUCKET.delete(objectKey.replace(/\.\./g, '').replace(/^\/+/, ''));
         return new Response(JSON.stringify({ success: true, deletedKey: objectKey }), {
           status: 200,
-          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         });
       }
 
@@ -201,18 +229,19 @@ export default {
       return new Response(
         JSON.stringify({
           service: 'Tonygists Smart Test Hub R2 Storage Worker',
+          bucketName: 'tonygists-smart-test-hubtonygists2gmail',
           status: 'online',
           timestamp: new Date().toISOString()
         }),
         {
           status: 200,
-          headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+          headers: { ...corsHeaders, 'Content-Type': 'application/json' }
         }
       );
     } catch (err: any) {
       return new Response(JSON.stringify({ error: err.message || 'Worker internal error' }), {
         status: 500,
-        headers: { ...CORS_HEADERS, 'Content-Type': 'application/json' }
+        headers: { ...corsHeaders, 'Content-Type': 'application/json' }
       });
     }
   }

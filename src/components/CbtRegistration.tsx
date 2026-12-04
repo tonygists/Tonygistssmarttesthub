@@ -17,8 +17,9 @@ import {
   Loader2
 } from 'lucide-react';
 import { motion } from 'motion/react';
-import { collection, addDoc, getDocs, query, where, db, storage, ref, uploadBytes, getDownloadURL } from '../firebase';
-import { CbtRegistration as CbtRegistrationType } from '../types';
+import { collection, addDoc, getDocs, query, where, db } from '../firebase';
+import { uploadToR2 } from '../services/r2-client';
+import { CbtRegistration as CbtRegistrationType, R2FileMetadata } from '../types';
 // @ts-ignore
 import logoUrl from '../assets/images/tonygists_logo_1781254317413.jpg';
 
@@ -160,26 +161,27 @@ export default function CbtRegistration({ currentUser, onClose }: CbtRegistratio
         throw new Error('A CBT Registration has already been submitted with this phone number.');
       }
 
-      // 2. Upload passport photo to Cloudflare R2
-      let finalPassportUrl = passportPhoto;
-      let passportMetadata: any = null;
-
-      try {
-        const normEmail = email.trim().toLowerCase().replace(/[^a-zA-Z0-9_\-]/g, '_');
-        const photoKey = `students/${normEmail}/profile/passport_${Date.now()}.jpg`;
-        const photoRef = ref(storage, photoKey);
-        const uploadResult = await uploadBytes(photoRef, passportPhoto, {
-          contentType: 'image/jpeg',
-          uploadedBy: email.trim().toLowerCase(),
-          customMetadata: {
-            fullName: fullName.trim()
-          }
-        });
-        finalPassportUrl = await getDownloadURL(uploadResult.ref);
-        passportMetadata = uploadResult.metadata;
-      } catch (uploadErr) {
-        console.warn('R2 passport upload fallback:', uploadErr);
-      }
+      // 2. Upload passport photo strictly to Cloudflare R2
+      const normEmail = email.trim().toLowerCase().replace(/[^a-zA-Z0-9_\-]/g, '_');
+      const r2Res = await uploadToR2({
+        base64Data: passportPhoto,
+        fileName: passportFileName || 'passport.jpg',
+        category: 'cbt_registrations',
+        entityId: normEmail,
+        subfolder: 'passport'
+      });
+      const finalPassportUrl = r2Res.downloadUrl;
+      const passportMetadata: R2FileMetadata = {
+        storageProvider: r2Res.storageProvider,
+        bucketName: r2Res.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+        objectKey: r2Res.objectKey,
+        fileName: r2Res.fileName,
+        contentType: r2Res.contentType,
+        size: r2Res.size,
+        uploadedAt: r2Res.uploadedAt,
+        uploadedBy: email.trim().toLowerCase(),
+        downloadUrl: r2Res.downloadUrl
+      };
 
       // 3. Prepare database model payload
       const payload: Omit<CbtRegistrationType, 'id'> = {
@@ -193,8 +195,8 @@ export default function CbtRegistration({ currentUser, onClose }: CbtRegistratio
         preferredDate,
         preferredCenter,
         passportPhoto: finalPassportUrl,
-        passportPhotoMetadata: passportMetadata || undefined,
-        storageProvider: passportMetadata ? 'cloudflare-r2' : undefined,
+        passportPhotoMetadata: passportMetadata,
+        storageProvider: 'cloudflare-r2',
         paymentRef: paymentRef.trim(),
         notes: notes.trim() || "",
         status: 'Pending',

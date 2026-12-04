@@ -29,7 +29,7 @@ export interface UploadResult {
     timeCreated: string;
     updated: string;
     customMetadata?: Record<string, string>;
-    storageProvider: 'cloudflare-r2' | 'local-storage-fallback';
+    storageProvider: 'cloudflare-r2';
   };
   url: string;
   downloadUrl: string;
@@ -41,7 +41,7 @@ const presignedUrlCache = new Map<string, { url: string; expiresAt: number }>();
 export function getStorage() {
   return {
     type: 'r2-storage',
-    app: { name: 'tonygists-sth-cloudflare-r2' }
+    app: { name: 'tonygists-smart-test-hubtonygists2gmail' }
   };
 }
 
@@ -130,31 +130,51 @@ export async function uploadBytes(
 
     const { uploadUrl } = await signRes.json();
 
-    // 2. Direct Upload: Browser directly sends file bytes to Cloudflare R2
-    let storageProvider: 'cloudflare-r2' | 'local-storage-fallback' = 'cloudflare-r2';
-
-    if (uploadUrl.startsWith('http://') || uploadUrl.startsWith('https://')) {
-      const r2UploadRes = await fetch(uploadUrl, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': contentType
-        },
-        body: blobBody
-      });
-
-      if (!r2UploadRes.ok) {
-        throw new Error(`Direct Cloudflare R2 upload failed (${r2UploadRes.status})`);
+    // 2. Upload directly to Cloudflare R2 (via Presigned PUT or R2 API upload route)
+    let uploaded = false;
+    if (uploadUrl && (uploadUrl.startsWith('http://') || uploadUrl.startsWith('https://'))) {
+      try {
+        const r2UploadRes = await fetch(uploadUrl, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': contentType
+          },
+          body: blobBody
+        });
+        if (!r2UploadRes.ok) {
+          throw new Error(`Direct Cloudflare R2 upload failed (${r2UploadRes.status})`);
+        }
+        uploaded = true;
+      } catch (directErr) {
+        console.warn('Direct presigned PUT unavailable, using authenticated R2 upload endpoint:', directErr);
       }
-    } else {
-      // Fallback endpoint for local development
-      const fallbackFormData = new FormData();
-      fallbackFormData.append('file', blobBody, fileName);
-      fallbackFormData.append('objectKey', objectKey);
-      await fetch(uploadUrl, {
-        method: 'POST',
-        body: fallbackFormData
+    }
+
+    if (!uploaded) {
+      const base64Data = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = reject;
+        reader.readAsDataURL(blobBody);
       });
-      storageProvider = 'local-storage-fallback';
+      const proxyRes = await fetch('/api/r2/upload', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          fileData: base64Data,
+          fileName,
+          customObjectKey: objectKey,
+          contentType
+        })
+      });
+      if (!proxyRes.ok) {
+        const errBody = await proxyRes.json().catch(() => ({}));
+        throw new Error(errBody.error || `Cloudflare R2 upload failed (${proxyRes.status})`);
+      }
+      const proxyJson = await proxyRes.json();
+      if (proxyJson.storageProvider !== 'cloudflare-r2') {
+        throw new Error('Storage upload did not persist to Cloudflare R2.');
+      }
     }
 
     const downloadPath = `/api/r2/file/${objectKey}`;
@@ -167,14 +187,14 @@ export async function uploadBytes(
       },
       metadata: {
         name: fileName,
-        bucket: 'cloudflare-r2',
+        bucket: 'tonygists-smart-test-hubtonygists2gmail',
         fullPath: objectKey,
         size: blobBody.size,
         contentType,
         timeCreated: new Date().toISOString(),
         updated: new Date().toISOString(),
         customMetadata: metadata?.customMetadata,
-        storageProvider
+        storageProvider: 'cloudflare-r2'
       },
       url: downloadPath,
       downloadUrl: downloadPath

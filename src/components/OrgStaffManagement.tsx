@@ -36,6 +36,7 @@ import {
 } from '../firebase';
 import { compressAndFormatImage } from '../utils/imageCompressor';
 import { saveStaffMember } from '../utils/staffUtils';
+import { deleteFromR2 } from '../services/r2-client';
 import { StaffIdCard } from './StaffIdCard';
 import SignatureCapture from './SignatureCapture';
 import { AdminAttendanceManagement } from './admin/AdminAttendanceManagement';
@@ -585,8 +586,25 @@ export default function OrgStaffManagement({
       return;
     }
     try {
+      const r2Keys = new Set<string>();
+      const collectKey = (val?: string) => {
+        if (!val) return;
+        if (val.startsWith('/api/r2/file/')) {
+          r2Keys.add(val.replace(/^\/api\/r2\/file\//, '').split('?')[0]);
+        } else if (!val.startsWith('data:') && !val.startsWith('http')) {
+          r2Keys.add(val.replace(/^\/+/, ''));
+        }
+      };
+      if (st.passportPhotoMetadata?.objectKey) r2Keys.add(st.passportPhotoMetadata.objectKey);
+      if (st.signatureMetadata?.objectKey) r2Keys.add(st.signatureMetadata.objectKey);
+      collectKey(st.passportPhoto);
+      collectKey(st.signature);
+
       await deleteDoc(doc(db, 'staff', st.id));
       await deleteDoc(doc(db, 'users', st.id)).catch(() => {});
+      if (r2Keys.size > 0) {
+        await Promise.allSettled(Array.from(r2Keys).map((key) => deleteFromR2(key).catch(() => false)));
+      }
       alert(`✓ Staff profile for ${renderSafeString(st.fullName) || 'Staff'} deleted successfully.`);
     } catch (err: any) {
       console.error("Error deleting staff profile:", err);
@@ -776,8 +794,6 @@ export default function OrgStaffManagement({
         szStr = (file.size / (1024 * 1024)).toFixed(1) + ' MB';
       }
 
-      let fileUrl = '';
-      let storageProvider = 'cloudflare-r2';
       const programId = editingTraining?.id || 'general';
       const storageKey = `learning-materials/${programId}/${file.name.replace(/[^a-zA-Z0-9_\-\.]/g, '_')}`;
 
@@ -786,34 +802,29 @@ export default function OrgStaffManagement({
         const uploadSnapshot = await uploadBytes(fileRef, file, {
           contentType: file.type
         });
-        fileUrl = await getDownloadURL(uploadSnapshot.ref);
-      } catch (uploadErr) {
-        console.warn('R2 material upload fallback:', uploadErr);
-        // Fallback to base64
-        fileUrl = await new Promise<string>((res) => {
-          const reader = new FileReader();
-          reader.onload = (e) => res(e.target?.result as string);
-          reader.readAsDataURL(file);
-        });
-        storageProvider = 'local';
-      }
+        const fileUrl = await getDownloadURL(uploadSnapshot.ref);
 
-      const newAttachment: CourseAttachment = {
-        id: 'att_' + Math.random().toString(36).substring(2, 9),
-        fileName: file.name,
-        fileType: fType,
-        fileUrl,
-        fileSize: szStr,
-        uploadedAt: new Date().toISOString(),
-        storageProvider,
-        objectKey: storageKey
-      };
+        const newAttachment: CourseAttachment = {
+          id: 'att_' + Math.random().toString(36).substring(2, 9),
+          fileName: file.name,
+          fileType: fType,
+          fileUrl,
+          fileSize: szStr,
+          uploadedAt: new Date().toISOString(),
+          storageProvider: 'cloudflare-r2',
+          objectKey: storageKey
+        };
 
-      setModAttachments((prev) => [...prev, newAttachment]);
-      if (!modContentUrl) {
-        setModContentUrl(fileUrl);
+        setModAttachments((prev) => [...prev, newAttachment]);
+        if (!modContentUrl) {
+          setModContentUrl(fileUrl);
+        }
+      } catch (uploadErr: any) {
+        console.error('R2 material upload error:', uploadErr);
+        alert(`Failed to upload "${file.name}" to Cloudflare R2: ${uploadErr?.message || 'Storage error'}`);
+      } finally {
+        setUploadingFile(false);
       }
-      setUploadingFile(false);
     });
   };
 
