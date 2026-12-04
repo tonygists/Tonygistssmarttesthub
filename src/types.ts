@@ -1220,6 +1220,59 @@ export function isSuperAdminEmail(email: string | undefined | null): boolean {
   return lower === 'tonygists@gmail.com';
 }
 
+export function getCanonicalRoleForKnownEmail(email: string | undefined | null): 'admin' | 'student' | 'staff' | null {
+  if (!email) return null;
+  const lower = email.toLowerCase().trim();
+  if (lower === 'tonygists@gmail.com') return 'admin';
+  if (lower === 'tonygists2@gmail.com') return 'student';
+  if (lower === 'tonygiststv@gmail.com') return 'staff';
+  return null;
+}
+
+export function enforceCanonicalUserRole<T extends Partial<CBTUser> & { email?: string; role?: any }>(user: T): T {
+  if (!user || !user.email) return user;
+  const lower = String(user.email).toLowerCase().trim();
+
+  if (lower === 'tonygists@gmail.com') {
+    const rawReg = String(user.regNumber || '').trim();
+    const isAccidentalStudentReg = !rawReg || rawReg.toUpperCase().startsWith('TG/STU/');
+    const rawDept = String(user.department || '').trim();
+    const isAccidentalStudentDept = !rawDept || rawDept === 'Computer Science';
+    const rawName = String(user.name || '').trim();
+    return {
+      ...user,
+      email: lower,
+      role: 'admin',
+      approvalStatus: 'approved',
+      regNumber: isAccidentalStudentReg ? 'TG/ADMIN/012' : rawReg,
+      department: isAccidentalStudentDept ? 'STUDENT AFFAIRS' : rawDept,
+      name: (!rawName || rawName === 'Tony Gists') ? 'Tony Gists (Super Admin)' : rawName
+    };
+  }
+
+  if (lower === 'tonygists2@gmail.com') {
+    return {
+      ...user,
+      email: lower,
+      role: 'student',
+      approvalStatus: user.approvalStatus || 'approved'
+    };
+  }
+
+  if (lower === 'tonygiststv@gmail.com') {
+    return {
+      ...user,
+      email: lower,
+      role: 'staff',
+      approvalStatus: user.approvalStatus || 'approved',
+      staffId: user.staffId || user.regNumber || 'STF/2026/764322',
+      regNumber: user.regNumber || user.staffId || 'STF/2026/764322'
+    };
+  }
+
+  return user;
+}
+
 export function hasAdminPermission(user: any, permission: string): boolean {
   if (!user) return false;
   if (isSuperAdminEmail(user.email)) return true;

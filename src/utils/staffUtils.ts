@@ -9,7 +9,7 @@ import {
   getDocs,
   deleteDoc
 } from 'firebase/firestore';
-import { StaffMember, CBTUser } from '../types';
+import { StaffMember, CBTUser, isSuperAdminEmail, getCanonicalRoleForKnownEmail } from '../types';
 import { uploadToR2 } from '../services/r2-client';
 
 /**
@@ -360,15 +360,22 @@ export async function getCanonicalUser(
   const qUsers = query(collection(db, 'users'), where('email', '==', normalizedEmail));
   const usersSnap = await getDocs(qUsers);
   if (!usersSnap.empty) {
-    const docSnap = usersSnap.docs[0];
-    const data = docSnap.data();
-    
+    // If multiple user docs exist for the same email, prefer the one matching the canonical role
+    const knownRole = getCanonicalRoleForKnownEmail(normalizedEmail);
+    const preferredDocSnap =
+      (knownRole
+        ? usersSnap.docs.find((d) => String(d.data()?.role || '').toLowerCase() === knownRole)
+        : null) || usersSnap.docs[0];
+    const data = preferredDocSnap.data();
+
     // Map any alternative status field to approvalStatus consistently
     const rawStatus = data.approvalStatus || data.approval_status || data.status || 'approved';
     let approvalStatus: 'approved' | 'pending' | 'rejected' | 'terminated' = 'approved';
     const cleanStatus = String(rawStatus).toLowerCase();
-    
-    if (cleanStatus === 'pending') {
+
+    if (isSuperAdminEmail(normalizedEmail)) {
+      approvalStatus = 'approved';
+    } else if (cleanStatus === 'pending') {
       approvalStatus = 'pending';
     } else if (cleanStatus === 'declined' || cleanStatus === 'rejected') {
       approvalStatus = 'rejected';
@@ -376,12 +383,35 @@ export async function getCanonicalUser(
       approvalStatus = 'terminated';
     }
 
+    const resolvedRole: 'student' | 'admin' | 'staff' = isSuperAdminEmail(normalizedEmail)
+      ? 'admin'
+      : (knownRole || ((data.role || 'student') as 'student' | 'admin' | 'staff'));
+
     return {
-      uid: docSnap.id,
-      role: (data.role || 'student') as 'student' | 'admin' | 'staff',
+      uid: preferredDocSnap.id,
+      role: resolvedRole,
       approvalStatus,
-      name: data.name || data.fullName || normalizedEmail.split('@')[0],
-      data: { ...data, uid: docSnap.id, approvalStatus }
+      name: isSuperAdminEmail(normalizedEmail)
+        ? (data.name && data.name !== 'Tony Gists' ? data.name : 'Tony Gists (Super Admin)')
+        : (data.name || data.fullName || normalizedEmail.split('@')[0]),
+      data: {
+        ...data,
+        uid: preferredDocSnap.id,
+        role: resolvedRole,
+        approvalStatus,
+        ...(isSuperAdminEmail(normalizedEmail)
+          ? {
+              regNumber:
+                data.regNumber && !String(data.regNumber).toUpperCase().startsWith('TG/STU/')
+                  ? data.regNumber
+                  : 'TG/ADMIN/012',
+              department:
+                data.department && data.department !== 'Computer Science'
+                  ? data.department
+                  : 'STUDENT AFFAIRS'
+            }
+          : {})
+      }
     };
   }
 
@@ -447,6 +477,50 @@ export function canAccessStaff(user: { approvalStatus?: string; role?: string } 
  */
 export async function normalizeAndCleanupDatabase(db: any): Promise<void> {
   try {
+    // 0. Normalize tonygists@gmail.com (Super Admin — never student/staff)
+    const adminEmail = 'tonygists@gmail.com';
+    const qAdmin = query(collection(db, 'users'), where('email', '==', adminEmail));
+    const snapAdmin = await getDocs(qAdmin);
+    let canonicalAdmin: any = null;
+    let canonicalAdminUid = 'GIAEHjdE3hPdJaMPw2Tow95qeoL2';
+
+    if (!snapAdmin.empty) {
+      const preferred =
+        snapAdmin.docs.find((d) => String(d.data()?.role || '').toLowerCase() === 'admin' || d.id === canonicalAdminUid) ||
+        snapAdmin.docs[0];
+      canonicalAdmin = preferred.data();
+      canonicalAdminUid = preferred.id;
+
+      // Ensure every duplicate doc for tonygists@gmail.com is also repaired to admin
+      for (const d of snapAdmin.docs) {
+        const dData = d.data() || {};
+        if (dData.role !== 'admin' || String(dData.regNumber || '').toUpperCase().startsWith('TG/STU/')) {
+          await setDoc(doc(db, 'users', d.id), {
+            uid: d.id,
+            email: adminEmail,
+            role: 'admin',
+            approvalStatus: 'approved',
+            name: dData.name && dData.name !== 'Tony Gists' ? dData.name : 'Tony Gists (Super Admin)',
+            regNumber: dData.regNumber && !String(dData.regNumber).toUpperCase().startsWith('TG/STU/') ? dData.regNumber : 'TG/ADMIN/012',
+            department: dData.department && dData.department !== 'Computer Science' ? dData.department : 'STUDENT AFFAIRS'
+          }, { merge: true }).catch(() => {});
+        }
+      }
+    }
+
+    const existingAdminReg = String(canonicalAdmin?.regNumber || '').trim();
+    const existingAdminDept = String(canonicalAdmin?.department || '').trim();
+    await setDoc(doc(db, 'users', canonicalAdminUid), {
+      uid: canonicalAdminUid,
+      email: adminEmail,
+      role: 'admin',
+      approvalStatus: 'approved',
+      name: canonicalAdmin?.name && canonicalAdmin.name !== 'Tony Gists' ? canonicalAdmin.name : 'Tony Gists (Super Admin)',
+      regNumber: existingAdminReg && !existingAdminReg.toUpperCase().startsWith('TG/STU/') ? existingAdminReg : 'TG/ADMIN/012',
+      department: existingAdminDept && existingAdminDept !== 'Computer Science' ? existingAdminDept : 'STUDENT AFFAIRS',
+      joinedAt: canonicalAdmin?.joinedAt || '2026-06-09T13:46:59.723Z'
+    }, { merge: true }).catch(() => {});
+
     // 1. Normalize tonygists2@gmail.com (student)
     const email2 = 'tonygists2@gmail.com';
     const q2 = query(collection(db, 'users'), where('email', '==', email2));

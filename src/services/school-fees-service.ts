@@ -1488,10 +1488,19 @@ export function registerSchoolFeesRoutes(
         }
       }
 
+      const canonicalPinRole =
+        cleanEmail === 'tonygists@gmail.com'
+          ? 'admin'
+          : cleanEmail === 'tonygists2@gmail.com'
+          ? 'student'
+          : cleanEmail === 'tonygiststv@gmail.com'
+          ? 'staff'
+          : (matchedUser?.role || 'student');
+
       const token = issuePinSessionToken({
         uid: matchedUser?.uid || `pin_user_${cleanPin}`,
         email: cleanEmail,
-        role: matchedUser?.role || 'student'
+        role: canonicalPinRole
       });
 
       return res.json({ success: true, token });

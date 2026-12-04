@@ -2289,6 +2289,26 @@ function sanitizeDbDoc(colPath: string, doc: any, isAdminCaller: boolean): any {
   return copy;
 }
 
+function findAllDocsByEmail(prefix: string, email: string): Array<{ path: string; doc: DbDoc }> {
+  const norm = email.toLowerCase().trim();
+  if (!norm) return [];
+  const results: Array<{ path: string; doc: DbDoc }> = [];
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith(prefix) && v?.email && String(v.email).toLowerCase().trim() === norm) {
+      results.push({ path: k, doc: v });
+    }
+  }
+  return results;
+}
+
+function getKnownCanonicalRole(email: string): 'admin' | 'student' | 'staff' | null {
+  const norm = email.toLowerCase().trim();
+  if (norm === SUPER_ADMIN_EMAIL) return 'admin';
+  if (norm === 'tonygists2@gmail.com') return 'student';
+  if (norm === 'tonygiststv@gmail.com') return 'staff';
+  return null;
+}
+
 function resolveCanonicalAccountMemory(params: { uid?: string; email?: string; displayName?: string }): {
   exists: boolean;
   deletedByAdmin: boolean;
@@ -2299,14 +2319,24 @@ function resolveCanonicalAccountMemory(params: { uid?: string; email?: string; d
   const email = String(params.email || '').toLowerCase().trim();
   const displayName = String(params.displayName || '').trim();
   const isSuperAdmin = email === SUPER_ADMIN_EMAIL;
+  const knownRole = getKnownCanonicalRole(email);
 
+  const allUserMatches = email ? findAllDocsByEmail('users/', email) : [];
   let userMatch = uid ? findUserDocByAnyUid(uid) : null;
-  if (!userMatch && email) {
-    userMatch = findDocByEmail('users/', email);
+  if (isSuperAdmin && allUserMatches.length > 0) {
+    // Prefer canonical Super Admin record over any accidental duplicate
+    userMatch =
+      allUserMatches.find((m) => m.path === 'users/GIAEHjdE3hPdJaMPw2Tow95qeoL2') ||
+      allUserMatches.find((m) => String(m.doc?.role || '').toLowerCase() === 'admin' && !String(m.doc?.regNumber || '').toUpperCase().startsWith('TG/STU/')) ||
+      allUserMatches[0];
+  } else if (!userMatch && allUserMatches.length > 0) {
+    userMatch =
+      (knownRole ? allUserMatches.find((m) => String(m.doc?.role || '').toLowerCase() === knownRole) : null) ||
+      allUserMatches[0];
   }
 
-  let studentMatch = uid && dbDocs.get(`students/${uid}`) ? { path: `students/${uid}`, doc: dbDocs.get(`students/${uid}`)! } : null;
-  if (!studentMatch && email) {
+  let studentMatch = !isSuperAdmin && uid && dbDocs.get(`students/${uid}`) ? { path: `students/${uid}`, doc: dbDocs.get(`students/${uid}`)! } : null;
+  if (!isSuperAdmin && !studentMatch && email) {
     studentMatch = findDocByEmail('students/', email);
   }
 
@@ -2327,7 +2357,7 @@ function resolveCanonicalAccountMemory(params: { uid?: string; email?: string; d
       ...(uid ? { firebaseUid: uid } : {}),
       email: String(source.email || email).toLowerCase().trim(),
       name: source.fullName || source.name || displayName || email.split('@')[0],
-      role: isSuperAdmin ? 'admin' : (source.role || inferredRole),
+      role: isSuperAdmin ? 'admin' : (knownRole || source.role || inferredRole),
       approvalStatus: isSuperAdmin ? 'approved' : (source.approvalStatus || 'approved'),
       regNumber: source.studentId || source.staffId || source.regNumber || '',
       staffId: source.staffId || '',
@@ -2349,7 +2379,7 @@ function resolveCanonicalAccountMemory(params: { uid?: string; email?: string; d
       uid: adminId,
       firebaseUid: uid || adminId,
       email: SUPER_ADMIN_EMAIL,
-      name: displayName || 'Tony Gists (Super Admin)',
+      name: displayName && displayName !== 'Tony Gists' ? displayName : 'Tony Gists (Super Admin)',
       role: 'admin',
       approvalStatus: 'approved',
       regNumber: 'TG/ADMIN/012',
@@ -2380,28 +2410,74 @@ function resolveCanonicalAccountMemory(params: { uid?: string; email?: string; d
   }
 
   const u = userMatch.doc;
-  const stu = studentMatch?.doc;
-  const stf = staffMatch?.doc;
-  const canonicalRole = isSuperAdmin ? 'admin' : (u.role || (stf ? 'staff' : 'student'));
+  const stu = isSuperAdmin ? undefined : studentMatch?.doc;
+  const stf = isSuperAdmin ? undefined : staffMatch?.doc;
+  const resolvedEmail = (u.email || email).toLowerCase().trim();
+  const effectiveKnownRole = getKnownCanonicalRole(resolvedEmail);
+  const canonicalRole = isSuperAdmin
+    ? 'admin'
+    : (effectiveKnownRole || u.role || (stf ? 'staff' : 'student'));
+
+  const rawReg = String(u.regNumber || stu?.studentId || stf?.staffId || '').trim();
+  const resolvedReg = isSuperAdmin
+    ? (!rawReg || rawReg.toUpperCase().startsWith('TG/STU/') ? 'TG/ADMIN/012' : rawReg)
+    : (rawReg || (canonicalRole === 'staff' ? (u.staffId || stf?.staffId || 'STF/2026/764322') : ''));
+
+  const rawDept = String(u.department || '').trim();
+  const resolvedDept = isSuperAdmin
+    ? (!rawDept || rawDept === 'Computer Science' ? 'STUDENT AFFAIRS' : rawDept)
+    : (u.department || stu?.department || stf?.departmentName || '');
+
+  const rawName = String(u.name || '').trim();
+  const resolvedName = isSuperAdmin && (!rawName || rawName === 'Tony Gists')
+    ? 'Tony Gists (Super Admin)'
+    : (u.name || stu?.fullName || stf?.fullName || displayName || resolvedEmail.split('@')[0]);
+
   const enriched: DbDoc = {
     ...u,
     id: u.id || userMatch.path.split('/').pop(),
     uid: u.uid || u.id || userMatch.path.split('/').pop(),
-    email: (u.email || email).toLowerCase().trim(),
+    email: resolvedEmail,
+    name: resolvedName,
     role: canonicalRole,
     approvalStatus: isSuperAdmin ? 'approved' : (u.approvalStatus || 'approved'),
-    regNumber: u.regNumber || stu?.studentId || stf?.staffId || '',
-    staffId: u.staffId || stf?.staffId || '',
-    studentId: u.studentId || stu?.studentId || '',
-    schoolId: u.schoolId || stu?.schoolId || stf?.schoolId || '',
-    schoolName: u.schoolName || stu?.schoolName || stf?.schoolName || ''
+    regNumber: resolvedReg,
+    staffId: isSuperAdmin ? '' : (u.staffId || stf?.staffId || ''),
+    studentId: isSuperAdmin ? '' : (u.studentId || stu?.studentId || ''),
+    department: resolvedDept,
+    schoolId: isSuperAdmin ? '' : (u.schoolId || stu?.schoolId || stf?.schoolId || ''),
+    schoolName: isSuperAdmin ? '' : (u.schoolName || stu?.schoolName || stf?.schoolName || '')
   };
 
-  if (uid && u.firebaseUid !== uid) {
-    enriched.firebaseUid = uid;
-    enriched.lastLoginAt = new Date().toISOString();
+  const needsPersistedRepair =
+    u.role !== canonicalRole ||
+    (isSuperAdmin && (u.regNumber !== resolvedReg || u.approvalStatus !== 'approved' || u.department !== resolvedDept)) ||
+    (uid && u.firebaseUid !== uid);
+
+  if (needsPersistedRepair) {
+    if (uid && u.firebaseUid !== uid) {
+      enriched.firebaseUid = uid;
+      enriched.lastLoginAt = new Date().toISOString();
+    }
     dbDocs.set(userMatch.path, enriched);
     changed = true;
+  }
+
+  // Also repair any duplicate users/* doc for Super Admin so queries never see a stale student role
+  if (isSuperAdmin && allUserMatches.length > 1) {
+    for (const m of allUserMatches) {
+      if (m.path !== userMatch.path && (m.doc.role !== 'admin' || String(m.doc.regNumber || '').toUpperCase().startsWith('TG/STU/'))) {
+        dbDocs.set(m.path, {
+          ...m.doc,
+          role: 'admin',
+          approvalStatus: 'approved',
+          regNumber: 'TG/ADMIN/012',
+          department: 'STUDENT AFFAIRS',
+          name: 'Tony Gists (Super Admin)'
+        });
+        changed = true;
+      }
+    }
   }
 
   if (changed) {
@@ -2437,9 +2513,32 @@ function restoreAndSynchronizeAccounts(): {
         v.approvalStatus = 'approved';
         updated = true;
       }
-      if (em === SUPER_ADMIN_EMAIL && v.role !== 'admin') {
-        v.role = 'admin';
-        v.approvalStatus = 'approved';
+      if (em === SUPER_ADMIN_EMAIL) {
+        if (v.role !== 'admin') {
+          v.role = 'admin';
+          updated = true;
+        }
+        if (v.approvalStatus !== 'approved') {
+          v.approvalStatus = 'approved';
+          updated = true;
+        }
+        if (!v.regNumber || String(v.regNumber).toUpperCase().startsWith('TG/STU/')) {
+          v.regNumber = 'TG/ADMIN/012';
+          updated = true;
+        }
+        if (!v.department || v.department === 'Computer Science') {
+          v.department = 'STUDENT AFFAIRS';
+          updated = true;
+        }
+        if (!v.name || v.name === 'Tony Gists') {
+          v.name = 'Tony Gists (Super Admin)';
+          updated = true;
+        }
+      } else if (em === 'tonygists2@gmail.com' && v.role !== 'student') {
+        v.role = 'student';
+        updated = true;
+      } else if (em === 'tonygiststv@gmail.com' && v.role !== 'staff') {
+        v.role = 'staff';
         updated = true;
       }
       if (updated) {

@@ -11,7 +11,7 @@ import heroBannerUrl from '../assets/images/homepage_hero_banner_1788936877621.j
 // @ts-ignore
 import logoUrl from '../assets/images/tonygists_logo_1781254317413.jpg';
 
-import { CBTUser, getSchoolPrefix, getClassCode, isSuperAdminEmail } from '../types';
+import { CBTUser, getSchoolPrefix, getClassCode, isSuperAdminEmail, getCanonicalRoleForKnownEmail, enforceCanonicalUserRole } from '../types';
 import { saveStaffMember, syncStaffProfileOnLogin, getCanonicalUser, canAccessStaff } from '../utils/staffUtils';
 
 interface SignupLoginProps {
@@ -119,20 +119,24 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
       }
 
       if (existingData) {
-        // Preserve canonical role unless Super Admin email
+        const normalizedExisting = enforceCanonicalUserRole({
+          ...existingData,
+          email: normalizedEmail
+        });
+        // Preserve canonical role unless Super Admin email or known canonical account
         const resolvedRole: 'student' | 'admin' | 'staff' = isSuperAdmin
           ? 'admin'
-          : (existingData.role || 'student');
-        const canonicalUid = existingData.uid || uid;
+          : ((normalizedExisting.role as 'student' | 'admin' | 'staff') || 'student');
+        const canonicalUid = normalizedExisting.uid || uid;
 
         // If staff account, ensure staff profile stays synced non-destructively
         if (resolvedRole === 'staff') {
-          await syncStaffProfileOnLogin(db, { uid: canonicalUid, email: normalizedEmail, displayName: existingData.name }, existingData);
+          await syncStaffProfileOnLogin(db, { uid: canonicalUid, email: normalizedEmail, displayName: normalizedExisting.name }, normalizedExisting);
         }
 
         // Validate approval status for non-super admins
         if (!isSuperAdmin) {
-          const status = existingData.approvalStatus || 'approved';
+          const status = normalizedExisting.approvalStatus || 'approved';
           if (status === 'pending') {
             setError('Account Pending Approval: Your profile has been registered but is currently awaiting review by the Super Admin.');
             setInfoMessage('Please check back later or contact the super admin (tonygists@gmail.com) for account activation.');
@@ -158,26 +162,29 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
 
         // Link Firebase UID onto canonical record without deleting or mutating regNumber/role
         const canonicalRef = doc(db, 'users', canonicalUid);
-        const profileToSave = {
-          ...existingData,
+        const profileToSave = enforceCanonicalUserRole({
+          ...normalizedExisting,
           uid: canonicalUid,
           firebaseUid: uid,
           email: normalizedEmail,
-          name: existingData.name || displayName || normalizedEmail.split('@')[0]
-        };
-        await setDoc(canonicalRef, profileToSave, { merge: true });
+          name: normalizedExisting.name || displayName || normalizedEmail.split('@')[0],
+          role: resolvedRole
+        });
+        await setDoc(canonicalRef, profileToSave, { merge: true }).catch((writeErr) => {
+          console.warn('[SignupLogin] Non-fatal profile merge warning:', writeErr);
+        });
 
-        onAuthSuccess({
+        onAuthSuccess(enforceCanonicalUserRole({
           ...profileToSave,
           uid: canonicalUid,
           email: normalizedEmail,
-          name: existingData.name || displayName || 'User',
+          name: profileToSave.name || displayName || 'User',
           role: resolvedRole,
-          regNumber: existingData.regNumber || existingData.staffId,
-          department: existingData.department,
-          joinedAt: existingData.joinedAt,
-          approvalStatus: existingData.approvalStatus || 'approved'
-        });
+          regNumber: profileToSave.regNumber || profileToSave.staffId,
+          department: profileToSave.department,
+          joinedAt: profileToSave.joinedAt,
+          approvalStatus: isSuperAdmin ? 'approved' : (profileToSave.approvalStatus || 'approved')
+        }));
         return;
       }
 
@@ -198,13 +205,20 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
         return;
       }
 
-      // If profile doesn't exist, create it with the exact role registered with
-      const finalRole: 'student' | 'admin' | 'staff' = (!isLogin && role) ? role : (isSuperAdmin ? 'admin' : 'student');
+      // If profile doesn't exist, create it with the exact role registered with (Super Admin and known canonical roles always take precedence)
+      const knownRole = getCanonicalRoleForKnownEmail(normalizedEmail);
+      const finalRole: 'student' | 'admin' | 'staff' = isSuperAdmin
+        ? 'admin'
+        : (knownRole || ((!isLogin && role) ? role : 'student'));
 
       const joinedAt = new Date().toISOString();
-      let autoReg = generateRegNumber(finalRole);
-      const autoName = (!isLogin && name.trim()) ? name.trim() : (displayName || (isSuperAdmin ? 'Tony Gists Admin' : 'User'));
-      const autoDept = (!isLogin && department.trim()) ? department.trim() : (finalRole === 'admin' ? 'Examination Board' : (finalRole === 'staff' ? 'Corporate Staff' : 'Computer Science'));
+      let autoReg = isSuperAdmin ? 'TG/ADMIN/012' : generateRegNumber(finalRole);
+      const autoName = isSuperAdmin
+        ? 'Tony Gists (Super Admin)'
+        : ((!isLogin && name.trim()) ? name.trim() : (displayName || 'User'));
+      const autoDept = isSuperAdmin
+        ? 'STUDENT AFFAIRS'
+        : ((!isLogin && department.trim()) ? department.trim() : (finalRole === 'admin' ? 'Examination Board' : (finalRole === 'staff' ? 'Corporate Staff' : 'Computer Science')));
       // Only the Super Admin is approved automatically. All other registrations are set to pending.
       const approvalStatus = isSuperAdmin ? 'approved' : 'pending';
 
@@ -332,25 +346,27 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
         joinedAt,
         approvalStatus
       });
-    } catch (err) {
+    } catch (err: any) {
       console.error("Profile registration error", err);
-      const chosenRole: 'student' | 'admin' | 'staff' = (!isLogin && role) ? role : 'student';
-      const autoReg = generateRegNumber(chosenRole);
-      const joinedAtFallback = new Date().toISOString();
-      const fbName = (!isLogin && name.trim()) ? name.trim() : (displayName || 'User');
-      const fbRole = chosenRole;
-      const fbDept = (!isLogin && department.trim()) ? department.trim() : (chosenRole === 'admin' ? 'Examination Board' : (chosenRole === 'staff' ? 'Corporate Staff' : 'Computer Science'));
+      const normalizedEmail = (userEmail || '').toLowerCase().trim();
+      if (isSuperAdminEmail(normalizedEmail)) {
+        onAuthSuccess(enforceCanonicalUserRole({
+          uid,
+          email: normalizedEmail,
+          name: 'Tony Gists (Super Admin)',
+          role: 'admin',
+          regNumber: 'TG/ADMIN/012',
+          department: 'STUDENT AFFAIRS',
+          joinedAt: new Date().toISOString(),
+          approvalStatus: 'approved'
+        }));
+        return;
+      }
 
-      onAuthSuccess({
-        uid,
-        email: userEmail,
-        name: fbName,
-        role: fbRole,
-        regNumber: autoReg,
-        department: fbDept,
-        joinedAt: joinedAtFallback,
-        approvalStatus: isSuperAdminEmail(userEmail) ? 'approved' : 'pending'
-      });
+      // Never silently fabricate a student profile on error for existing/other accounts
+      setError(`Authentication sync failed: ${err?.message || 'Unable to verify your account profile. Please try again.'}`);
+      await signOut(auth).catch(() => {});
+      setLoading(false);
     }
   };
 
@@ -744,55 +760,70 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
       
       if (!userQuerySnap.empty) {
         const docSnap = userQuerySnap.docs[0];
-        finalUserDoc = { ...docSnap.data(), uid: docSnap.id };
+        finalUserDoc = enforceCanonicalUserRole({ ...docSnap.data(), uid: docSnap.id, email: finalEmailToUse });
       } else {
-        const studentProfilesRef = collection(db, 'students');
-        const qProfile = query(studentProfilesRef, where('email', '==', finalEmailToUse));
-        const profileQuerySnap = await getDocs(qProfile);
-        
-        let nameFromProfile = isEmailProvided ? 'Candidate User' : `Candidate ${cleanedPin}`;
-        let regNumberFromProfile = 'TG/STU/' + new Date().getFullYear() + '/' + Math.floor(100000 + Math.random() * 900000);
-        let deptFromProfile = 'Computer Science';
-        let schoolIdFromProfile = pinData.schoolId || '';
-        let schoolNameFromProfile = '';
+        const canonical = await getCanonicalUser(db, finalEmailToUse);
+        if (canonical) {
+          finalUserDoc = enforceCanonicalUserRole({
+            ...canonical.data,
+            uid: canonical.uid,
+            name: canonical.name,
+            email: finalEmailToUse,
+            role: canonical.role,
+            approvalStatus: canonical.approvalStatus
+          });
+        } else {
+          const studentProfilesRef = collection(db, 'students');
+          const qProfile = query(studentProfilesRef, where('email', '==', finalEmailToUse));
+          const profileQuerySnap = await getDocs(qProfile);
 
-        if (schoolIdFromProfile) {
-          try {
-            const schoolRef = doc(db, 'schools', schoolIdFromProfile);
-            const schoolSnap = await getDoc(schoolRef);
-            if (schoolSnap.exists()) {
-              schoolNameFromProfile = schoolSnap.data().name || '';
+          let nameFromProfile = isEmailProvided ? 'Candidate User' : `Candidate ${cleanedPin}`;
+          let regNumberFromProfile = 'TG/STU/' + new Date().getFullYear() + '/' + Math.floor(100000 + Math.random() * 900000);
+          let deptFromProfile = 'Computer Science';
+          let schoolIdFromProfile = pinData.schoolId || '';
+          let schoolNameFromProfile = '';
+
+          if (schoolIdFromProfile) {
+            try {
+              const schoolRef = doc(db, 'schools', schoolIdFromProfile);
+              const schoolSnap = await getDoc(schoolRef);
+              if (schoolSnap.exists()) {
+                schoolNameFromProfile = schoolSnap.data().name || '';
+              }
+            } catch (e) {
+              console.error("Failed to fetch school name:", e);
             }
-          } catch (e) {
-            console.error("Failed to fetch school name:", e);
           }
+
+          if (!profileQuerySnap.empty) {
+            const profileData = profileQuerySnap.docs[0].data();
+            nameFromProfile = profileData.fullName || nameFromProfile;
+            regNumberFromProfile = profileData.studentId || regNumberFromProfile;
+            deptFromProfile = profileData.department || deptFromProfile;
+            schoolIdFromProfile = profileData.schoolId || schoolIdFromProfile;
+            schoolNameFromProfile = profileData.schoolName || schoolNameFromProfile;
+          }
+
+          const newUid = 'pin_user_' + Math.random().toString(36).substring(2, 9);
+          const resolvedPinRole = isSuperAdminEmail(finalEmailToUse)
+            ? 'admin' as const
+            : (getCanonicalRoleForKnownEmail(finalEmailToUse) || ((pinData.assignedToType === 'admin') ? 'admin' as const : 'student' as const));
+          const newUser = enforceCanonicalUserRole({
+            uid: newUid,
+            name: nameFromProfile,
+            email: finalEmailToUse,
+            role: resolvedPinRole,
+            regNumber: regNumberFromProfile,
+            department: deptFromProfile,
+            schoolId: schoolIdFromProfile,
+            schoolName: schoolNameFromProfile,
+            joinedAt: new Date().toISOString(),
+            approvalStatus: 'approved' as const
+          });
+
+          await setDoc(doc(db, 'users', newUid), newUser);
+          finalUserDoc = newUser;
         }
-        
-        if (!profileQuerySnap.empty) {
-          const profileData = profileQuerySnap.docs[0].data();
-          nameFromProfile = profileData.fullName || nameFromProfile;
-          regNumberFromProfile = profileData.studentId || regNumberFromProfile;
-          deptFromProfile = profileData.department || deptFromProfile;
-          schoolIdFromProfile = profileData.schoolId || schoolIdFromProfile;
-          schoolNameFromProfile = profileData.schoolName || schoolNameFromProfile;
-        }
-        
-        const newUid = 'pin_user_' + Math.random().toString(36).substring(2, 9);
-        const newUser = {
-          uid: newUid,
-          name: nameFromProfile,
-          email: finalEmailToUse,
-          role: (pinData.assignedToType === 'admin') ? 'admin' as const : 'student' as const,
-          regNumber: regNumberFromProfile,
-          department: deptFromProfile,
-          schoolId: schoolIdFromProfile,
-          schoolName: schoolNameFromProfile,
-          joinedAt: new Date().toISOString(),
-          approvalStatus: 'approved' as const
-        };
-        
-        await setDoc(doc(db, 'users', newUid), newUser);
-        finalUserDoc = newUser;
       }
 
       try {
@@ -810,9 +841,9 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
       }
 
       setInfoMessage("🎉 Access PIN verified successfully! Loading your dashboard...");
-      
+
       setTimeout(() => {
-        onAuthSuccess(finalUserDoc);
+        onAuthSuccess(enforceCanonicalUserRole(finalUserDoc));
         setLoading(false);
       }, 1000);
 
@@ -896,18 +927,10 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
 
       if (err.code === 'auth/operation-not-allowed' || err.code === 'auth/configuration-not-found' || err.message?.includes('operation-not-allowed') || err.message?.includes('configuration-not-found')) {
         console.warn("Google provider not enabled in Firebase:", err);
-        setInfoMessage('Google provider is not enabled in Firebase. Falling back to a simulated Google authentication session for demo evaluation purposes...');
-        setTimeout(async () => {
-          const mockUid = 'google_mock_user_' + Math.random().toString(36).substring(2, 9);
-          const emailChoice = isLogin ? 'eval.student@tonygists.com' : (role === 'admin' ? 'tonygists@gmail.com' : 'new.student@gmail.com');
-          await handleAuthResult(
-            mockUid, 
-            emailChoice, 
-            (!isLogin && name.trim()) ? name.trim() : 'Tony Gists (Google User)', 
-            true
-          );
-          setLoading(false);
-        }, 1500);
+        setError('Google Sign-In is not enabled in Firebase Authentication for this project.');
+        setInfoMessage('Please enable the Google provider in Firebase Authentication or sign in using your Access PIN / Registration Number.');
+        setLoading(false);
+        return;
       } else if (isNetworkOrProtocolError) {
         console.error("Google authentication network error:", err);
         setError(`Google Sign-In connection was interrupted by a network/firewall issue.`);

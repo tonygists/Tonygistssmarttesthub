@@ -1,7 +1,7 @@
 import React, { useState, useEffect } from 'react';
 import { onAuthStateChanged, signOut } from 'firebase/auth';
 import { auth, db, doc, getDoc, setDoc, collection, addDoc, onSnapshot, query, where, getDocs } from './firebase';
-import { CBTUser, isSuperAdminEmail } from './types';
+import { CBTUser, isSuperAdminEmail, enforceCanonicalUserRole } from './types';
 import SignupLogin from './components/SignupLogin';
 import AdminPanel from './components/AdminPanel';
 import StudentPortal from './components/StudentPortal';
@@ -62,15 +62,17 @@ export default function App() {
       return;
     }
 
-    if (currentUser.role === 'admin') {
+    const effectiveRole = isSuperAdminEmail(currentUser.email) ? 'admin' : currentUser.role;
+
+    if (effectiveRole === 'admin') {
       if (route.portal !== 'admin') {
         navigateTo('/admin/dashboard', { replace: true });
       }
-    } else if (currentUser.role === 'staff') {
+    } else if (effectiveRole === 'staff') {
       if (route.portal !== 'staff') {
         navigateTo('/staff/dashboard', { replace: true });
       }
-    } else if (currentUser.role === 'student') {
+    } else if (effectiveRole === 'student') {
       if (route.portal !== 'student') {
         navigateTo('/student/dashboard', { replace: true });
       }
@@ -83,12 +85,14 @@ export default function App() {
     const pinToken = localStorage.getItem('cbt_pin_session_token');
     if (cachedUser) {
       try {
-        const parsed = JSON.parse(cachedUser) as CBTUser & { registeredMethod?: string };
+        const parsedRaw = JSON.parse(cachedUser) as CBTUser & { registeredMethod?: string };
+        const parsed = enforceCanonicalUserRole(parsedRaw);
         const isPinSession =
           Boolean(parsed?.uid && parsed.uid.startsWith('pin_user_')) ||
           parsed?.registeredMethod === 'reg_pin' ||
           Boolean(pinToken);
         if (parsed && parsed.uid && isPinSession) {
+          localStorage.setItem('cbt_user', JSON.stringify(parsed));
           setCurrentUser(parsed);
           setLoading(false);
         }
@@ -124,11 +128,11 @@ export default function App() {
               const syncJson = await syncRes.json();
               deletedByAdmin = Boolean(syncJson?.deletedByAdmin);
               if (syncJson?.exists && syncJson?.user) {
-                userData = {
+                userData = enforceCanonicalUserRole({
                   ...syncJson.user,
                   uid: syncJson.user.uid || syncJson.user.id || firebaseUser.uid,
                   firebaseUid: firebaseUser.uid
-                };
+                });
               }
             }
           } catch (syncErr) {
@@ -139,7 +143,7 @@ export default function App() {
           if (!userData && !deletedByAdmin && email) {
             const canonical = await getCanonicalUser(db, email);
             if (canonical) {
-              userData = {
+              userData = enforceCanonicalUserRole({
                 ...canonical.data,
                 name: canonical.name,
                 email,
@@ -147,11 +151,12 @@ export default function App() {
                 approvalStatus: isSuperAdminEmail(email) ? 'approved' : canonical.approvalStatus,
                 uid: canonical.uid || firebaseUser.uid,
                 firebaseUid: firebaseUser.uid
-              };
+              });
             }
           }
 
           if (userData) {
+            userData = enforceCanonicalUserRole({ ...userData, email: email || userData.email });
             // Check dynamic approvalStatus before logging them in
             if (!isSuperAdminEmail(email) && (userData.approvalStatus === 'pending' || userData.approvalStatus === 'declined' || userData.approvalStatus === 'rejected' || userData.approvalStatus === 'terminated')) {
               localStorage.removeItem('cbt_user');
@@ -215,18 +220,23 @@ export default function App() {
           const cached = localStorage.getItem('cbt_user');
           if (cached) {
             try {
-              const parsed = JSON.parse(cached);
+              const parsed = enforceCanonicalUserRole(JSON.parse(cached));
+              localStorage.setItem('cbt_user', JSON.stringify(parsed));
               setCurrentUser(parsed);
             } catch {}
           } else if (isSuperAdminEmail(email)) {
-            setCurrentUser({
+            const adminFallback: CBTUser = enforceCanonicalUserRole({
               uid: firebaseUser.uid,
-              name: firebaseUser.displayName || 'Tony Gists Admin',
+              name: firebaseUser.displayName || 'Tony Gists (Super Admin)',
               email,
               role: 'admin',
+              regNumber: 'TG/ADMIN/012',
+              department: 'STUDENT AFFAIRS',
               approvalStatus: 'approved',
               joinedAt: new Date().toISOString()
             });
+            localStorage.setItem('cbt_user', JSON.stringify(adminFallback));
+            setCurrentUser(adminFallback);
           }
         }
       } else {
@@ -234,12 +244,14 @@ export default function App() {
         const activePinToken = localStorage.getItem('cbt_pin_session_token');
         if (cached) {
           try {
-            const parsed = JSON.parse(cached) as CBTUser & { registeredMethod?: string };
+            const parsedRaw = JSON.parse(cached) as CBTUser & { registeredMethod?: string };
+            const parsed = enforceCanonicalUserRole(parsedRaw);
             const isPinSession =
               Boolean(parsed.uid && parsed.uid.startsWith('pin_user_')) ||
               parsed.registeredMethod === 'reg_pin' ||
               Boolean(activePinToken);
             if (isPinSession) {
+              localStorage.setItem('cbt_user', JSON.stringify(parsed));
               setCurrentUser(parsed);
             } else {
               localStorage.removeItem('cbt_user');
@@ -287,11 +299,11 @@ export default function App() {
           const statusData = await statusRes.json();
 
           if (statusData.exists && statusData.user) {
-            const recovered: CBTUser = {
+            const recovered: CBTUser = enforceCanonicalUserRole({
               ...currentUser,
               ...statusData.user,
               uid: statusData.user.uid || statusData.user.id || currentUser.uid
-            };
+            });
             localStorage.setItem('cbt_user', JSON.stringify(recovered));
             if (recovered.uid !== currentUser.uid || recovered.role !== currentUser.role) {
               setCurrentUser(recovered);
@@ -313,6 +325,13 @@ export default function App() {
         }
       } else {
         const data = snap.data() as CBTUser;
+        // Self-heal canonical role if a stale record for a known account has the wrong role/regNumber
+        const healed = enforceCanonicalUserRole({ ...data, email: data.email || currentUser.email, uid: data.uid || currentUser.uid });
+        if (healed.role !== data.role || healed.regNumber !== data.regNumber || healed.role !== currentUser.role) {
+          await setDoc(userRef, healed, { merge: true }).catch(() => {});
+          localStorage.setItem('cbt_user', JSON.stringify(healed));
+          setCurrentUser(healed);
+        }
         // Also handle real-time status shifts (e.g., approved -> pending/declined) set by admin
         if (!isSuperAdminEmail(currentUser.email) && (data.approvalStatus === 'pending' || data.approvalStatus === 'declined' || data.approvalStatus === 'rejected' || data.approvalStatus === 'terminated')) {
           console.warn("Active user profile status changed.");
@@ -340,7 +359,8 @@ export default function App() {
     return () => unsubscribeSnapshot();
   }, [currentUser]);
 
-  const handleAuthSuccess = (userData: CBTUser) => {
+  const handleAuthSuccess = (rawUserData: CBTUser) => {
+    const userData = enforceCanonicalUserRole(rawUserData);
     localStorage.setItem('cbt_user', JSON.stringify(userData));
     setCurrentUser(userData);
 
@@ -548,12 +568,12 @@ export default function App() {
     <div className="App selection:bg-neutral-900 selection:text-white" id="app-viewport">
       <ErrorBoundary>
         {currentUser ? (
-          currentUser.role === 'admin' ? (
-            <AdminPanel adminUser={currentUser} onLogout={handleLogout} />
+          (currentUser.role === 'admin' || isSuperAdminEmail(currentUser.email)) ? (
+            <AdminPanel adminUser={enforceCanonicalUserRole(currentUser)} onLogout={handleLogout} />
           ) : currentUser.role === 'staff' ? (
-            <StaffPortal staffUser={currentUser} onLogout={handleLogout} />
+            <StaffPortal staffUser={enforceCanonicalUserRole(currentUser)} onLogout={handleLogout} />
           ) : (
-            <StudentPortal studentUser={currentUser} onLogout={handleLogout} />
+            <StudentPortal studentUser={enforceCanonicalUserRole(currentUser)} onLogout={handleLogout} />
           )
         ) : (
           <SignupLogin onAuthSuccess={handleAuthSuccess} />
