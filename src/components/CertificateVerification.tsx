@@ -1,10 +1,40 @@
 import React, { useEffect, useState } from 'react';
-import { doc, getDoc, collection, query, where, getDocs, db } from '../firebase';
+import { doc, getDoc, collection, query, where, getDocs, db, auth } from '../firebase';
 import { Certificate, Student } from '../types';
 import { ShieldCheck, Loader2, Award, Download, ArrowLeft, AlertCircle, Sparkles } from 'lucide-react';
 import { jsPDF } from 'jspdf';
 // @ts-ignore
 import logoUrl from '../assets/images/tonygists_logo_1781254317413.jpg';
+
+async function loadImageAsDataUrl(src?: string): Promise<{ dataUrl: string; format: 'JPEG' | 'PNG' } | null> {
+  if (!src) return null;
+  const trimmed = src.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('data:image/')) {
+    return {
+      dataUrl: trimmed,
+      format: trimmed.toLowerCase().startsWith('data:image/png') ? 'PNG' : 'JPEG'
+    };
+  }
+  try {
+    const res = await fetch(trimmed);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Failed to read image blob'));
+      reader.readAsDataURL(blob);
+    });
+    if (!dataUrl.startsWith('data:image/')) return null;
+    return {
+      dataUrl,
+      format: dataUrl.toLowerCase().startsWith('data:image/png') || blob.type.includes('png') ? 'PNG' : 'JPEG'
+    };
+  } catch {
+    return null;
+  }
+}
 
 interface CertificateVerificationProps {
   certId: string;
@@ -26,51 +56,44 @@ export default function CertificateVerification({ certId, onClose }: Certificate
 
         if (docSnap.exists()) {
           const certData = docSnap.data() as Certificate;
-          
-          // Dynamically fetch matching student profile for real-time passport photo and signature
-          try {
-            let matchedStudent: Student | null = null;
-            
-            if (certData.studentEmail) {
-              const q1 = query(collection(db, 'students'), where('email', '==', certData.studentEmail.toLowerCase().trim()));
-              const snap1 = await getDocs(q1);
-              if (!snap1.empty) {
-                matchedStudent = { ...snap1.docs[0].data() as Student, id: snap1.docs[0].id };
+          const isAuthenticated = Boolean(auth.currentUser || (typeof window !== 'undefined' && localStorage.getItem('cbt_pin_session_token')));
+          const needsEnrichment = !certData.studentPassportPhoto || !certData.studentSignature || !certData.schoolName;
+
+          // Only attempt supplementary client-side lookup if authenticated and fields weren't already enriched by the server
+          if (isAuthenticated && needsEnrichment) {
+            try {
+              let matchedStudent: Student | null = null;
+              if (certData.studentEmail && !certData.studentEmail.includes('*')) {
+                const q1 = query(collection(db, 'students'), where('email', '==', certData.studentEmail.toLowerCase().trim()));
+                const snap1 = await getDocs(q1);
+                if (!snap1.empty && !snap1.docs[0].data()?.duplicateCheck) {
+                  matchedStudent = { ...snap1.docs[0].data() as Student, id: snap1.docs[0].id };
+                }
               }
+              if (!matchedStudent && certData.studentId) {
+                const docRef2 = doc(db, 'students', certData.studentId);
+                const snap2 = await getDoc(docRef2);
+                if (snap2.exists()) {
+                  matchedStudent = { ...snap2.data() as Student, id: snap2.id };
+                }
+              }
+              if (matchedStudent) {
+                if (!certData.studentPassportPhoto && matchedStudent.passportPhoto) {
+                  certData.studentPassportPhoto = matchedStudent.passportPhoto;
+                }
+                if (!certData.studentSignature && matchedStudent.signature) {
+                  certData.studentSignature = matchedStudent.signature;
+                }
+                if (!certData.schoolName && matchedStudent.schoolName) {
+                  certData.schoolName = matchedStudent.schoolName;
+                }
+                if (!certData.schoolId && matchedStudent.schoolId) {
+                  certData.schoolId = matchedStudent.schoolId;
+                }
+              }
+            } catch {
+              // Server-side enrichment handles public verification safely
             }
-            
-            if (!matchedStudent && certData.studentId) {
-              const docRef2 = doc(db, 'students', certData.studentId);
-              const snap2 = await getDoc(docRef2);
-              if (snap2.exists()) {
-                matchedStudent = { ...snap2.data() as Student, id: snap2.id };
-              }
-            }
-            
-            if (!matchedStudent && certData.studentId) {
-              const q3 = query(collection(db, 'students'), where('studentId', '==', certData.studentId));
-              const snap3 = await getDocs(q3);
-              if (!snap3.empty) {
-                matchedStudent = { ...snap3.docs[0].data() as Student, id: snap3.docs[0].id };
-              }
-            }
-            
-            if (matchedStudent) {
-              if (matchedStudent.passportPhoto) {
-                certData.studentPassportPhoto = matchedStudent.passportPhoto;
-              }
-              if (matchedStudent.signature) {
-                certData.studentSignature = matchedStudent.signature;
-              }
-              if (!certData.schoolName && matchedStudent.schoolName) {
-                certData.schoolName = matchedStudent.schoolName;
-              }
-              if (!certData.schoolId && matchedStudent.schoolId) {
-                certData.schoolId = matchedStudent.schoolId;
-              }
-            }
-          } catch (studentErr) {
-            console.error("Error fetching student profile for certificate verification:", studentErr);
           }
 
           setCert(certData);
@@ -90,8 +113,13 @@ export default function CertificateVerification({ certId, onClose }: Certificate
     }
   }, [certId]);
 
-  const handleDownloadPdf = () => {
+  const handleDownloadPdf = async () => {
     if (!cert) return;
+
+    const [loadedPassport, loadedSignature] = await Promise.all([
+      loadImageAsDataUrl(cert.studentPassportPhoto),
+      loadImageAsDataUrl(cert.studentSignature)
+    ]);
 
     const doc = new jsPDF({
       orientation: 'l',
@@ -177,7 +205,7 @@ export default function CertificateVerification({ certId, onClose }: Certificate
     doc.setFont('Helvetica', 'normal');
     doc.setFontSize(9);
     doc.setTextColor(100, 116, 139); // slate-500
-    doc.text('Candidate student under index: ' + cert.studentEmail, 148.5, 83, { align: 'center' });
+    doc.text('Candidate student under index: ' + (cert.studentEmail || 'Protected'), 148.5, 83, { align: 'center' });
 
     // 6. Subtext block
     doc.setFont('Helvetica', 'normal');
@@ -217,9 +245,9 @@ export default function CertificateVerification({ certId, onClose }: Certificate
     doc.text(new Date(cert.issueDate).toLocaleDateString(), 208.5, 136, { align: 'center' });
 
     // 9. Student Passport Photo Placement
-    if (cert.studentPassportPhoto) {
+    if (loadedPassport) {
       try {
-        doc.addImage(cert.studentPassportPhoto, 'JPEG', 240, 20, 28, 28);
+        doc.addImage(loadedPassport.dataUrl, loadedPassport.format, 240, 20, 28, 28);
         doc.setDrawColor(180, 83, 9);
         doc.setLineWidth(0.75);
         doc.rect(240, 20, 28, 28);
@@ -258,9 +286,9 @@ export default function CertificateVerification({ certId, onClose }: Certificate
     // 11. Student Handwritten Signature (Middle Left)
     doc.setFont('Helvetica', 'bold'); doc.setFontSize(7); doc.setTextColor(148, 163, 184);
     doc.text('CANDIDATE STUDENT', 110, 172, { align: 'center' });
-    if (cert.studentSignature) {
+    if (loadedSignature) {
       try {
-        doc.addImage(cert.studentSignature, 'PNG', 95, 154, 30, 11);
+        doc.addImage(loadedSignature.dataUrl, loadedSignature.format, 95, 154, 30, 11);
       } catch (sigErr) {
         console.error("Could not add student signature to PDF:", sigErr);
       }
@@ -405,7 +433,7 @@ export default function CertificateVerification({ certId, onClose }: Certificate
                 </div>
                 <div>
                   <span className="text-[10px] text-slate-500 uppercase font-bold block">Index Email Address</span>
-                  <span className="text-sm font-mono text-slate-300 break-all">{cert.studentEmail}</span>
+                  <span className="text-sm font-mono text-slate-300 break-all">{cert.studentEmail || 'Protected'}</span>
                 </div>
                 <div>
                   <span className="text-[10px] text-slate-500 uppercase font-bold block">Assessed Subject / Course</span>

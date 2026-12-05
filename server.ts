@@ -337,11 +337,35 @@ app.use(express.json({
 app.use(express.urlencoded({ extended: true, limit: '25mb' }));
 
 // Health Check Endpoints for Cloud Run & Google Cloud Load Balancer / Custom Domain Probes
-app.get('/health', (req, res) => {
-  res.status(200).json({ status: 'ok', timestamp: new Date().toISOString(), service: 'tonygists-smarttest-hub' });
+app.get('/health', (_req, res) => {
+  const r2Cfg = getR2Config();
+  res.status(200).json({
+    status: 'ok',
+    ok: true,
+    platform: 'Express Full-Stack',
+    databaseConnected: dbDocs instanceof Map,
+    d1RestConfigured: isD1RestConfigured(),
+    r2Configured: isR2Configured(),
+    bucketName: r2Cfg.bucketName,
+    totalRecords: dbDocs.size,
+    timestamp: new Date().toISOString(),
+    service: 'tonygists-smarttest-hub'
+  });
 });
-app.get('/api/health', (req, res) => {
-  res.status(200).json({ status: 'ok', timestamp: new Date().toISOString(), service: 'tonygists-smarttest-hub' });
+app.get('/api/health', (_req, res) => {
+  const r2Cfg = getR2Config();
+  res.status(200).json({
+    status: 'ok',
+    ok: true,
+    platform: 'Express Full-Stack',
+    databaseConnected: dbDocs instanceof Map,
+    d1RestConfigured: isD1RestConfigured(),
+    r2Configured: isR2Configured(),
+    bucketName: r2Cfg.bucketName,
+    totalRecords: dbDocs.size,
+    timestamp: new Date().toISOString(),
+    service: 'tonygists-smarttest-hub'
+  });
 });
 
 // Search Engine Optimization (SEO): sitemap.xml
@@ -1550,7 +1574,11 @@ app.post('/api/auth/notify-email', async (req, res) => {
 });
 
 // SMTP Diagnostic and Connection Test Endpoints
-app.get('/api/admin/smtp-status', (req, res) => {
+app.get('/api/admin/smtp-status', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+  }
   const host = process.env.SMTP_HOST || 'smtp.gmail.com';
   const port = process.env.SMTP_PORT || '587';
   const user = process.env.SMTP_USER || '';
@@ -1569,6 +1597,10 @@ app.get('/api/admin/smtp-status', (req, res) => {
 
 app.post('/api/admin/smtp-test', async (req, res) => {
   try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+    }
     const { testEmail } = req.body;
     if (!testEmail) {
       return res.status(400).json({ error: "Test email recipient address is required" });
@@ -2297,6 +2329,139 @@ function sanitizeDbDoc(colPath: string, doc: any, isAdminCaller: boolean): any {
   return copy;
 }
 
+function normalizePinExpiryIsoServer(rawExpires: any): string {
+  if (!rawExpires) return '';
+  const trimmed = String(rawExpires).trim();
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T23:59:59.999Z`;
+  }
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return '';
+  return parsed.toISOString();
+}
+
+function maskEmailAddressServer(raw: any): string {
+  const s = String(raw || '').trim();
+  const at = s.indexOf('@');
+  if (at <= 0) return '';
+  const local = s.slice(0, at);
+  const domain = s.slice(at + 1);
+  const visible = local.length <= 2 ? local[0] : local.slice(0, 2);
+  return `${visible}***@${domain}`;
+}
+
+function getCollectionRootServer(pathStr: string): string {
+  const clean = String(pathStr || '').replace(/^\/+|\/+$/g, '').trim();
+  return clean ? clean.split('/')[0] : '';
+}
+
+function matchesAuthOwnerMemory(doc: any, authCtx?: { uid?: string; email?: string } | null): boolean {
+  if (!doc || typeof doc !== 'object' || !authCtx) return false;
+  const email = String(authCtx.email || '').toLowerCase().trim();
+  const uid = String(authCtx.uid || '').trim();
+  const emailFields = [
+    doc.email,
+    doc.studentEmail,
+    doc.userEmail,
+    doc.staffEmail,
+    doc.recipientEmail,
+    doc.assignedToEmail,
+    doc.hostEmail
+  ];
+  for (const v of emailFields) {
+    if (email && typeof v === 'string' && v.toLowerCase().trim() === email) return true;
+  }
+  const idFields = [doc.id, doc.uid, doc.firebaseUid, doc.userId, doc.staffUid];
+  for (const v of idFields) {
+    if (uid && typeof v === 'string' && v.trim() === uid) return true;
+  }
+  return false;
+}
+
+function enrichAndSanitizeCertificateMemory(cert: any, authCtx: { uid: string; email: string; isAdmin: boolean } | null): any {
+  if (!cert || typeof cert !== 'object') return cert;
+  const out: any = { ...cert };
+  const certEmail = String(out.studentEmail || '').toLowerCase().trim();
+  if ((!out.studentPassportPhoto || !out.studentSignature || !out.schoolName) && (certEmail || out.studentId)) {
+    let matchedStudent: any = certEmail ? findDocByEmail('students/', certEmail)?.doc : null;
+    if (!matchedStudent && out.studentId) {
+      for (const [k, v] of dbDocs.entries()) {
+        if (k.startsWith('students/') && (v?.studentId === out.studentId || v?.id === out.studentId)) {
+          matchedStudent = v;
+          break;
+        }
+      }
+    }
+    if (matchedStudent) {
+      if (!out.studentPassportPhoto && matchedStudent.passportPhoto) out.studentPassportPhoto = matchedStudent.passportPhoto;
+      if (!out.studentSignature && matchedStudent.signature) out.studentSignature = matchedStudent.signature;
+      if (!out.schoolId && matchedStudent.schoolId) out.schoolId = matchedStudent.schoolId;
+      if (!out.schoolName && matchedStudent.schoolName) out.schoolName = matchedStudent.schoolName;
+      if (!out.studentId && matchedStudent.studentId) out.studentId = matchedStudent.studentId;
+    }
+  }
+  if (!out.schoolName && out.schoolId) {
+    const sch = dbDocs.get(`schools/${out.schoolId}`);
+    if (sch?.name) out.schoolName = sch.name;
+    if (!out.schoolAddress && sch?.address) out.schoolAddress = sch.address;
+  }
+  const canViewPii = Boolean(authCtx?.isAdmin || (authCtx?.email && certEmail && authCtx.email === certEmail));
+  if (!canViewPii) {
+    if (out.studentEmail) out.studentEmail = maskEmailAddressServer(out.studentEmail);
+    if ('phone' in out) delete out.phone;
+  }
+  return out;
+}
+
+const PUBLIC_READ_COLLECTIONS_SERVER = new Set([
+  'exams',
+  'schools',
+  'classes',
+  'departments',
+  'trainings',
+  'promotion_exams',
+  'ai_training_qa',
+  'classrooms',
+  'classroom_tombstones',
+  'classroom_materials',
+  'classroom_participants'
+]);
+const ADMIN_ONLY_READ_COLLECTIONS_SERVER = new Set(['pin_redemptions', 'audit_logs', 'backups', 'account_deletions']);
+const ADMIN_ONLY_WRITE_COLLECTIONS_SERVER = new Set([
+  'accessPins',
+  'access_pins',
+  'schools',
+  'classes',
+  'exams',
+  'questions',
+  'pin_redemptions',
+  'backups',
+  'departments',
+  'trainings',
+  'promotion_exams',
+  'ai_training_qa',
+  'account_deletions'
+]);
+const OWNER_SCOPED_COLLECTIONS_SERVER = new Set([
+  'users',
+  'students',
+  'staff',
+  'exam_results',
+  'results',
+  'feeTransactions',
+  'fee_transactions',
+  'attendance',
+  'certificate_requests',
+  'active_sessions',
+  'notifications',
+  'training_progress',
+  'promotion_records',
+  'accessPins',
+  'access_pins',
+  'certificates'
+]);
+
 function findAllDocsByEmail(prefix: string, email: string): Array<{ path: string; doc: DbDoc }> {
   const norm = email.toLowerCase().trim();
   if (!norm) return [];
@@ -2850,12 +3015,33 @@ app.get('/api/db/doc', async (req, res) => {
     return res.status(400).json({ error: 'path parameter is required' });
   }
   const normalized = pathVal.replace(/^\/+|\/+$/g, '').trim();
+  const colRoot = getCollectionRootServer(normalized);
   const authCtx = await verifyRequestAuth(req, dbDocs);
+
+  if (ADMIN_ONLY_READ_COLLECTIONS_SERVER.has(colRoot) && !authCtx?.isAdmin) {
+    return res.status(403).json({ error: 'Administrator access required.' });
+  }
+
   let docObj = dbDocs.get(normalized) || null;
   if (!docObj && normalized.startsWith('users/')) {
     const uid = normalized.slice('users/'.length);
     docObj = findUserDocByAnyUid(uid)?.doc || null;
   }
+
+  if (colRoot === 'certificates') {
+    if (!docObj) return res.json({ success: true, doc: null });
+    return res.json({ success: true, doc: enrichAndSanitizeCertificateMemory(docObj, authCtx) });
+  }
+
+  if (OWNER_SCOPED_COLLECTIONS_SERVER.has(colRoot)) {
+    if (!authCtx) {
+      return res.status(401).json({ error: 'Authentication required to access this record.' });
+    }
+    if (!authCtx.isAdmin && docObj && !matchesAuthOwnerMemory(docObj, authCtx)) {
+      return res.status(403).json({ error: 'Forbidden: record belongs to another user.' });
+    }
+  }
+
   return res.json({
     success: true,
     doc: docObj ? sanitizeDbDoc(normalized, docObj, Boolean(authCtx?.isAdmin)) : null
@@ -2871,25 +3057,82 @@ app.post('/api/db/query', async (req, res) => {
 
   const authCtx = await verifyRequestAuth(req, dbDocs);
   const normalizedColPath = colPath.replace(/^\/+|\/+$/g, '').trim();
-  const matchingDocs: any[] = [];
+  const colRoot = getCollectionRootServer(normalizedColPath);
+  const isQuestionsSubcollection = /^exams\/[^/]+\/questions$/.test(normalizedColPath) || colRoot === 'questions';
 
+  if (ADMIN_ONLY_READ_COLLECTIONS_SERVER.has(colRoot) && !authCtx?.isAdmin) {
+    return res.status(403).json({ error: 'Administrator access required.' });
+  }
+
+  if (isQuestionsSubcollection && !authCtx) {
+    return res.status(401).json({ error: 'Authentication required to load examination questions.' });
+  }
+
+  if (colRoot === 'chats' && !authCtx?.isAdmin) {
+    const hasEmailFilter = Array.isArray(constraints) && constraints.some(
+      (c: any) => c?.type === 'where' && c?.op === '==' && (c?.field === 'userEmail' || c?.field === 'email')
+    );
+    if (!authCtx || !hasEmailFilter) {
+      return res.status(401).json({ error: 'Authentication required to query support chats.' });
+    }
+  }
+
+  const isDuplicateCheckQuery = (fields: string[]) =>
+    Array.isArray(constraints) &&
+    constraints.some((c: any) => c?.type === 'where' && c?.op === '==' && fields.includes(String(c?.field || '')));
+
+  if ((colRoot === 'cbt_registrations' || colRoot === 'exam_enrollments' || colRoot === 'submitted_questions') && !authCtx && !isDuplicateCheckQuery(['email', 'phone'])) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+
+  const isCertNumberLookup =
+    colRoot === 'certificates' &&
+    Array.isArray(constraints) &&
+    constraints.some((c: any) => c?.type === 'where' && c?.op === '==' && String(c?.field || '') === 'certificateNumber' && String(c?.value || '').trim().length > 0);
+
+  if (colRoot === 'certificates' && !authCtx && !isCertNumberLookup) {
+    return res.status(401).json({ error: 'Authentication required to query certificates.' });
+  }
+
+  if (
+    OWNER_SCOPED_COLLECTIONS_SERVER.has(colRoot) &&
+    colRoot !== 'certificates' &&
+    !authCtx &&
+    !(colRoot === 'students' && isDuplicateCheckQuery(['studentId', 'email']))
+  ) {
+    return res.status(401).json({ error: `Authentication required to query ${colRoot}.` });
+  }
+
+  if (
+    !PUBLIC_READ_COLLECTIONS_SERVER.has(colRoot) &&
+    !OWNER_SCOPED_COLLECTIONS_SERVER.has(colRoot) &&
+    !isQuestionsSubcollection &&
+    colRoot !== 'cbt_registrations' &&
+    colRoot !== 'exam_enrollments' &&
+    colRoot !== 'submitted_questions' &&
+    colRoot !== 'chats' &&
+    colRoot !== 'counters' &&
+    !authCtx?.isAdmin
+  ) {
+    if (!authCtx) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+  }
+
+  const matchingDocs: any[] = [];
   for (const [docPath, docVal] of dbDocs.entries()) {
     if (isDocInCollection(docPath, normalizedColPath)) {
       matchingDocs.push(docVal);
     }
   }
 
-  // Apply constraints
   let filtered = [...matchingDocs];
-  
-  // 1. Where filters
-  const wheres = constraints.filter((c: any) => c.type === 'where');
+  const wheres = (constraints || []).filter((c: any) => c.type === 'where');
   for (const w of wheres) {
-    filtered = filtered.filter(doc => matchesConstraint(doc, w));
+    filtered = filtered.filter((doc) => matchesConstraint(doc, w));
   }
 
-  // 2. OrderBy
-  const orderBys = constraints.filter((c: any) => c.type === 'orderBy');
+  const orderBys = (constraints || []).filter((c: any) => c.type === 'orderBy');
   for (const o of orderBys) {
     const { field, direction = 'asc' } = o;
     filtered.sort((a, b) => {
@@ -2903,10 +3146,42 @@ app.post('/api/db/query', async (req, res) => {
     });
   }
 
-  // 3. Limit
-  const limitVal = constraints.find((c: any) => c.type === 'limit');
+  const limitVal = (constraints || []).find((c: any) => c.type === 'limit');
   if (limitVal && typeof limitVal.value === 'number') {
     filtered = filtered.slice(0, limitVal.value);
+  }
+
+  if ((colRoot === 'cbt_registrations' || colRoot === 'exam_enrollments' || colRoot === 'submitted_questions') && !authCtx?.isAdmin) {
+    if (!authCtx) {
+      return res.json({ success: true, docs: filtered.map((d) => ({ id: d.id, duplicateCheck: true })) });
+    }
+    filtered = filtered.filter((d) => matchesAuthOwnerMemory(d, authCtx));
+  }
+
+  if (colRoot === 'certificates') {
+    const scopedCerts = authCtx?.isAdmin
+      ? filtered
+      : isCertNumberLookup
+        ? filtered
+        : filtered.filter((d) => matchesAuthOwnerMemory(d, authCtx!));
+    return res.json({
+      success: true,
+      docs: scopedCerts.map((d) => enrichAndSanitizeCertificateMemory(d, authCtx))
+    });
+  }
+
+  if (OWNER_SCOPED_COLLECTIONS_SERVER.has(colRoot) && !authCtx?.isAdmin) {
+    if (colRoot === 'students' && isDuplicateCheckQuery(['studentId', 'email'])) {
+      return res.json({
+        success: true,
+        docs: filtered.map((d) =>
+          matchesAuthOwnerMemory(d, authCtx!)
+            ? sanitizeDbDoc(normalizedColPath, d, false)
+            : { id: d.id, duplicateCheck: true }
+        )
+      });
+    }
+    filtered = filtered.filter((d) => matchesAuthOwnerMemory(d, authCtx!));
   }
 
   return res.json({
@@ -2917,13 +3192,25 @@ app.post('/api/db/query', async (req, res) => {
 
 // SET Document (UPSERT)
 app.post('/api/db/doc', async (req, res) => {
-  const { path: docPath, data, merge = false } = req.body;
+  const { path: docPath, merge = false } = req.body;
+  const rawData = { ...(req.body?.data || {}) };
   if (!docPath) {
     return res.status(400).json({ error: 'path is required' });
   }
+  for (const k of Object.keys(rawData)) {
+    if (rawData[k] === undefined) delete rawData[k];
+  }
+  const data = rawData;
 
   const authCtx = await verifyRequestAuth(req, dbDocs);
   let normalized = docPath.replace(/^\/+|\/+$/g, '').trim();
+  const colRoot = getCollectionRootServer(normalized);
+  const isQuestionsWrite = /^exams\/[^/]+\/questions\//.test(normalized) || colRoot === 'questions';
+
+  if ((ADMIN_ONLY_WRITE_COLLECTIONS_SERVER.has(colRoot) || isQuestionsWrite) && !authCtx?.isAdmin) {
+    return res.status(403).json({ error: 'Administrator authentication required for this operation.' });
+  }
+
   let docId = normalized.split('/').pop() || '';
   let existing = dbDocs.get(normalized) || null;
 
@@ -2937,6 +3224,27 @@ app.post('/api/db/doc', async (req, res) => {
     }
   }
 
+  // Deduplicate student records by email or studentId to prevent duplicate ID cards
+  if (!existing && normalized.startsWith('students/')) {
+    const byEmail = data?.email ? findDocByEmail('students/', String(data.email)) : null;
+    let byStuId: { path: string; doc: any } | null = null;
+    if (!byEmail && data?.studentId) {
+      const targetStuId = String(data.studentId).trim().toUpperCase();
+      for (const [k, v] of dbDocs.entries()) {
+        if (k.startsWith('students/') && String(v?.studentId || '').trim().toUpperCase() === targetStuId) {
+          byStuId = { path: k, doc: v };
+          break;
+        }
+      }
+    }
+    const dup = byEmail || byStuId;
+    if (dup) {
+      normalized = dup.path;
+      docId = dup.path.split('/').pop() || docId;
+      existing = dup.doc;
+    }
+  }
+
   if (normalized.startsWith('users/')) {
     const targetEmail = String(data?.email || existing?.email || '').toLowerCase().trim();
     const requestedRole = String(data?.role || '').toLowerCase();
@@ -2946,9 +3254,33 @@ app.post('/api/db/doc', async (req, res) => {
     if ((requestedRole === 'admin' || requestedRole === 'super_admin') && targetEmail !== SUPER_ADMIN_EMAIL && !authCtx?.isAdmin) {
       return res.status(403).json({ error: 'Only an authorized administrator can assign admin privileges.' });
     }
-    if (data?.approvalStatus === 'approved' && existing?.approvalStatus === 'pending' && !authCtx?.isAdmin && targetEmail !== SUPER_ADMIN_EMAIL) {
-      return res.status(403).json({ error: 'Only an administrator can approve pending accounts.' });
+    if (existing && !authCtx?.isAdmin) {
+      if (!authCtx || (!matchesAuthOwnerMemory(existing, authCtx) && normalized !== `users/${authCtx.uid}`)) {
+        return res.status(403).json({ error: 'Forbidden: cannot modify another user account.' });
+      }
+      if (data?.approvalStatus === 'approved' && existing?.approvalStatus === 'pending' && targetEmail !== SUPER_ADMIN_EMAIL) {
+        return res.status(403).json({ error: 'Only an administrator can approve pending accounts.' });
+      }
     }
+    if (!existing && !authCtx && data?.registeredMethod !== 'reg_pin') {
+      return res.status(401).json({ error: 'Authentication required to create user profile.' });
+    }
+  }
+
+  if (normalized.startsWith('students/') || normalized.startsWith('staff/')) {
+    if (existing && !authCtx?.isAdmin) {
+      if (!authCtx || !matchesAuthOwnerMemory(existing, authCtx)) {
+        return res.status(403).json({ error: 'Forbidden: cannot overwrite another user record.' });
+      }
+    }
+    if (!existing && !authCtx && !(normalized.startsWith('students/') && data?.registeredMethod === 'reg_pin')) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+  }
+
+  const PUBLIC_WRITE_COLLECTIONS_SERVER = new Set(['cbt_registrations', 'exam_enrollments', 'submitted_questions', 'audit_logs', 'chats', 'counters']);
+  if (!authCtx && !PUBLIC_WRITE_COLLECTIONS_SERVER.has(colRoot) && !normalized.startsWith('users/') && !normalized.startsWith('students/')) {
+    return res.status(401).json({ error: 'Authentication required.' });
   }
 
   let finalDoc: any;
@@ -2960,7 +3292,15 @@ app.post('/api/db/doc', async (req, res) => {
 
   if (!finalDoc.id) finalDoc.id = docId;
 
-  if (normalized.startsWith('accessPins/')) {
+  if (normalized.startsWith('students/') && existing) {
+    if (!finalDoc.passportPhoto && existing.passportPhoto) finalDoc.passportPhoto = existing.passportPhoto;
+    if (!finalDoc.signature && existing.signature) finalDoc.signature = existing.signature;
+    if (!finalDoc.studentId && existing.studentId) finalDoc.studentId = existing.studentId;
+    if (!finalDoc.passportPhotoMetadata && existing.passportPhotoMetadata) finalDoc.passportPhotoMetadata = existing.passportPhotoMetadata;
+    if (!finalDoc.signatureMetadata && existing.signatureMetadata) finalDoc.signatureMetadata = existing.signatureMetadata;
+  }
+
+  if (normalized.startsWith('accessPins/') || normalized.startsWith('access_pins/')) {
     const nowIso = new Date().toISOString();
     const cleanedCode = String(finalDoc.pinCode || docId).toUpperCase().trim();
     finalDoc = {
@@ -2974,10 +3314,10 @@ app.post('/api/db/doc', async (req, res) => {
       usageLimit: Math.max(1, Number(finalDoc.usageLimit) || 1),
       usedCount: Math.max(0, Number(finalDoc.usedCount) || 0),
       usedBy: Array.isArray(finalDoc.usedBy) ? finalDoc.usedBy : [],
-      expiresAt: String(finalDoc.expiresAt || ''),
+      expiresAt: normalizePinExpiryIsoServer(finalDoc.expiresAt),
       status: String(finalDoc.status || 'active'),
       notes: String(finalDoc.notes || ''),
-      createdBy: String(finalDoc.createdBy || authCtx?.email || 'tonygists@gmail.com'),
+      createdBy: String(finalDoc.createdBy || authCtx?.email || SUPER_ADMIN_EMAIL),
       createdAt: String(finalDoc.createdAt || nowIso),
       updatedAt: nowIso
     };
@@ -2991,6 +3331,9 @@ app.post('/api/db/doc', async (req, res) => {
     const examId = finalDoc.examId;
     const subPath = `exams/${examId}/questions/${docId}`;
     dbDocs.set(subPath, finalDoc);
+  } else if (segments[0] === 'exams' && segments[2] === 'questions' && segments[3]) {
+    const examId = segments[1];
+    dbDocs.set(`questions/${segments[3]}`, { ...finalDoc, examId: finalDoc.examId || examId });
   }
 
   const isCriticalCollection = /^(accessPins|users|students|staff|exams|certificates|schools)\//.test(normalized);
@@ -3000,13 +3343,25 @@ app.post('/api/db/doc', async (req, res) => {
 
 // ADD Document (Generate ID)
 app.post('/api/db/collection', async (req, res) => {
-  const { path: colPath, data } = req.body;
+  const { path: colPath } = req.body;
+  const data = { ...(req.body?.data || {}) };
   if (!colPath) {
     return res.status(400).json({ error: 'path is required' });
   }
 
   const normalizedCol = colPath.replace(/^\/+|\/+$/g, '').trim();
+  const colRoot = getCollectionRootServer(normalizedCol);
   const authCtx = await verifyRequestAuth(req, dbDocs);
+  const isQuestionsWrite = /^exams\/[^/]+\/questions$/.test(normalizedCol) || colRoot === 'questions';
+
+  if ((ADMIN_ONLY_WRITE_COLLECTIONS_SERVER.has(colRoot) || isQuestionsWrite) && !authCtx?.isAdmin) {
+    return res.status(403).json({ error: 'Administrator authentication required for this operation.' });
+  }
+  const PUBLIC_WRITE_COLLECTIONS_SERVER = new Set(['cbt_registrations', 'exam_enrollments', 'submitted_questions', 'audit_logs', 'chats']);
+  if (!authCtx && !PUBLIC_WRITE_COLLECTIONS_SERVER.has(colRoot)) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+
   if (normalizedCol === 'users') {
     const reqRole = String(data?.role || '').toLowerCase();
     const targetEmail = String(data?.email || '').toLowerCase().trim();
@@ -3026,10 +3381,12 @@ app.post('/api/db/collection', async (req, res) => {
     const examId = createdDoc.examId;
     const subPath = `exams/${examId}/questions/${autoId}`;
     dbDocs.set(subPath, createdDoc);
+  } else if (segments[0] === 'exams' && segments[2] === 'questions') {
+    dbDocs.set(`questions/${autoId}`, { ...createdDoc, examId: createdDoc.examId || segments[1] });
   }
 
   saveDbToDisk();
-  return res.json({ success: true, id: autoId, path: fullDocPath, doc: createdDoc });
+  return res.json({ success: true, id: autoId, path: fullDocPath, doc: sanitizeDbDoc(fullDocPath, createdDoc, Boolean(authCtx?.isAdmin)) });
 });
 
 // DELETE Document
@@ -3040,19 +3397,32 @@ app.delete('/api/db/doc', async (req, res) => {
   }
   const normalized = pathVal.replace(/^\/+|\/+$/g, '').trim();
   const authCtx = await verifyRequestAuth(req, dbDocs);
-
-  if (
-    (normalized.startsWith('users/') ||
-      normalized.startsWith('students/') ||
-      normalized.startsWith('staff/') ||
-      normalized.startsWith('schools/') ||
-      normalized.startsWith('certificates/')) &&
-    !authCtx?.isAdmin
-  ) {
-    return res.status(403).json({ error: 'Administrator authentication required for deletion.' });
+  if (!authCtx) {
+    return res.status(401).json({ error: 'Authentication required for deletion.' });
   }
 
+  const colRoot = getCollectionRootServer(normalized);
   const existing = dbDocs.get(normalized);
+
+  if (normalized.startsWith('students/') || normalized.startsWith('active_sessions/')) {
+    if (!authCtx.isAdmin) {
+      if (!existing || (!matchesAuthOwnerMemory(existing, authCtx) && normalized !== `active_sessions/${authCtx.uid}`)) {
+        return res.status(403).json({ error: 'Administrator authentication required for deletion.' });
+      }
+    }
+  } else if (
+    ADMIN_ONLY_WRITE_COLLECTIONS_SERVER.has(colRoot) ||
+    /^exams\/[^/]+\/questions\//.test(normalized) ||
+    normalized.startsWith('users/') ||
+    normalized.startsWith('staff/') ||
+    normalized.startsWith('schools/') ||
+    normalized.startsWith('certificates/')
+  ) {
+    if (!authCtx.isAdmin) {
+      return res.status(403).json({ error: 'Administrator authentication required for deletion.' });
+    }
+  }
+
   if (normalized.startsWith('users/') && existing) {
     if (String(existing.email || '').toLowerCase().trim() === SUPER_ADMIN_EMAIL) {
       return res.status(403).json({ error: 'Super Admin account cannot be deleted.' });
@@ -3079,6 +3449,8 @@ app.delete('/api/db/doc', async (req, res) => {
         dbDocs.delete(k);
       }
     }
+  } else if (segments[0] === 'exams' && segments[2] === 'questions' && segments[3]) {
+    dbDocs.delete(`questions/${segments[3]}`);
   }
 
   if (deleted) {
@@ -3092,6 +3464,9 @@ app.delete('/api/db/doc', async (req, res) => {
 app.post('/api/db/batch', async (req, res) => {
   const { operations = [] } = req.body;
   const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) {
+    return res.status(401).json({ error: 'Authentication required for batch operations.' });
+  }
   
   for (const op of operations) {
     const { type, path: docPath, data, merge = false } = op;
@@ -3099,12 +3474,17 @@ app.post('/api/db/batch', async (req, res) => {
 
     const normalized = docPath.replace(/^\/+|\/+$/g, '').trim();
     const docId = normalized.split('/').pop() || '';
+    const colRoot = getCollectionRootServer(normalized);
+    const isQuestionsOp = /^exams\/[^/]+\/questions\//.test(normalized) || colRoot === 'questions';
 
     if (type === 'set') {
+      if ((ADMIN_ONLY_WRITE_COLLECTIONS_SERVER.has(colRoot) || isQuestionsOp) && !authCtx.isAdmin) {
+        return res.status(403).json({ error: 'Administrator authentication required for batch write.' });
+      }
       if (normalized.startsWith('users/')) {
         const reqRole = String(data?.role || '').toLowerCase();
         const targetEmail = String(data?.email || '').toLowerCase().trim();
-        if ((reqRole === 'admin' || reqRole === 'super_admin') && targetEmail !== SUPER_ADMIN_EMAIL && !authCtx?.isAdmin) {
+        if ((reqRole === 'admin' || reqRole === 'super_admin') && targetEmail !== SUPER_ADMIN_EMAIL && !authCtx.isAdmin) {
           return res.status(403).json({ error: 'Role escalation blocked.' });
         }
       }
@@ -3116,6 +3496,10 @@ app.post('/api/db/batch', async (req, res) => {
         finalDoc = { ...(existing || {}), ...data, id: docId };
       }
       if (!finalDoc.id) finalDoc.id = docId;
+      if (colRoot === 'accessPins' || colRoot === 'access_pins') {
+        finalDoc.expiresAt = normalizePinExpiryIsoServer(finalDoc.expiresAt);
+        if (!finalDoc.createdBy) finalDoc.createdBy = authCtx.email || SUPER_ADMIN_EMAIL;
+      }
       dbDocs.set(normalized, finalDoc);
 
       // Handle nested indexes for subcollections questions
@@ -3124,11 +3508,19 @@ app.post('/api/db/batch', async (req, res) => {
         const examId = finalDoc.examId;
         const subPath = `exams/${examId}/questions/${docId}`;
         dbDocs.set(subPath, finalDoc);
+      } else if (segments[0] === 'exams' && segments[2] === 'questions' && segments[3]) {
+        dbDocs.set(`questions/${segments[3]}`, { ...finalDoc, examId: finalDoc.examId || segments[1] });
       }
     } else if (type === 'delete') {
       if (
-        (normalized.startsWith('users/') || normalized.startsWith('students/') || normalized.startsWith('staff/')) &&
-        !authCtx?.isAdmin
+        (ADMIN_ONLY_WRITE_COLLECTIONS_SERVER.has(colRoot) ||
+          isQuestionsOp ||
+          normalized.startsWith('users/') ||
+          normalized.startsWith('students/') ||
+          normalized.startsWith('staff/') ||
+          normalized.startsWith('schools/') ||
+          normalized.startsWith('certificates/')) &&
+        !authCtx.isAdmin
       ) {
         return res.status(403).json({ error: 'Administrator authentication required for batch deletion.' });
       }
@@ -3142,7 +3534,7 @@ app.post('/api/db/batch', async (req, res) => {
           id: delId,
           email: String(existing.email || '').toLowerCase().trim(),
           role: existing.role || '',
-          deletedBy: authCtx?.email || 'admin',
+          deletedBy: authCtx.email || 'admin',
           deletedAt: new Date().toISOString(),
           reason: 'admin_deleted'
         });
@@ -3156,6 +3548,8 @@ app.post('/api/db/batch', async (req, res) => {
             dbDocs.delete(k);
           }
         }
+      } else if (segments[0] === 'exams' && segments[2] === 'questions' && segments[3]) {
+        dbDocs.delete(`questions/${segments[3]}`);
       }
     }
   }
@@ -3171,8 +3565,10 @@ app.post('/api/db/batch', async (req, res) => {
 // 1. Atomic Access PIN Validation & Concurrency Enforcement (Prevents Over-usage)
 app.post('/api/pins/validate', (req, res) => {
   try {
-    const { pinCode, userEmail = '', isEmailProvided = false } = req.body;
-    const cleanedPin = (pinCode || '').trim().toUpperCase();
+    const rawCode = req.body?.pinCode || req.body?.pin || '';
+    const userEmail = String(req.body?.userEmail || req.body?.email || '').trim().toLowerCase();
+    const isEmailProvided = Boolean(req.body?.isEmailProvided);
+    const cleanedPin = String(rawCode).trim().toUpperCase();
 
     if (!cleanedPin) {
       return res.status(400).json({ success: false, error: 'Please enter your Access PIN.' });
@@ -3185,33 +3581,29 @@ app.post('/api/pins/validate', (req, res) => {
       return res.status(404).json({ success: false, error: 'Invalid or expired access PIN.' });
     }
 
-    // Check status
     if (pinData.status !== 'active') {
       return res.status(400).json({ success: false, error: 'This access PIN has been disabled or is no longer active.' });
     }
 
-    // Check expiry
-    if (pinData.expiresAt) {
-      const expiryDate = new Date(pinData.expiresAt);
-      if (expiryDate.getTime() <= Date.now()) {
-        return res.status(400).json({ success: false, error: 'This access PIN has expired.' });
-      }
+    const normExpiry = normalizePinExpiryIsoServer(pinData.expiresAt);
+    if (normExpiry && new Date(normExpiry).getTime() <= Date.now()) {
+      dbDocs.set(pinDocPath, { ...pinData, status: 'expired', updatedAt: new Date().toISOString() });
+      saveDbToDisk(true);
+      return res.status(403).json({ success: false, error: 'This access PIN has expired.' });
     }
 
-    // Atomic usage limit check
     const limit = Number(pinData.usageLimit) || 1;
     const currentCount = Number(pinData.usedCount) || 0;
     if (currentCount >= limit) {
       return res.status(400).json({ success: false, error: 'This access PIN has reached its usage limit.' });
     }
 
-    // Check assignment scope: candidate / school / admin / general
-    const assignedType = pinData.assignedToType;
+    const assignedType = pinData.assignedToType || 'general';
     let resolvedEmail = userEmail;
 
     if (assignedType === 'candidate') {
       if (isEmailProvided) {
-        if (!pinData.assignedToEmail || pinData.assignedToEmail.toLowerCase().trim() !== userEmail.toLowerCase().trim()) {
+        if (!pinData.assignedToEmail || pinData.assignedToEmail.toLowerCase().trim() !== userEmail) {
           return res.status(403).json({ success: false, error: 'This PIN is not assigned to your candidate email.' });
         }
       } else if (pinData.assignedToEmail) {
@@ -3219,7 +3611,7 @@ app.post('/api/pins/validate', (req, res) => {
       }
     } else if (assignedType === 'admin') {
       if (isEmailProvided) {
-        if (!pinData.assignedToEmail || pinData.assignedToEmail.toLowerCase().trim() !== userEmail.toLowerCase().trim()) {
+        if (!pinData.assignedToEmail || pinData.assignedToEmail.toLowerCase().trim() !== userEmail) {
           return res.status(403).json({ success: false, error: 'This PIN is not assigned to your administrator email.' });
         }
       } else if (pinData.assignedToEmail) {
@@ -3230,10 +3622,9 @@ app.post('/api/pins/validate', (req, res) => {
         return res.status(403).json({ success: false, error: 'You are not among the school. Please enter your registered candidate email address.' });
       }
 
-      // Check candidate's school in users or students
       let candidateSchoolId = '';
       for (const [k, doc] of dbDocs.entries()) {
-        if ((k.startsWith('users/') || k.startsWith('students/')) && doc.email && doc.email.toLowerCase().trim() === userEmail.toLowerCase().trim()) {
+        if ((k.startsWith('users/') || k.startsWith('students/')) && doc.email && doc.email.toLowerCase().trim() === userEmail) {
           candidateSchoolId = doc.schoolId || '';
           if (candidateSchoolId) break;
         }
@@ -3244,43 +3635,56 @@ app.post('/api/pins/validate', (req, res) => {
       }
     }
 
-    // ATOMIC REDEMPTION MUTATION
+    const nowIso = new Date().toISOString();
+    const effectiveEmail = resolvedEmail || userEmail || `pin-${cleanedPin.toLowerCase()}@tonygistsmail.name.ng`;
     const newUsedCount = currentCount + 1;
     const currentUsedBy = Array.isArray(pinData.usedBy) ? [...pinData.usedBy] : [];
-    const updatedUsedBy = [...currentUsedBy, { email: resolvedEmail || userEmail, usedAt: new Date().toISOString() }];
-
-    let newStatus = pinData.status;
-    if (newUsedCount >= limit) {
-      newStatus = 'expired';
-    }
+    const updatedUsedBy = [...currentUsedBy, { email: effectiveEmail, usedAt: nowIso }];
+    const newStatus = newUsedCount >= limit ? 'expired' : pinData.status;
 
     const updatedPin = {
       ...pinData,
       usedCount: newUsedCount,
       usedBy: updatedUsedBy,
       status: newStatus,
-      updatedAt: new Date().toISOString()
+      updatedAt: nowIso
     };
 
     dbDocs.set(pinDocPath, updatedPin);
 
-    // Record redemption audit trail in pin_redemptions
     const redemptionId = `red_${cleanedPin}_${Date.now()}`;
     dbDocs.set(`pin_redemptions/${redemptionId}`, {
       id: redemptionId,
       pinCode: cleanedPin,
-      userEmail: resolvedEmail || userEmail,
-      redeemedAt: new Date().toISOString(),
+      userEmail: effectiveEmail,
+      redeemedAt: nowIso,
       ipAddress: req.ip || '',
       userAgent: req.get('user-agent') || ''
     });
 
-    saveDbToDisk();
+    saveDbToDisk(true);
+
+    const matchedUser = findDocByEmail('users/', effectiveEmail)?.doc;
+    const matchedStudent = !matchedUser ? findDocByEmail('students/', effectiveEmail)?.doc : null;
+    const tokenUid = matchedUser?.id || matchedStudent?.id || `pin_user_${cleanedPin}`;
+    const tokenRole =
+      effectiveEmail === SUPER_ADMIN_EMAIL
+        ? 'admin'
+        : assignedType === 'admin'
+          ? 'admin'
+          : getKnownCanonicalRole(effectiveEmail) || matchedUser?.role || 'student';
+
+    const token = issuePinSessionToken({
+      uid: tokenUid,
+      email: effectiveEmail,
+      role: tokenRole
+    });
 
     return res.json({
       success: true,
       pinData: updatedPin,
-      resolvedEmail: resolvedEmail || userEmail
+      resolvedEmail: effectiveEmail,
+      token
     });
   } catch (err: any) {
     console.error('Server PIN validate error:', err);
@@ -3288,8 +3692,12 @@ app.post('/api/pins/validate', (req, res) => {
   }
 });
 
-// 2. GET /api/pins (List / Search PINs with D1 compatibility)
-app.get('/api/pins', (req, res) => {
+// 2. GET /api/pins (List / Search PINs with D1 compatibility - Admin Only)
+app.get('/api/pins', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Admin access required.' });
+  }
   const queryStr = ((req.query.q as string) || '').toLowerCase().trim();
   const statusFilter = (req.query.status as string) || '';
 
@@ -3309,17 +3717,20 @@ app.get('/api/pins', (req, res) => {
     }
   }
 
-  // Sort by createdAt descending
   pins.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
 
   return res.json({ success: true, pins });
 });
 
-// 3. POST /api/pins (Create / Generate PIN)
-app.post('/api/pins', (req, res) => {
+// 3. POST /api/pins (Create / Generate PIN - Admin Only)
+app.post('/api/pins', async (req, res) => {
   try {
-    const d = req.body;
-    const pinCode = (d.pinCode || d.id || 'PIN-' + Math.random().toString(36).substring(2, 8)).toUpperCase().trim();
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Admin access required.' });
+    }
+    const d = req.body || {};
+    const pinCode = String(d.pinCode || d.id || 'PIN-' + Math.random().toString(36).substring(2, 8)).toUpperCase().trim();
     const pinDocPath = `accessPins/${pinCode}`;
 
     const newPin = {
@@ -3329,15 +3740,15 @@ app.post('/api/pins', (req, res) => {
       assignedToId: d.assignedToId || '',
       assignedToEmail: (d.assignedToEmail || '').toLowerCase().trim(),
       schoolId: d.schoolId || '',
-      usageLimit: Number(d.usageLimit) || 1,
-      usedCount: Number(d.usedCount) || 0,
+      usageLimit: Math.max(1, Number(d.usageLimit) || 1),
+      usedCount: Math.max(0, Number(d.usedCount) || 0),
       status: d.status || 'active',
-      expiresAt: d.expiresAt || '',
+      expiresAt: normalizePinExpiryIsoServer(d.expiresAt),
       notes: d.notes || '',
-      createdBy: d.createdBy || 'tonygists@gmail.com',
+      createdBy: d.createdBy || authCtx.email || SUPER_ADMIN_EMAIL,
       createdAt: d.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
-      usedBy: d.usedBy || []
+      usedBy: Array.isArray(d.usedBy) ? d.usedBy : []
     };
 
     dbDocs.set(pinDocPath, newPin);
@@ -3349,8 +3760,12 @@ app.post('/api/pins', (req, res) => {
   }
 });
 
-// 4. DELETE /api/pins/:code (Revoke PIN)
-app.delete('/api/pins/:code', (req, res) => {
+// 4. DELETE /api/pins/:code (Revoke PIN - Admin Only)
+app.delete('/api/pins/:code', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Admin access required.' });
+  }
   const code = (req.params.code || '').toUpperCase().trim();
   const pinDocPath = `accessPins/${code}`;
   const existing = dbDocs.get(pinDocPath);
@@ -3359,20 +3774,25 @@ app.delete('/api/pins/:code', (req, res) => {
     existing.status = 'revoked';
     existing.updatedAt = new Date().toISOString();
     dbDocs.set(pinDocPath, existing);
-    saveDbToDisk();
+    saveDbToDisk(true);
     return res.json({ success: true, revokedPin: code });
   }
 
   return res.status(404).json({ success: false, error: 'PIN not found' });
 });
 
-// 5. GET /api/certificates (List Certificates)
-app.get('/api/certificates', (req, res) => {
+// 5. GET /api/certificates (List Certificates - Auth Required, Scoped to Owner unless Admin)
+app.get('/api/certificates', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) {
+    return res.status(401).json({ success: false, error: 'Authentication required to list certificates.' });
+  }
   const queryStr = ((req.query.q as string) || '').toLowerCase().trim();
   const certs: any[] = [];
 
   for (const [k, doc] of dbDocs.entries()) {
     if (k.startsWith('certificates/')) {
+      if (!authCtx.isAdmin && !matchesAuthOwnerMemory(doc, authCtx)) continue;
       if (queryStr) {
         const num = (doc.certificateNumber || '').toLowerCase();
         const name = (doc.studentName || '').toLowerCase();
@@ -3382,7 +3802,7 @@ app.get('/api/certificates', (req, res) => {
           continue;
         }
       }
-      certs.push(doc);
+      certs.push(enrichAndSanitizeCertificateMemory(doc, authCtx));
     }
   }
 
@@ -3390,8 +3810,9 @@ app.get('/api/certificates', (req, res) => {
   return res.json({ success: true, certificates: certs });
 });
 
-// 6. GET /api/certificates/:id (Lookup by ID or Number)
-app.get('/api/certificates/:id', (req, res) => {
+// 6. GET /api/certificates/:id (Lookup by ID or Number - Enriched & Masked for Public Verification)
+app.get('/api/certificates/:id', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
   const idOrNumber = (req.params.id || '').trim();
 
   let cert: any = dbDocs.get(`certificates/${idOrNumber}`);
@@ -3408,7 +3829,7 @@ app.get('/api/certificates/:id', (req, res) => {
     return res.status(404).json({ success: false, error: 'Certificate record not found.' });
   }
 
-  return res.json({ success: true, certificate: cert });
+  return res.json({ success: true, certificate: enrichAndSanitizeCertificateMemory(cert, authCtx) });
 });
 
 // 7. GET /api/certificates/:id/pdf (Worker-Mediated / Edge File Delivery with Caching)
@@ -3977,9 +4398,13 @@ app.post('/api/r2/signed-url', async (req, res) => {
   }
 });
 
-// 6. R2 Configuration & Health Status Endpoint
+// 6. R2 Configuration & Health Status Endpoint (Admin Only)
 app.get('/api/r2/status', async (req, res) => {
   try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ error: 'Administrator access required.' });
+    }
     const cfg = getR2Config();
     const configured = isR2Configured();
     if (!configured) {
@@ -4037,8 +4462,12 @@ app.post('/api/r2/migrate', async (req, res) => {
   }
 });
 
-// 8. Migration Live Status Endpoint
-app.get('/api/r2/migration-status', (req, res) => {
+// 8. Migration Live Status Endpoint (Admin Only)
+app.get('/api/r2/migration-status', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ error: 'Administrator access required.' });
+  }
   return res.json(getMigrationReport());
 });
 

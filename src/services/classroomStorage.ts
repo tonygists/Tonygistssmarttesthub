@@ -12,6 +12,7 @@ import {
   db 
 } from '../firebase';
 import { LiveClassroom } from '../types';
+import { getAuthHeaders } from './firestore-adapter';
 
 const STORAGE_KEY = 'tg_virtual_classrooms_v1';
 const TOMBSTONES_KEY = 'tg_deleted_classrooms_v1';
@@ -380,9 +381,10 @@ export const upsertClassroom = async (classroom: LiveClassroom): Promise<{ succe
 
   // 2. Persist to Shared Server API (Instant sync across all devices, students & public links)
   try {
+    const headers = await getAuthHeaders(true);
     await fetch('/api/classrooms', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(cleanData)
     });
   } catch (serverErr) {
@@ -419,9 +421,10 @@ export const updateClassroomFields = async (classroomId: string, fields: Partial
 
   // 2. Update Shared Server API
   try {
+    const headers = await getAuthHeaders(true);
     await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
+      headers,
       body: JSON.stringify(cleanFields)
     });
   } catch (serverErr) {
@@ -444,9 +447,10 @@ export const syncAllLocalClassroomsToServer = async (): Promise<void> => {
   try {
     const local = getStoredClassrooms();
     if (local && local.length > 0) {
+      const headers = await getAuthHeaders(true);
       await fetch('/api/classrooms/sync', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ classrooms: cleanObject(local) })
       });
     }
@@ -485,8 +489,10 @@ export const removeClassroom = async (
 
   // 2. Delete / Tombstone on Shared Server API
   try {
+    const headers = await getAuthHeaders(false);
     await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}`, {
-      method: 'DELETE'
+      method: 'DELETE',
+      headers
     });
   } catch (serverErr) {
     console.warn('Server classroom delete warning:', serverErr);

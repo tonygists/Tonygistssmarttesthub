@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { parseRoute, navigateTo, OpenInNewTabLink } from '../utils/router';
 import { fetchWithCache } from '../utils/apiCache';
+import { getAuthHeaders } from '../services/firestore-adapter';
 import { jsPDF } from 'jspdf';
 import JsBarcode from 'jsbarcode';
 // @ts-ignore
@@ -32,6 +33,49 @@ import { R2StorageMigrationPanel } from './admin/R2StorageMigrationPanel';
 import AdminSchoolFeesPanel from './AdminSchoolFeesPanel';
 import { uploadToR2, deleteFromR2 } from '../services/r2-client';
 import * as XLSX from 'xlsx';
+
+function normalizePinExpiryInput(rawExpiry: string): string {
+  const trimmed = String(rawExpiry || '').trim();
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T23:59:59.999Z`;
+  }
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new Error('Please enter a valid expiry date.');
+  }
+  return parsed.toISOString();
+}
+
+async function loadImageAsDataUrl(src?: string): Promise<{ dataUrl: string; format: 'JPEG' | 'PNG' } | null> {
+  if (!src) return null;
+  const trimmed = src.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('data:image/')) {
+    return {
+      dataUrl: trimmed,
+      format: trimmed.toLowerCase().startsWith('data:image/png') ? 'PNG' : 'JPEG'
+    };
+  }
+  try {
+    const res = await fetch(trimmed);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Failed to load image'));
+      reader.readAsDataURL(blob);
+    });
+    if (!dataUrl.startsWith('data:image/')) return null;
+    return {
+      dataUrl,
+      format: dataUrl.toLowerCase().startsWith('data:image/png') || blob.type.includes('png') ? 'PNG' : 'JPEG'
+    };
+  } catch {
+    return null;
+  }
+}
 import { 
   Users, 
   GraduationCap,
@@ -234,6 +278,9 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
   const [poolQuestions, setPoolQuestions] = useState<PoolQuestion[]>([]);
   const [loading, setLoading] = useState(true);
   const [dbSyncWarning, setDbSyncWarning] = useState('');
+  const [backendHealthOk, setBackendHealthOk] = useState<boolean | null>(null);
+  const syncErrorsRef = useRef<Set<string>>(new Set());
+  const backendHealthOkRef = useRef<boolean | null>(null);
 
   // School database states
   const [schools, setSchools] = useState<School[]>([]);
@@ -436,7 +483,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
   const fetchSmtpStatus = async (forceRefresh = false) => {
     setSmtpLoading(true);
     try {
-      const data = await fetchWithCache('/api/admin/smtp-status', undefined, 120000, forceRefresh);
+      const headers = await getAuthHeaders(false);
+      const data = await fetchWithCache('/api/admin/smtp-status', { headers }, 120000, forceRefresh);
       setSmtpStatus(data);
     } catch (err) {
       console.error("Error fetching SMTP status:", err);
@@ -450,15 +498,16 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     setSendingTestEmail(true);
     setTestEmailResult(null);
     try {
+      const headers = await getAuthHeaders(true);
       const res = await fetch('/api/admin/smtp-test', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({ testEmail: testEmailInput.trim() })
       });
       const data = await res.json();
       setTestEmailResult(data);
       if (data.status === 'success') {
-        fetchSmtpStatus();
+        fetchSmtpStatus(true);
       }
     } catch (err: any) {
       setTestEmailResult({ status: 'error', error: err.message || String(err) });
@@ -683,9 +732,39 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     console.log("Setting up snapshot listeners for Admin...");
     const reportListenerError = (colName: string, err: unknown) => {
       console.warn(`[ADMIN SYNC] Listener warning for ${colName}:`, err);
+      syncErrorsRef.current.add(colName);
       setDbSyncWarning(`Database sync interrupted while loading ${colName}. Click Restore / Retry below to sync records.`);
       setLoading(false);
     };
+
+    const markListenerHealthy = (colName: string) => {
+      syncErrorsRef.current.delete(colName);
+      if (syncErrorsRef.current.size === 0 && backendHealthOkRef.current === true) {
+        setDbSyncWarning('');
+      }
+    };
+
+    const checkBackendHealth = async () => {
+      try {
+        const res = await fetch('/api/health');
+        const data = await res.json().catch(() => null);
+        const healthy = Boolean(res.ok && data?.ok);
+        backendHealthOkRef.current = healthy;
+        setBackendHealthOk(healthy);
+        if (!healthy) {
+          const detail = data?.error || data?.dbError || `Database health check failed (HTTP ${res.status})`;
+          setDbSyncWarning(detail);
+        } else if (syncErrorsRef.current.size === 0) {
+          setDbSyncWarning('');
+        }
+      } catch (err: any) {
+        backendHealthOkRef.current = false;
+        setBackendHealthOk(false);
+        setDbSyncWarning(err?.message || 'Unable to verify backend database health.');
+      }
+    };
+    checkBackendHealth();
+    const healthTimer = setInterval(checkBackendHealth, 30000);
 
     const unsubscribeExams = onSnapshot(collection(db, 'exams'), (snap) => {
       const examsList: Exam[] = [];
@@ -693,7 +772,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         examsList.push({ ...docSnap.data() as Exam, id: docSnap.id });
       });
       setExams(examsList);
-      if (examsList.length > 0) setDbSyncWarning('');
+      markListenerHealthy('exams');
     }, (err) => reportListenerError('exams', err));
 
     const unsubscribeUsers = onSnapshot(collection(db, 'users'), (snap) => {
@@ -731,7 +810,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
 
       setStudents(studentsList);
       setAllAdmins(adminsList);
-      if (studentsList.length > 0) setDbSyncWarning('');
+      markListenerHealthy('users');
     }, (err) => reportListenerError('users', err));
 
     const unsubscribeAttendance = onSnapshot(collection(db, 'attendance'), (snap) => {
@@ -740,6 +819,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         attList.push({ ...docSnap.data() as AttendanceRecord, id: docSnap.id });
       });
       setAttendance(attList);
+      markListenerHealthy('attendance');
     }, (err) => reportListenerError('attendance', err));
 
     const unsubscribeResults = onSnapshot(collection(db, 'exam_results'), (snap) => {
@@ -764,6 +844,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         }
       }
       setResults(uniqueResults);
+      markListenerHealthy('exam_results');
       setLoading(false);
     }, (err) => reportListenerError('exam_results', err));
 
@@ -773,6 +854,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         qList.push({ ...docSnap.data() as PoolQuestion, id: docSnap.id });
       });
       setPoolQuestions(qList);
+      markListenerHealthy('questions');
     }, (err) => reportListenerError('questions', err));
 
     const unsubscribeStudentRecords = onSnapshot(collection(db, 'students'), (snap) => {
@@ -781,6 +863,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         recordsList.push({ ...docSnap.data() as Student, id: docSnap.id });
       });
       setStudentRecords(recordsList);
+      markListenerHealthy('students');
     }, (err) => reportListenerError('students', err));
 
     const unsubscribeSchools = onSnapshot(collection(db, 'schools'), (snap) => {
@@ -789,6 +872,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         schoolsList.push({ ...docSnap.data(), id: docSnap.id });
       });
       setSchools(schoolsList);
+      markListenerHealthy('schools');
     }, (err) => reportListenerError('schools', err));
 
     const unsubscribeClasses = onSnapshot(collection(db, 'classes'), (snap) => {
@@ -797,6 +881,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         classList.push({ id: docSnap.id, ...docSnap.data() });
       });
       setClasses(classList);
+      markListenerHealthy('classes');
     }, (err) => reportListenerError('classes', err));
 
     const checkAndSeedClasses = async () => {
@@ -835,7 +920,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       // Sort chats with most recently active first
       chatsList.sort((a, b) => new Date(b.lastActiveTime || 0).getTime() - new Date(a.lastActiveTime || 0).getTime());
       setAdminChats(chatsList);
-    });
+      markListenerHealthy('chats');
+    }, (err) => reportListenerError('chats', err));
 
     const unsubscribeTrainingQA = onSnapshot(collection(db, 'ai_training_qa'), (snap) => {
       const qaList: any[] = [];
@@ -843,7 +929,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         qaList.push({ ...docSnap.data(), id: docSnap.id });
       });
       setAiTrainingQA(qaList);
-    });
+      markListenerHealthy('ai_training_qa');
+    }, (err) => reportListenerError('ai_training_qa', err));
 
     const unsubscribeBackups = onSnapshot(collection(db, 'backups'), (snap) => {
       const list: any[] = [];
@@ -852,9 +939,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       });
       list.sort((a, b) => new Date(b.timestamp || b.createdAt || 0).getTime() - new Date(a.timestamp || a.createdAt || 0).getTime());
       setCloudBackups(list);
-    }, (err) => {
-      console.error("Failed to list cloud backups in subscription", err);
-    });
+      markListenerHealthy('backups');
+    }, (err) => reportListenerError('backups', err));
 
     const unsubscribeNotifications = onSnapshot(collection(db, 'notifications'), (snap) => {
       const list: any[] = [];
@@ -863,9 +949,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       });
       list.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
       setAdminNotifications(list);
-    }, (err) => {
-      console.error("Failed to list notifications in subscription", err);
-    });
+      markListenerHealthy('notifications');
+    }, (err) => reportListenerError('notifications', err));
 
     const unsubscribeActiveSessions = onSnapshot(collection(db, 'active_sessions'), (snap) => {
       const list: any[] = [];
@@ -875,9 +960,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       // Sort with latest started first
       list.sort((a, b) => new Date(b.startedAt || 0).getTime() - new Date(a.startedAt || 0).getTime());
       setActiveSessions(list);
-    }, (err) => {
-      console.error("Failed to list active sessions in subscription", err);
-    });
+      markListenerHealthy('active_sessions');
+    }, (err) => reportListenerError('active_sessions', err));
 
     const unsubscribeCertificates = onSnapshot(collection(db, 'certificates'), (snap) => {
       const list: Certificate[] = [];
@@ -887,10 +971,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       // Sort with latest issue date first
       list.sort((a, b) => new Date(b.issueDate || 0).getTime() - new Date(a.issueDate || 0).getTime());
       setCertificates(list);
-      setDbSyncWarning('');
-    }, (err) => {
-      console.error("Failed to list certificates in subscription", err);
-    });
+      markListenerHealthy('certificates');
+    }, (err) => reportListenerError('certificates', err));
 
     const unsubscribeAccessPins = onSnapshot(collection(db, 'accessPins'), (snap) => {
       const pinsList: any[] = [];
@@ -898,10 +980,11 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         pinsList.push({ ...docSnap.data(), id: docSnap.id });
       });
       setAccessPins(pinsList);
-      setDbSyncWarning('');
+      markListenerHealthy('accessPins');
     }, (err) => reportListenerError('accessPins', err));
 
     return () => {
+      clearInterval(healthTimer);
       unsubscribeExams();
       unsubscribeUsers();
       unsubscribeAttendance();
@@ -1830,6 +1913,9 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       setRestoreMsg(
         `Database verified & restored (${restoredTotal} missing records added). Active totals: ${counts.exams ?? 0} Exams, ${counts.questions ?? 0} Questions, ${counts.students ?? 0} Students, ${counts.certificates ?? 0} Certificates.`
       );
+      backendHealthOkRef.current = true;
+      setBackendHealthOk(true);
+      syncErrorsRef.current.clear();
       setDbSyncWarning('');
       refreshAllSnapshotListeners();
       setSuperAdminMsg(`Platform data restoration finished (${restoredTotal} missing records restored).`);
@@ -2183,12 +2269,12 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
 
     let normalizedExpiresAt = '';
     if (pinExpiresAt && pinExpiresAt.trim()) {
-      const parsedExp = new Date(pinExpiresAt.trim());
-      if (Number.isNaN(parsedExp.getTime())) {
-        setPinError('Please enter a valid expiry date.');
+      try {
+        normalizedExpiresAt = normalizePinExpiryInput(pinExpiresAt);
+      } catch (dateErr: any) {
+        setPinError(dateErr?.message || 'Please enter a valid expiry date.');
         return;
       }
-      normalizedExpiresAt = parsedExp.toISOString();
     }
 
     setIsSavingPin(true);
@@ -2351,7 +2437,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
           schoolId: '',
           createdBy: adminUser.email,
           createdAt: new Date().toISOString(),
-          expiresAt: bulkPinExpiresAt ? new Date(bulkPinExpiresAt).toISOString() : '',
+          expiresAt: bulkPinExpiresAt ? normalizePinExpiryInput(bulkPinExpiresAt) : '',
           status: 'active',
           usageLimit: Number(bulkPinUsageLimit) || 1,
           usedCount: 0,
@@ -2419,7 +2505,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         schoolId: '',
         createdBy: adminUser.email,
         createdAt: new Date().toISOString(),
-        expiresAt: pinExpiresAt ? new Date(pinExpiresAt).toISOString() : '',
+        expiresAt: pinExpiresAt ? normalizePinExpiryInput(pinExpiresAt) : '',
         status: 'active',
         usageLimit: Number(pinUsageLimit) || 1,
         usedCount: 0,
@@ -3251,6 +3337,12 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
 
       if (!editingStudentId) {
         // Create Record
+        const isDuplicateId = studentRecords.some(r => r.studentId && r.studentId.trim().toLowerCase() === finalStudentId.toLowerCase());
+        if (isDuplicateId) {
+          setStudentFormError(`Student ID "${finalStudentId}" is already registered.`);
+          setStudentSubmitting(false);
+          return;
+        }
         const isDuplicateEmail = studentRecords.some(r => r.email.toLowerCase() === studEmail.trim().toLowerCase());
         if (isDuplicateEmail) {
           setStudentFormError(`Student Email "${studEmail}" is already registered.`);
@@ -3475,10 +3567,15 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     }, 150);
   };
 
-  const handleAdminDownloadPdfCard = (stud: Student) => {
+  const handleAdminDownloadPdfCard = async (stud: Student) => {
     if (!stud) return;
 
     try {
+      const [loadedPassport, loadedSignature] = await Promise.all([
+        loadImageAsDataUrl(stud.passportPhoto),
+        loadImageAsDataUrl(stud.signature)
+      ]);
+
       const doc = new jsPDF({
         orientation: 'p',
         unit: 'mm',
@@ -3508,9 +3605,9 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       doc.rect(10, 10, 190, 120);
 
       // Passport photo rendering
-      if (stud.passportPhoto) {
+      if (loadedPassport) {
         try {
-          doc.addImage(stud.passportPhoto, 'JPEG', 20, 42, 40, 40);
+          doc.addImage(loadedPassport.dataUrl, loadedPassport.format, 20, 42, 40, 40);
           doc.setDrawColor(15, 23, 42);
           doc.setLineWidth(0.5);
           doc.rect(20, 42, 40, 40);
@@ -3617,9 +3714,9 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       doc.setFontSize(8);
       doc.text('AUTHORIZED STUDENT SIGNATURE', 130, 144);
 
-      if (stud.signature) {
+      if (loadedSignature) {
         try {
-          doc.addImage(stud.signature, 'PNG', 130, 145, 35, 11);
+          doc.addImage(loadedSignature.dataUrl, loadedSignature.format, 130, 145, 35, 11);
         } catch (sigErr) {
           console.error("Could not insert student signature into ID Card PDF:", sigErr);
         }
@@ -3783,12 +3880,12 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
   };
 
   // Build official PDF transcript document
-  const generateTranscriptPdfDoc = (
+  const generateTranscriptPdfDoc = async (
     result: typeof activeReportResult,
     student: typeof activeReportStudent,
     exam: typeof activeReportExam,
     questions: typeof reportQuestions
-  ): jsPDF | null => {
+  ): Promise<jsPDF | null> => {
     if (!result) return null;
 
     const matchingStudentProfile = studentRecords.find(
@@ -3806,6 +3903,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     const groupedSchool = schools.find(s => s.id === targetSchoolId || s.name === student?.schoolName || s.name === matchingStudentProfile?.schoolName || s.name === (result as any)?.schoolName);
     const targetSchoolName = groupedSchool?.name || student?.schoolName || matchingStudentProfile?.schoolName || (result as any)?.schoolName || '';
     const isSchoolBrandingActive = reportIncludeSchoolBranding && (targetSchoolName || groupedSchool);
+
+    const loadedSig = await loadImageAsDataUrl(matchingStudentProfile?.signature);
 
     try {
       const doc = new jsPDF({
@@ -4018,9 +4117,9 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       }
 
       // Draw Signatures
-      if (matchingStudentProfile?.signature) {
+      if (loadedSig) {
         try {
-          doc.addImage(matchingStudentProfile.signature, 'PNG', 30, currentY - 11, 40, 10);
+          doc.addImage(loadedSig.dataUrl, loadedSig.format, 30, currentY - 11, 40, 10);
         } catch (sigErr) {
           console.error("Could not insert student signature in PDF:", sigErr);
         }
@@ -4129,7 +4228,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
 
         let pdfBase64 = '';
         try {
-          const doc = generateTranscriptPdfDoc(activeReportResult, activeReportStudent, activeReportExam, questionsToUse);
+          const doc = await generateTranscriptPdfDoc(activeReportResult, activeReportStudent, activeReportExam, questionsToUse);
           if (doc) {
             pdfBase64 = doc.output('datauristring');
           }
@@ -4206,10 +4305,10 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     }
   };
 
-  const handleDownloadReportPdf = () => {
+  const handleDownloadReportPdf = async () => {
     if (!activeReportResult) return;
     try {
-      const doc = generateTranscriptPdfDoc(activeReportResult, activeReportStudent, activeReportExam, reportQuestions);
+      const doc = await generateTranscriptPdfDoc(activeReportResult, activeReportStudent, activeReportExam, reportQuestions);
       if (doc) {
         doc.save(`${activeReportResult.studentId || 'STUDENT'}_CBT_Official_Transcript.pdf`);
       } else {
@@ -13885,10 +13984,10 @@ Answer: A`}
         <footer className="h-8 bg-slate-100 border-t border-slate-200 flex items-center justify-between px-6 text-[10px] text-slate-500 flex-shrink-0">
           <div className="flex space-x-4">
             <span className="flex items-center">
-              <span className={`w-1.5 h-1.5 rounded-full mr-2 ${dbSyncWarning || restoreError ? 'bg-amber-500' : 'bg-green-500 animate-pulse'}`}></span>
-              <span>{dbSyncWarning || restoreError ? 'Database Sync Interrupted' : 'DB Connection: Optimal'}</span>
+              <span className={`w-1.5 h-1.5 rounded-full mr-2 ${dbSyncWarning || restoreError || backendHealthOk === false ? 'bg-amber-500' : 'bg-green-500 animate-pulse'}`}></span>
+              <span>{dbSyncWarning || restoreError || backendHealthOk === false ? 'Database Sync Interrupted' : 'DB Connection: Optimal'}</span>
             </span>
-            <span>{dbSyncWarning ? 'Awaiting API Recovery' : 'Sync: Live'}</span>
+            <span>{dbSyncWarning || backendHealthOk === false ? 'Awaiting API Recovery' : 'Sync: Live'}</span>
           </div>
           <div>
             TonyGists CBT v2.4.0 • Built with Enterprise ExamMaker Logic

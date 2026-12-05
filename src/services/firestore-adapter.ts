@@ -6,7 +6,7 @@ export function setAuthTokenProvider(provider: () => Promise<string | null>) {
   authTokenProvider = provider;
 }
 
-async function getAuthHeaders(includeJsonContentType = false): Promise<Record<string, string>> {
+export async function getAuthHeaders(includeJsonContentType = false): Promise<Record<string, string>> {
   const headers: Record<string, string> = {};
   if (includeJsonContentType) {
     headers['Content-Type'] = 'application/json';

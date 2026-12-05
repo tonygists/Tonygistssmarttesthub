@@ -22,6 +22,36 @@ import {
 } from '../firebase';
 import { CBTUser, Exam, Question, ExamResult, AttendanceRecord, Student, isTheoryAnswerCorrect, Certificate, EDUCATION_LEVEL_GROUPS, isStudentEligibleForExam } from '../types';
 import { uploadToR2 } from '../services/r2-client';
+
+async function loadImageAsDataUrl(src?: string): Promise<{ dataUrl: string; format: 'JPEG' | 'PNG' } | null> {
+  if (!src) return null;
+  const trimmed = src.trim();
+  if (!trimmed) return null;
+  if (trimmed.startsWith('data:image/')) {
+    return {
+      dataUrl: trimmed,
+      format: trimmed.toLowerCase().startsWith('data:image/png') ? 'PNG' : 'JPEG'
+    };
+  }
+  try {
+    const res = await fetch(trimmed);
+    if (!res.ok) return null;
+    const blob = await res.blob();
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('Failed to load image'));
+      reader.readAsDataURL(blob);
+    });
+    if (!dataUrl.startsWith('data:image/')) return null;
+    return {
+      dataUrl,
+      format: dataUrl.toLowerCase().startsWith('data:image/png') || blob.type.includes('png') ? 'PNG' : 'JPEG'
+    };
+  } catch {
+    return null;
+  }
+}
 import { 
   BookOpen, 
   Bell,
@@ -1530,10 +1560,15 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
     reader.readAsDataURL(file);
   };
 
-  const handleDownloadPdfCard = () => {
+  const handleDownloadPdfCard = async () => {
     if (!studentProfile) return;
 
     try {
+      const [loadedPassport, loadedSignature] = await Promise.all([
+        loadImageAsDataUrl(studentProfile.passportPhoto),
+        loadImageAsDataUrl(studentProfile.signature)
+      ]);
+
       const doc = new jsPDF({
         orientation: 'p',
         unit: 'mm',
@@ -1563,9 +1598,9 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       doc.rect(10, 10, 190, 120);
 
       // Passport photo rendering
-      if (studentProfile.passportPhoto) {
+      if (loadedPassport) {
         try {
-          doc.addImage(studentProfile.passportPhoto, 'JPEG', 20, 42, 40, 40);
+          doc.addImage(loadedPassport.dataUrl, loadedPassport.format, 20, 42, 40, 40);
           doc.setDrawColor(15, 23, 42);
           doc.setLineWidth(0.5);
           doc.rect(20, 42, 40, 40);
@@ -1672,9 +1707,9 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       doc.setFontSize(8);
       doc.text('AUTHORIZED STUDENT SIGNATURE', 130, 144);
 
-      if (studentProfile.signature) {
+      if (loadedSignature) {
         try {
-          doc.addImage(studentProfile.signature, 'PNG', 130, 145, 35, 11);
+          doc.addImage(loadedSignature.dataUrl, loadedSignature.format, 130, 145, 35, 11);
         } catch (sigErr) {
           console.error("Could not insert student signature into ID Card PDF:", sigErr);
         }
@@ -1792,10 +1827,11 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
     }, 2500);
   };
 
-  const handleDownloadTranscriptPdf = () => {
+  const handleDownloadTranscriptPdf = async () => {
     if (!viewingResult) return;
 
     try {
+      const loadedSig = await loadImageAsDataUrl(studentProfile?.signature);
       const doc = new jsPDF({
         orientation: 'p',
         unit: 'mm',
@@ -1997,9 +2033,9 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       }
 
       // Draw Signatures
-      if (studentProfile?.signature) {
+      if (loadedSig) {
         try {
-          doc.addImage(studentProfile.signature, 'PNG', 30, currentY - 11, 40, 10);
+          doc.addImage(loadedSig.dataUrl, loadedSig.format, 30, currentY - 11, 40, 10);
         } catch (sigErr) {
           console.error("Could not insert signature image in PDF transcript:", sigErr);
         }
@@ -2229,37 +2265,46 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
         idCardEditLocked: false
       };
 
+      const colRef = collection(db, 'students');
+      const normalizedStudId = studStudentId.trim();
+      const normalizedStudEmail = studEmail.trim().toLowerCase();
+
+      const [idSnap, emailSnap] = await Promise.all([
+        getDocs(query(colRef, where('studentId', '==', normalizedStudId))),
+        getDocs(query(colRef, where('email', '==', normalizedStudEmail)))
+      ]);
+
+      const currentRecordId = studentProfile?.id || '';
+      const hasDuplicateId = idSnap.docs.some((d) => {
+        const s = d.data() as any;
+        return d.id !== currentRecordId && (s?.duplicateCheck || !s?.studentId || s.studentId.trim().toLowerCase() === normalizedStudId.toLowerCase());
+      });
+      const hasDuplicateEmail = emailSnap.docs.some((d) => {
+        const s = d.data() as any;
+        return d.id !== currentRecordId && (s?.duplicateCheck || !s?.email || s.email.trim().toLowerCase() === normalizedStudEmail);
+      });
+
+      if (hasDuplicateId) {
+        setProfileFormError(
+          !studentProfile
+            ? `Student ID "${studStudentId}" is already registered by another student.`
+            : `Student ID "${studStudentId}" is taken by another student profile.`
+        );
+        setProfileSubmitting(false);
+        return;
+      }
+
+      if (hasDuplicateEmail) {
+        setProfileFormError(
+          !studentProfile
+            ? `Email address "${studEmail}" is already registered by another student profile.`
+            : `Email address "${studEmail}" is taken by another student profile.`
+        );
+        setProfileSubmitting(false);
+        return;
+      }
+
       if (!studentProfile) {
-        // Create Record (Firestore students collection)
-        const colRef = collection(db, 'students');
-        
-        // Let's check if the Student ID is already taken by some other student record
-        const qSnap = await getDocs(colRef);
-        let studentIdDuplicate = false;
-        let emailDuplicate = false;
-        
-        qSnap.forEach(d => {
-          const s = d.data() as Student;
-          if (s.studentId && s.studentId.trim().toLowerCase() === studStudentId.trim().toLowerCase()) {
-            studentIdDuplicate = true;
-          }
-          if (s.email && s.email.trim().toLowerCase() === studEmail.trim().toLowerCase()) {
-            emailDuplicate = true;
-          }
-        });
-
-        if (studentIdDuplicate) {
-          setProfileFormError(`Student ID "${studStudentId}" is already registered by another student.`);
-          setProfileSubmitting(false);
-          return;
-        }
-
-        if (emailDuplicate) {
-          setProfileFormError(`Email address "${studEmail}" is already registered by another student profile.`);
-          setProfileSubmitting(false);
-          return;
-        }
-
         const docRef = await addDoc(colRef, {
           ...payload,
           createdAt: new Date().toISOString()
@@ -2267,36 +2312,6 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
 
         setProfileSuccessMsg(`Successfully registered your identification profile! Verified ID: ${docRef.id}`);
       } else {
-        // Update Record
-        const colRef = collection(db, 'students');
-        const qSnap = await getDocs(colRef);
-        let studentIdDuplicate = false;
-        let emailDuplicate = false;
-
-        qSnap.forEach(d => {
-          const s = d.data() as Student;
-          if (d.id !== studentProfile.id) {
-            if (s.studentId && s.studentId.trim().toLowerCase() === studStudentId.trim().toLowerCase()) {
-              studentIdDuplicate = true;
-            }
-            if (s.email && s.email.trim().toLowerCase() === studEmail.trim().toLowerCase()) {
-              emailDuplicate = true;
-            }
-          }
-        });
-
-        if (studentIdDuplicate) {
-          setProfileFormError(`Student ID "${studStudentId}" is taken by another student profile.`);
-          setProfileSubmitting(false);
-          return;
-        }
-
-        if (emailDuplicate) {
-          setProfileFormError(`Email address "${studEmail}" is taken by another student profile.`);
-          setProfileSubmitting(false);
-          return;
-        }
-
         const docRef = doc(db, 'students', studentProfile.id);
         await setDoc(docRef, payload, { merge: true });
         setProfileSuccessMsg('Perfect! Your identification profile has been updated.');
@@ -5520,6 +5535,11 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                     console.error("Failed to fetch certificate verification QR code:", err);
                   }
 
+                  const [loadedCertPhoto, loadedCertSig] = await Promise.all([
+                    loadImageAsDataUrl(certPhotoForModal),
+                    loadImageAsDataUrl(certSignatureForModal)
+                  ]);
+
                   const doc = new jsPDF({
                     orientation: 'l',
                     unit: 'mm',
@@ -5644,9 +5664,9 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                   doc.text(new Date(selectedCertForView.issueDate).toLocaleDateString(), 208.5, 136, { align: 'center' });
 
                   // 9. Student Passport Photo Placement
-                  if (certPhotoForModal) {
+                  if (loadedCertPhoto) {
                     try {
-                      doc.addImage(certPhotoForModal, 'JPEG', 240, 20, 28, 28);
+                      doc.addImage(loadedCertPhoto.dataUrl, loadedCertPhoto.format, 240, 20, 28, 28);
                       doc.setDrawColor(180, 83, 9);
                       doc.setLineWidth(0.75);
                       doc.rect(240, 20, 28, 28);
@@ -5686,9 +5706,9 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                   // 11. Student Handwritten Signature (Middle Left)
                   doc.setFont('Helvetica', 'bold'); doc.setFontSize(7); doc.setTextColor(148, 163, 184);
                   doc.text('CANDIDATE STUDENT', 110, 172, { align: 'center' });
-                  if (certSignatureForModal) {
+                  if (loadedCertSig) {
                     try {
-                      doc.addImage(certSignatureForModal, 'PNG', 95, 154, 30, 11);
+                      doc.addImage(loadedCertSig.dataUrl, loadedCertSig.format, 95, 154, 30, 11);
                     } catch (sigErr) {
                       console.error("Could not add student signature to PDF:", sigErr);
                     }

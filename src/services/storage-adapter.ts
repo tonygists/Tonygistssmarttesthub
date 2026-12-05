@@ -374,7 +374,20 @@ export async function listAll(storageRef: StorageReference): Promise<{
   prefixes: StorageReference[];
 }> {
   const prefix = storageRef.fullPath || '';
-  const res = await fetch(`/api/r2/status?prefix=${encodeURIComponent(prefix)}`);
+  const headers: Record<string, string> = {};
+  try {
+    const user = auth.currentUser;
+    if (user) {
+      const token = await user.getIdToken();
+      headers['Authorization'] = `Bearer ${token}`;
+    } else if (typeof window !== 'undefined') {
+      const pinToken = localStorage.getItem('cbt_pin_session_token');
+      if (pinToken) headers['Authorization'] = `Bearer ${pinToken}`;
+    }
+  } catch (err) {
+    console.warn('Could not attach token to listAll:', err);
+  }
+  const res = await fetch(`/api/r2/status?prefix=${encodeURIComponent(prefix)}`, { headers });
   if (!res.ok) return { items: [], prefixes: [] };
   const data = await res.json();
   const items = (data.items || []).map((it: any) => ref(null, it.key));

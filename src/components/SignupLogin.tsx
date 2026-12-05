@@ -580,147 +580,43 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
     }
   };
 
-  const verifyAccessPin = async (pinCode: string, userEmail: string, isEmailProvided: boolean): Promise<{ success: boolean; error?: string; pinData?: any; resolvedEmail?: string }> => {
+  const verifyAccessPin = async (pinCode: string, userEmail: string, isEmailProvided: boolean): Promise<{ success: boolean; error?: string; pinData?: any; resolvedEmail?: string; token?: string }> => {
     try {
       const cleanedPin = pinCode.trim().toUpperCase();
       if (!cleanedPin) {
         return { success: false, error: "Please enter your Access PIN." };
       }
 
-      // 1. FIRST: Attempt Cloudflare Worker / Server-side atomic validation with usage limit protection
-      try {
-        const workerRes = await fetch('/api/pins/validate', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            pinCode: cleanedPin,
-            userEmail,
-            isEmailProvided
-          })
-        });
+      const workerRes = await fetch('/api/pins/validate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pinCode: cleanedPin,
+          userEmail,
+          isEmailProvided
+        })
+      });
 
-        if (workerRes.ok) {
-          const workerData = await workerRes.json();
-          if (workerData.success && workerData.pinData) {
-            return {
-              success: true,
-              pinData: workerData.pinData,
-              resolvedEmail: workerData.resolvedEmail || userEmail
-            };
-          } else if (workerData.error) {
-            return { success: false, error: workerData.error };
-          }
-        } else {
-          const errData = await workerRes.json().catch(() => null);
-          if (errData && errData.error) {
-            return { success: false, error: errData.error };
-          }
+      const workerData = await workerRes.json().catch(() => null);
+      if (workerRes.ok && workerData?.success && workerData?.pinData) {
+        if (workerData.token && typeof window !== 'undefined') {
+          localStorage.setItem('cbt_pin_session_token', workerData.token);
         }
-      } catch (workerErr) {
-        console.warn('[PIN VALIDATION] Server endpoint call warning, falling back to database check:', workerErr);
+        return {
+          success: true,
+          pinData: workerData.pinData,
+          resolvedEmail: workerData.resolvedEmail || userEmail,
+          token: workerData.token
+        };
       }
 
-      // 2. SECOND: Database check fallback
-      const pinRef = doc(db, 'accessPins', cleanedPin);
-      const pinSnap = await getDoc(pinRef);
-
-      if (!pinSnap.exists()) {
-        return { success: false, error: "Invalid or expired access PIN." };
-      }
-
-      const pinData = pinSnap.data();
-
-      // Check status
-      if (pinData.status !== 'active') {
-        return { success: false, error: "This access PIN has been disabled or is no longer active." };
-      }
-
-      // Check expiry
-      if (pinData.expiresAt) {
-        const expiryDate = new Date(pinData.expiresAt);
-        if (expiryDate.getTime() <= Date.now()) {
-          return { success: false, error: "This access PIN has expired." };
-        }
-      }
-
-      // Check usage limit
-      const limit = pinData.usageLimit || 1;
-      const count = pinData.usedCount || 0;
-      if (count >= limit) {
-        return { success: false, error: "This access PIN has reached its usage limit." };
-      }
-
-      // Check assignment: candidate / school / admin / general
-      const assignedType = pinData.assignedToType; // "candidate" | "school" | "admin" | "general"
-      let resolvedEmail = userEmail;
-      
-      if (assignedType === 'candidate') {
-        if (isEmailProvided) {
-          if (!pinData.assignedToEmail || pinData.assignedToEmail.toLowerCase().trim() !== userEmail.toLowerCase().trim()) {
-            return { success: false, error: "This PIN is not assigned to your candidate email." };
-          }
-        } else {
-          if (pinData.assignedToEmail) {
-            resolvedEmail = pinData.assignedToEmail.toLowerCase().trim();
-          }
-        }
-      } else if (assignedType === 'admin') {
-        if (isEmailProvided) {
-          if (!pinData.assignedToEmail || pinData.assignedToEmail.toLowerCase().trim() !== userEmail.toLowerCase().trim()) {
-            return { success: false, error: "This PIN is not assigned to your administrator email." };
-          }
-        } else {
-          if (pinData.assignedToEmail) {
-            resolvedEmail = pinData.assignedToEmail.toLowerCase().trim();
-          }
-        }
-      } else if (assignedType === 'school') {
-        if (!isEmailProvided) {
-          return { success: false, error: "You are not among the school. Please enter your registered candidate email address." };
-        }
-        // We check their profile in users or students
-        const usersRef = collection(db, 'users');
-        const q = query(usersRef, where('email', '==', userEmail.toLowerCase().trim()));
-        const querySnap = await getDocs(q);
-        
-        let candidateSchoolId = '';
-        if (!querySnap.empty) {
-          const userData = querySnap.docs[0].data();
-          candidateSchoolId = userData.schoolId || '';
-        } else {
-          const studentsRef = collection(db, 'students');
-          const qStudent = query(studentsRef, where('email', '==', userEmail.toLowerCase().trim()));
-          const studentSnap = await getDocs(qStudent);
-          if (!studentSnap.empty) {
-            candidateSchoolId = studentSnap.docs[0].data().schoolId || '';
-          }
-        }
-        
-        if (!candidateSchoolId || candidateSchoolId !== pinData.schoolId) {
-          return { success: false, error: "You are not among the school." };
-        }
-      }
-
-      // Update PIN usage
-      const newUsedCount = count + 1;
-      const currentUsedBy = pinData.usedBy || [];
-      const updatedUsedBy = [...currentUsedBy, { email: resolvedEmail, usedAt: new Date().toISOString() }];
-      
-      let newStatus = pinData.status;
-      if (newUsedCount >= limit) {
-        newStatus = 'expired';
-      }
-
-      await setDoc(pinRef, {
-        usedCount: newUsedCount,
-        usedBy: updatedUsedBy,
-        status: newStatus
-      }, { merge: true });
-
-      return { success: true, pinData, resolvedEmail };
-    } catch (err) {
+      return {
+        success: false,
+        error: workerData?.error || `Access PIN verification failed (HTTP ${workerRes.status}).`
+      };
+    } catch (err: any) {
       console.error("verifyAccessPin error", err);
-      return { success: false, error: "An error occurred during PIN verification. Please try again." };
+      return { success: false, error: err?.message || "Unable to reach the PIN verification server. Please check your connection and try again." };
     }
   };
 
@@ -750,6 +646,24 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
 
       const pinData = verifyRes.pinData;
       const finalEmailToUse = verifyRes.resolvedEmail || userEmailToUse;
+
+      if (verifyRes.token && typeof window !== 'undefined') {
+        localStorage.setItem('cbt_pin_session_token', verifyRes.token);
+      } else {
+        try {
+          const pinSessRes = await fetch('/api/school-fees/auth/pin-session', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pin: cleanedPin, email: finalEmailToUse })
+          });
+          const pinSessData = await pinSessRes.json().catch(() => null);
+          if (pinSessData?.success && pinSessData?.token) {
+            localStorage.setItem('cbt_pin_session_token', pinSessData.token);
+          }
+        } catch (e) {
+          console.warn('Could not obtain PIN session token:', e);
+        }
+      }
 
       // PIN is valid! Find or link candidate record
       let finalUserDoc: any = null;
@@ -824,20 +738,6 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
           await setDoc(doc(db, 'users', newUid), newUser);
           finalUserDoc = newUser;
         }
-      }
-
-      try {
-        const pinSessRes = await fetch('/api/school-fees/auth/pin-session', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ pin: cleanedPin, email: finalEmailToUse })
-        });
-        const pinSessData = await pinSessRes.json().catch(() => null);
-        if (pinSessData?.success && pinSessData?.token) {
-          localStorage.setItem('cbt_pin_session_token', pinSessData.token);
-        }
-      } catch (e) {
-        console.warn('Could not obtain PIN session token:', e);
       }
 
       setInfoMessage("🎉 Access PIN verified successfully! Loading your dashboard...");
