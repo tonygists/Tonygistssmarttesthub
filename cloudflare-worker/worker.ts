@@ -69,7 +69,8 @@ declare const WebSocketPair: any;
 
 export interface Env {
   DB: D1Database;
-  STH_R2_BUCKET: R2Bucket;
+  R2?: R2Bucket;
+  STH_R2_BUCKET?: R2Bucket;
   CACHE_KV?: KVNamespace;
   CLASSROOM_ROOM?: DurableObjectNamespace;
   ASSETS?: { fetch: (request: Request) => Promise<Response> };
@@ -398,7 +399,7 @@ function detectMisnamedBindings(env: Record<string, any>): {
     if (key !== 'DB' && typeof val.prepare === 'function') {
       misnamedD1Bindings.push(key);
     }
-    if (key !== 'STH_R2_BUCKET' && typeof val.put === 'function' && typeof val.get === 'function') {
+    if (key !== 'R2' && key !== 'STH_R2_BUCKET' && typeof val.put === 'function' && typeof val.get === 'function') {
       misnamedR2Bindings.push(key);
     }
   }
@@ -830,6 +831,7 @@ export default {
     }
 
     try {
+      const r2 = env.R2 || env.STH_R2_BUCKET;
       const { misnamedD1Bindings, misnamedR2Bindings } = detectMisnamedBindings(env as any);
       const getActiveBucketName = () => {
         const raw = (env.R2_BUCKET_NAME || '').trim();
@@ -893,7 +895,7 @@ export default {
               database: 'Cloudflare D1',
               databaseConnected: false,
               dbBindingAttached: false,
-              r2BindingAttached: Boolean(env.STH_R2_BUCKET),
+              r2BindingAttached: Boolean(r2),
               misnamedD1Bindings,
               misnamedR2Bindings,
               databaseId: env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284',
@@ -917,8 +919,8 @@ export default {
           dbError = pingErr?.message || 'D1 SELECT 1 probe failed';
         }
 
-        const r2Healthy = env.STH_R2_BUCKET
-          ? await env.STH_R2_BUCKET.list({ limit: 1 }).then(() => true).catch(() => false)
+        const r2Healthy = r2
+          ? await r2.list({ limit: 1 }).then(() => true).catch(() => false)
           : false;
 
         if (!dbHealthy) {
@@ -931,7 +933,7 @@ export default {
               database: 'Cloudflare D1',
               databaseConnected: false,
               dbBindingAttached: true,
-              r2BindingAttached: Boolean(env.STH_R2_BUCKET),
+              r2BindingAttached: Boolean(r2),
               r2Connected: r2Healthy,
               misnamedD1Bindings,
               misnamedR2Bindings,
@@ -953,7 +955,7 @@ export default {
           database: 'Cloudflare D1',
           databaseConnected: true,
           dbBindingAttached: true,
-          r2BindingAttached: Boolean(env.STH_R2_BUCKET),
+          r2BindingAttached: Boolean(r2),
           r2Connected: r2Healthy,
           misnamedD1Bindings,
           misnamedR2Bindings,
@@ -980,12 +982,12 @@ export default {
             d1Database: {
               status: 'active',
               databaseId: env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284',
-              databaseName: 'tonygists-sth-db',
+              databaseName: 'tonygists_smart_test_hub_tonygists2gmail',
               totalRecords,
               tableCounts: counts
             },
             r2Storage: {
-              status: env.STH_R2_BUCKET ? 'active' : 'unconfigured',
+              status: r2 ? 'active' : 'unconfigured',
               bucketName: getActiveBucketName(),
               endpoint: env.R2_ENDPOINT || 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com'
             }
@@ -1009,8 +1011,8 @@ export default {
           runtime: 'cloudflare-edge',
           credentials: {
             R2_ACCOUNT_ID: { isSet: true, masked: accountId, raw: accountId },
-            R2_ACCESS_KEY_ID: { isSet: Boolean(env.STH_R2_BUCKET), masked: env.STH_R2_BUCKET ? 'R2 Binding Active' : '', raw: '' },
-            R2_SECRET_ACCESS_KEY: { isSet: Boolean(env.STH_R2_BUCKET), masked: env.STH_R2_BUCKET ? 'R2 Binding Active' : '', raw: '' },
+            R2_ACCESS_KEY_ID: { isSet: Boolean(r2), masked: r2 ? 'R2 Binding Active' : '', raw: '' },
+            R2_SECRET_ACCESS_KEY: { isSet: Boolean(r2), masked: r2 ? 'R2 Binding Active' : '', raw: '' },
             R2_BUCKET_NAME: { isSet: true, masked: bucketName, raw: bucketName },
             R2_ENDPOINT: { isSet: true, masked: r2Endpoint, raw: r2Endpoint },
             R2_PUBLIC_DOMAIN: { isSet: true, masked: publicDomain, raw: publicDomain },
@@ -1045,19 +1047,19 @@ export default {
         }
         const bucketName = getActiveBucketName();
         const endpoint = env.R2_ENDPOINT || 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com';
-        if (!env.STH_R2_BUCKET) {
+        if (!r2) {
           return jsonResponse(
             request,
             {
               success: false,
               bucketName,
               endpoint,
-              message: 'Cloudflare R2 bucket binding (STH_R2_BUCKET) is not configured in Cloudflare Worker/Pages bindings.'
+              message: 'Cloudflare R2 bucket binding (R2) is not configured in Cloudflare Worker/Pages bindings.'
             },
             503
           );
         }
-        const listed = await env.STH_R2_BUCKET.list({ limit: 10 });
+        const listed = await r2.list({ limit: 10 });
         const objects = listed?.objects || [];
         return jsonResponse(request, {
           success: true,
@@ -2003,7 +2005,7 @@ export default {
           if (!cert) return new Response('Certificate not found', { status: 404 });
 
           const objectKey = cert.r2_object_key || `certificates/${cert.id}/certificate.pdf`;
-          const object = env.STH_R2_BUCKET ? await env.STH_R2_BUCKET.get(objectKey) : null;
+          const object = r2 ? await r2.get(objectKey) : null;
           if (object) {
             const headers = new Headers(getCorsHeaders(request));
             object.writeHttpMetadata(headers);
@@ -2168,7 +2170,7 @@ export default {
         if (!authCtx?.isAdmin) {
           return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
         }
-        const listed = env.STH_R2_BUCKET ? await env.STH_R2_BUCKET.list({ limit: 100 }).catch(() => ({ objects: [] })) : { objects: [] };
+        const listed = r2 ? await r2.list({ limit: 100 }).catch(() => ({ objects: [] })) : { objects: [] };
         const objs = listed?.objects || [];
         const items = objs.map((obj: any, idx: number) => ({
           id: `r2_obj_${idx}_${obj.key}`,
@@ -2202,7 +2204,7 @@ export default {
           return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
         }
         const seedRes = await restoreMissingSeedDataD1(env.DB, { forceFullScan: false });
-        const listed = env.STH_R2_BUCKET ? await env.STH_R2_BUCKET.list({ limit: 100 }).catch(() => ({ objects: [] })) : { objects: [] };
+        const listed = r2 ? await r2.list({ limit: 100 }).catch(() => ({ objects: [] })) : { objects: [] };
         const objs = listed?.objects || [];
         return jsonResponse(request, {
           success: true,
@@ -2239,10 +2241,10 @@ export default {
         url.pathname.startsWith('/file/') ||
         url.pathname.startsWith('/download/')
       ) {
-        if (!env.STH_R2_BUCKET) {
+        if (!r2) {
           return jsonResponse(
             request,
-            { error: 'Cloudflare R2 bucket binding (STH_R2_BUCKET) is not configured.' },
+            { error: 'Cloudflare R2 bucket binding (R2) is not configured.' },
             503
           );
         }
@@ -2275,7 +2277,7 @@ export default {
           return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
         }
         const prefix = url.searchParams.get('prefix') || undefined;
-        const listed = await env.STH_R2_BUCKET.list({ prefix, limit: 100 });
+        const listed = r2 ? await r2.list({ prefix, limit: 100 }) : { objects: [] };
         const items = (listed?.objects || []).map((obj: any) => ({
           key: obj.key,
           size: obj.size || 0,
@@ -2361,13 +2363,13 @@ export default {
         }
 
         const uploadedAt = new Date().toISOString();
-        await env.STH_R2_BUCKET.put(objectKey, fileBuffer, {
+        await r2.put(objectKey, fileBuffer, {
           httpMetadata: { contentType: mimeType },
           customMetadata: { originalFileName: fileName, uploadedAt }
         });
 
         if (replaceObjectKey && replaceObjectKey !== objectKey) {
-          await env.STH_R2_BUCKET.delete(replaceObjectKey).catch(() => {});
+          await r2.delete(replaceObjectKey).catch(() => {});
         }
 
         const downloadUrl = `/api/r2/file/${objectKey}`;
@@ -2391,7 +2393,7 @@ export default {
         const objectKey = decodeURIComponent(url.pathname.replace(/^\/api\/r2\/file\//, ''))
           .replace(/\.\./g, '')
           .replace(/^\/+/, '');
-        const headObj = await env.STH_R2_BUCKET.head(objectKey);
+        const headObj = r2 ? await r2.head(objectKey) : null;
         if (!headObj) {
           return new Response(null, { status: 404, headers: getCorsHeaders(request) });
         }
@@ -2418,7 +2420,7 @@ export default {
           .replace(/\.\./g, '')
           .replace(/^\/+/, '');
 
-        const object = await env.STH_R2_BUCKET.get(objectKey);
+        const object = r2 ? await r2.get(objectKey) : null;
         if (!object) {
           return new Response('File not found in Cloudflare R2', { status: 404, headers: getCorsHeaders(request) });
         }
@@ -2444,7 +2446,7 @@ export default {
         const rawKey = body.objectKey || url.searchParams.get('key');
         if (!rawKey) return jsonResponse(request, { error: 'objectKey required' }, 400);
         const cleanKey = String(rawKey).replace(/\.\./g, '').replace(/^\/+/, '');
-        await env.STH_R2_BUCKET.delete(cleanKey);
+        await r2.delete(cleanKey);
         return jsonResponse(request, { success: true, deletedKey: cleanKey });
       }
 

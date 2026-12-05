@@ -12,11 +12,9 @@ type R2Bucket = any;
 type ExecutionContext = any;
 
 export interface Env {
-  // R2 Bucket binding defined in wrangler.toml
-  STH_R2_BUCKET: R2Bucket;
-  // Optional shared secret or API key for service-to-service validation
+  R2?: R2Bucket;
+  STH_R2_BUCKET?: R2Bucket;
   R2_SECRET_KEY?: string;
-  // Firebase Web API Key for verifying user tokens
   FIREBASE_API_KEY?: string;
 }
 
@@ -59,9 +57,10 @@ export default {
       return new Response(null, { headers: corsHeaders });
     }
 
-    if (!env.STH_R2_BUCKET) {
+    const r2 = env.R2 || env.STH_R2_BUCKET;
+    if (!r2) {
       return new Response(
-        JSON.stringify({ error: 'Cloudflare R2 bucket binding (STH_R2_BUCKET) is not configured.' }),
+        JSON.stringify({ error: 'Cloudflare R2 bucket binding (R2) is not configured.' }),
         { status: 503, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
       );
     }
@@ -139,7 +138,7 @@ export default {
         }
 
         // Write directly to R2 bucket
-        await env.STH_R2_BUCKET.put(objectKey, fileBuffer, {
+        await r2.put(objectKey, fileBuffer, {
           httpMetadata: {
             contentType: mimeType
           },
@@ -150,7 +149,7 @@ export default {
         });
 
         if (replaceObjectKey && replaceObjectKey !== objectKey) {
-          await env.STH_R2_BUCKET.delete(replaceObjectKey).catch(() => {});
+          await r2.delete(replaceObjectKey).catch(() => {});
         }
 
         const downloadUrl = `/file/${objectKey}`;
@@ -179,7 +178,7 @@ export default {
         const isDownload = url.pathname.startsWith('/download/');
         const objectKey = url.pathname.replace(/^\/(file|download)\//, '').replace(/\.\./g, '').replace(/^\/+/, '');
 
-        const object = await env.STH_R2_BUCKET.get(objectKey);
+        const object = await r2.get(objectKey);
         if (!object) {
           return new Response('File not found', {
             status: 404,
@@ -218,7 +217,7 @@ export default {
           });
         }
 
-        await env.STH_R2_BUCKET.delete(objectKey.replace(/\.\./g, '').replace(/^\/+/, ''));
+        await r2.delete(objectKey.replace(/\.\./g, '').replace(/^\/+/, ''));
         return new Response(JSON.stringify({ success: true, deletedKey: objectKey }), {
           status: 200,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' }

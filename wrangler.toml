@@ -15,11 +15,15 @@ run_worker_first = ["/api/*", "/upload", "/file/*", "/download/*", "/health", "/
 # Existing Cloudflare D1 Database
 [[d1_databases]]
 binding = "DB"
-database_name = "tonygists-sth-db"
+database_name = "tonygists_smart_test_hub_tonygists2gmail"
 database_id = "9de5ceb4-6d44-4c10-8f16-254e5c424284"
 migrations_dir = "migrations"
 
 # Existing Cloudflare R2 Storage Bucket
+[[r2_buckets]]
+binding = "R2"
+bucket_name = "tonygists-smart-test-hubtonygists2gmail"
+
 [[r2_buckets]]
 binding = "STH_R2_BUCKET"
 bucket_name = "tonygists-smart-test-hubtonygists2gmail"
