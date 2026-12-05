@@ -398,9 +398,11 @@ function detectMisnamedBindings(env: Record<string, any>): {
     if (!val || typeof val !== 'object') continue;
     if (key !== 'DB' && typeof val.prepare === 'function') {
       misnamedD1Bindings.push(key);
+      if (!env.DB) env.DB = val;
     }
     if (key !== 'R2' && key !== 'STH_R2_BUCKET' && typeof val.put === 'function' && typeof val.get === 'function') {
       misnamedR2Bindings.push(key);
+      if (!env.R2 && !env.STH_R2_BUCKET) env.R2 = val;
     }
   }
   return { misnamedD1Bindings, misnamedR2Bindings };
