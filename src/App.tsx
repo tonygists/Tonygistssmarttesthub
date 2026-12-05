@@ -14,7 +14,7 @@ import CbtRegistration from './components/CbtRegistration';
 import { ClassroomJoinScreen } from './components/classroom/ClassroomJoinScreen';
 import { RefreshCw } from 'lucide-react';
 import { parseRoute, navigateTo } from './utils/router';
-import { getCanonicalUser, canAccessStaff, normalizeAndCleanupDatabase } from './utils/staffUtils';
+import { getCanonicalUser, canAccessStaff } from './utils/staffUtils';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
 export default function App() {
@@ -24,13 +24,6 @@ export default function App() {
 
   const params = new URLSearchParams(window.location.search);
   const verifyCertId = params.get('verifyCert') || params.get('verify');
-
-  // Run database normalization migration on app start
-  useEffect(() => {
-    normalizeAndCleanupDatabase(db).catch((err) => {
-      console.error("Database normalization failed on mount:", err);
-    });
-  }, []);
 
   // Handle URL change events (popstate and custom navigation)
   useEffect(() => {
