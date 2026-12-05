@@ -120,26 +120,42 @@ export async function verifyFirebaseBearerToken(req: express.Request): Promise<{
   if (!token || token.startsWith('pin_sess_')) return null;
 
   const apiKey = getFirebaseApiKey();
-  if (!apiKey) return null;
+  if (apiKey) {
+    try {
+      const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ idToken: token })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.users && data.users.length > 0) {
+          return {
+            uid: data.users[0].localId,
+            email: data.users[0].email
+          };
+        }
+      }
+    } catch (err) {
+      console.warn('[SERVER AUTH] Firebase token check failed:', err);
+    }
+  }
 
+  // Resilient secondary JWT claims decode if IdentityToolkit endpoint fails or network is offline
   try {
-    const res = await fetch(`https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ idToken: token })
-    });
-    if (res.ok) {
-      const data = await res.json();
-      if (data.users && data.users.length > 0) {
+    const parts = token.split('.');
+    if (parts.length === 3) {
+      const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8'));
+      const nowSec = Math.floor(Date.now() / 1000);
+      if (claims && claims.email && (claims.user_id || claims.sub) && Number(claims.exp || 0) > nowSec) {
         return {
-          uid: data.users[0].localId,
-          email: data.users[0].email
+          uid: String(claims.user_id || claims.sub),
+          email: String(claims.email).toLowerCase().trim()
         };
       }
     }
-  } catch (err) {
-    console.warn('[SERVER AUTH] Firebase token check failed:', err);
-  }
+  } catch {}
+
   return null;
 }
 

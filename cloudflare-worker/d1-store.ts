@@ -23,10 +23,10 @@ export interface D1Database {
   exec?(query: string): Promise<any>;
 }
 
-let supportTablesEnsured = false;
+const supportTablesEnsuredDbs = new WeakSet<object>();
 
 export async function ensureSupportTables(db: D1Database): Promise<void> {
-  if (supportTablesEnsured) return;
+  if (supportTablesEnsuredDbs.has(db)) return;
   try {
     // Purely additive CREATE TABLE IF NOT EXISTS — never drops or modifies existing tables
     const stmts = [
@@ -90,7 +90,7 @@ export async function ensureSupportTables(db: D1Database): Promise<void> {
       }
     }
 
-    supportTablesEnsured = true;
+    supportTablesEnsuredDbs.add(db);
   } catch (err) {
     console.warn('[D1 STORE] ensureSupportTables warning:', err);
   }
@@ -165,16 +165,38 @@ export function mergeDocData(existing: any, update: any): any {
   return result;
 }
 
+function unwrapSeedMeta(rawMeta: any, rowId?: string): { meta: any; wasWrapped: boolean } {
+  if (
+    rawMeta &&
+    typeof rawMeta === 'object' &&
+    !Array.isArray(rawMeta) &&
+    rawMeta.data &&
+    typeof rawMeta.data === 'object' &&
+    !Array.isArray(rawMeta.data) &&
+    Object.keys(rawMeta).every((k) => k === 'id' || k === 'data')
+  ) {
+    const inner = rawMeta.data;
+    return {
+      meta: { ...inner, id: inner.id || rawMeta.id || rowId },
+      wasWrapped: true
+    };
+  }
+  return { meta: rawMeta && typeof rawMeta === 'object' ? rawMeta : {}, wasWrapped: false };
+}
+
 function rowToDoc(table: string, row: any): any {
   if (!row) return null;
   if (table === 'generic_documents') {
-    const parsed = safeJsonParse(row.data_json, {});
+    const rawParsed = safeJsonParse(row.data_json, {});
+    const { meta: parsed } = unwrapSeedMeta(rawParsed, row.doc_id);
     return { id: row.doc_id || parsed.id, ...parsed };
   }
 
-  const meta = safeJsonParse(row.metadata_json, {});
+  const { meta, wasWrapped } = unwrapSeedMeta(safeJsonParse(row.metadata_json, {}), row.id);
   const pick = (colVal: any, metaVal: any) =>
     metaVal !== undefined && metaVal !== null && metaVal !== '' ? metaVal : colVal;
+  const isPlaceholderEmail = (em: any) =>
+    typeof em === 'string' && (em.endsWith('@local.sth') || em === `${row.id}@tonygistsmail.name.ng`);
 
   switch (table) {
     case 'users':
@@ -182,10 +204,10 @@ function rowToDoc(table: string, row: any): any {
         ...meta,
         id: row.id,
         uid: meta.uid || row.id,
-        email: (row.email || meta.email || '').toLowerCase().trim(),
-        name: pick(row.name, meta.name),
-        role: row.role || meta.role || 'student',
-        approvalStatus: row.approval_status || meta.approvalStatus || 'approved',
+        email: (wasWrapped || isPlaceholderEmail(row.email) ? (meta.email || row.email || '') : (row.email || meta.email || '')).toLowerCase().trim(),
+        name: pick(row.name === 'User' && meta.name ? meta.name : row.name, meta.name),
+        role: wasWrapped && meta.role ? meta.role : (row.role || meta.role || 'student'),
+        approvalStatus: wasWrapped && meta.approvalStatus ? meta.approvalStatus : (row.approval_status || meta.approvalStatus || 'approved'),
         department: pick(row.department, meta.department),
         schoolId: row.school_id !== undefined && row.school_id !== '' ? row.school_id : (meta.schoolId || ''),
         schoolName: row.school_name !== undefined && row.school_name !== '' ? row.school_name : (meta.schoolName || ''),
@@ -203,9 +225,9 @@ function rowToDoc(table: string, row: any): any {
         id: row.id,
         studentId: pick(row.student_id, meta.studentId),
         regNumber: meta.regNumber || row.student_id || '',
-        fullName: pick(row.full_name, meta.fullName),
-        name: meta.name || row.full_name || meta.fullName || '',
-        email: (row.email || meta.email || '').toLowerCase().trim(),
+        fullName: pick(row.full_name === 'Candidate' && meta.fullName ? meta.fullName : row.full_name, meta.fullName),
+        name: meta.name || meta.fullName || (row.full_name !== 'Candidate' ? row.full_name : '') || '',
+        email: (wasWrapped || isPlaceholderEmail(row.email) ? (meta.email || row.email || '') : (row.email || meta.email || '')).toLowerCase().trim(),
         department: pick(row.department, meta.department),
         level: meta.level || row.class_level || '',
         classLevel: row.class_level || meta.classLevel || meta.level || '',
@@ -222,10 +244,10 @@ function rowToDoc(table: string, row: any): any {
         ...meta,
         id: row.id,
         uid: meta.uid || row.id,
-        fullName: pick(row.full_name, meta.fullName),
-        name: meta.name || row.full_name || meta.fullName || '',
-        email: (row.email || meta.email || '').toLowerCase().trim(),
-        role: row.role || meta.role || 'staff',
+        fullName: pick(row.full_name === 'Staff Member' && meta.fullName ? meta.fullName : row.full_name, meta.fullName),
+        name: meta.name || meta.fullName || (row.full_name !== 'Staff Member' ? row.full_name : '') || '',
+        email: (wasWrapped || isPlaceholderEmail(row.email) ? (meta.email || row.email || '') : (row.email || meta.email || '')).toLowerCase().trim(),
+        role: wasWrapped && meta.role ? meta.role : (row.role || meta.role || 'staff'),
         department: pick(row.department, meta.department),
         phone: pick(row.phone, meta.phone),
         workplaceAddress: pick(row.workplace_address, meta.workplaceAddress),
@@ -238,7 +260,7 @@ function rowToDoc(table: string, row: any): any {
       return {
         ...meta,
         id: row.id,
-        name: pick(row.name, meta.name),
+        name: pick(row.name === 'School' && meta.name ? meta.name : row.name, meta.name),
         code: pick(row.code, meta.code),
         address: pick(row.address, meta.address),
         logo: meta.logo || row.logo_url || '',
@@ -261,16 +283,16 @@ function rowToDoc(table: string, row: any): any {
       return {
         ...meta,
         id: row.id,
-        pinCode: row.pin_code || meta.pinCode || row.id,
-        assignedToType: row.assigned_to_type || meta.assignedToType || 'candidate',
-        assignedToId: row.assigned_to_id ?? meta.assignedToId ?? '',
-        assignedToEmail: row.assigned_to_email ?? meta.assignedToEmail ?? '',
-        schoolId: row.school_id ?? meta.schoolId ?? '',
-        usageLimit: row.usage_limit ?? meta.usageLimit ?? 1,
-        usedCount: row.used_count ?? meta.usedCount ?? 0,
-        status: row.status || meta.status || 'active',
-        expiresAt: row.expires_at ?? meta.expiresAt ?? '',
-        notes: row.notes ?? meta.notes ?? '',
+        pinCode: (wasWrapped && meta.pinCode ? meta.pinCode : (row.pin_code || meta.pinCode || row.id)),
+        assignedToType: (wasWrapped && meta.assignedToType ? meta.assignedToType : (row.assigned_to_type || meta.assignedToType || 'candidate')),
+        assignedToId: pick(row.assigned_to_id, meta.assignedToId) ?? '',
+        assignedToEmail: pick(row.assigned_to_email, meta.assignedToEmail) ?? '',
+        schoolId: pick(row.school_id, meta.schoolId) ?? '',
+        usageLimit: Number(wasWrapped ? (meta.usageLimit ?? row.usage_limit) : (row.usage_limit ?? meta.usageLimit ?? 1)) || 1,
+        usedCount: Number(wasWrapped ? (meta.usedCount ?? row.used_count) : (row.used_count ?? meta.usedCount ?? 0)) || 0,
+        status: wasWrapped && meta.status ? meta.status : (row.status || meta.status || 'active'),
+        expiresAt: pick(row.expires_at, meta.expiresAt) ?? '',
+        notes: pick(row.notes, meta.notes) ?? '',
         createdBy: row.created_by || meta.createdBy || 'tonygists@gmail.com',
         createdAt: row.created_at || meta.createdAt,
         updatedAt: row.updated_at || meta.updatedAt,
@@ -390,7 +412,7 @@ function rowToDoc(table: string, row: any): any {
         lastSeenAt: row.last_seen_at
       };
     case 'exams': {
-      const resolvedStatus = row.status || meta.status || 'published';
+      const resolvedStatus = wasWrapped && meta.status ? meta.status : (row.status || meta.status || 'published');
       const resolvedIsActive =
         meta.isActive !== undefined
           ? Boolean(meta.isActive)
@@ -398,7 +420,7 @@ function rowToDoc(table: string, row: any): any {
       return {
         ...meta,
         id: row.id,
-        title: row.title || meta.title,
+        title: pick(row.title === 'Examination' && meta.title ? meta.title : row.title, meta.title),
         subject: row.subject ?? meta.subject ?? '',
         classLevel: row.class_level ?? meta.classLevel ?? '',
         durationMinutes: row.duration_minutes ?? meta.durationMinutes ?? 60,
@@ -458,6 +480,9 @@ function rowToDoc(table: string, row: any): any {
         userName: row.user_name || meta.userName || meta.studentName || '',
         studentName: meta.studentName || row.user_name || meta.userName || '',
         action: row.action || meta.action || meta.status || '',
+        status: meta.status || row.action || 'present',
+        userType: meta.userType || meta.role || 'student',
+        role: meta.role || meta.userType || 'student',
         timestamp: meta.timestamp || meta.signInTime || row.timestamp,
         signInTime: meta.signInTime || meta.timestamp || row.timestamp,
         date: meta.date || (row.timestamp ? String(row.timestamp).slice(0, 10) : ''),
@@ -611,9 +636,15 @@ export function resolvePathInfo(rawPath: string): {
   return { normalizedPath, segments, table, docId };
 }
 
-export async function getDocD1(db: D1Database, rawPath: string): Promise<any | null> {
+export async function getDocD1(
+  db: D1Database,
+  rawPath: string,
+  skipSeedCheck: boolean = false
+): Promise<any | null> {
   await ensureSupportTables(db);
-  await ensureCollectionSeededD1(db, rawPath);
+  if (!skipSeedCheck) {
+    await ensureCollectionSeededD1(db, rawPath);
+  }
   const info = resolvePathInfo(rawPath);
   if (!info.normalizedPath || !info.docId) return null;
 
@@ -735,9 +766,10 @@ export async function upsertDocD1(
   db: D1Database,
   rawPath: string,
   data: any,
-  merge: boolean = false
+  merge: boolean = false,
+  skipSeedCheck: boolean = false
 ): Promise<any> {
-  await ensureSupportTables(db);
+  await ensureFullD1Schema(db);
   const info = resolvePathInfo(rawPath);
   if (!info.normalizedPath || !info.docId) {
     throw new Error('Invalid document path');
@@ -747,7 +779,7 @@ export async function upsertDocD1(
   let canonicalId = info.docId;
 
   // Resolve canonical record without creating email duplicates or violating UNIQUE(email)
-  let existing = await getDocD1(db, info.normalizedPath);
+  let existing = await getDocD1(db, info.normalizedPath, skipSeedCheck);
   if (!existing && (info.table === 'users' || info.table === 'students' || info.table === 'staff') && data?.email) {
     const emailNorm = String(data.email).toLowerCase().trim();
     const row = await db
@@ -949,46 +981,68 @@ export async function upsertDocD1(
       ).run();
       return merged;
 
-    case 'access_pins':
-      await db.prepare(`
-        INSERT INTO access_pins (
-          id, pin_code, assigned_to_type, assigned_to_id, assigned_to_email, school_id,
-          usage_limit, used_count, status, expires_at, notes, created_by, created_at,
-          updated_at, used_by_json, metadata_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          pin_code = excluded.pin_code,
-          assigned_to_type = excluded.assigned_to_type,
-          assigned_to_id = excluded.assigned_to_id,
-          assigned_to_email = excluded.assigned_to_email,
-          school_id = excluded.school_id,
-          usage_limit = excluded.usage_limit,
-          used_count = excluded.used_count,
-          status = excluded.status,
-          expires_at = excluded.expires_at,
-          notes = excluded.notes,
-          updated_at = excluded.updated_at,
-          used_by_json = excluded.used_by_json,
-          metadata_json = excluded.metadata_json
-      `).bind(
-        canonicalId,
-        String(merged.pinCode || canonicalId).toUpperCase().trim(),
-        String(merged.assignedToType || 'candidate'),
-        String(merged.assignedToId || ''),
-        String(merged.assignedToEmail || '').toLowerCase().trim(),
-        String(merged.schoolId || ''),
-        Number(merged.usageLimit) || 1,
-        Number(merged.usedCount) || 0,
-        String(merged.status || 'active'),
-        String(merged.expiresAt || ''),
-        String(merged.notes || ''),
-        String(merged.createdBy || 'tonygists@gmail.com'),
-        String(merged.createdAt || now),
-        now,
-        JSON.stringify(merged.usedBy || []),
-        metaStr
-      ).run();
-      return merged;
+    case 'access_pins': {
+      const pinCodeVal = String(merged.pinCode || canonicalId).toUpperCase().trim();
+      const executeAccessPinUpsert = async () => {
+        // Ensure no collision between id and pin_code across different rows
+        await db.prepare('DELETE FROM access_pins WHERE (id = ? OR pin_code = ?) AND id != ?')
+          .bind(canonicalId, pinCodeVal, canonicalId)
+          .run()
+          .catch(() => {});
+        await db.prepare(`
+          INSERT INTO access_pins (
+            id, pin_code, assigned_to_type, assigned_to_id, assigned_to_email, school_id,
+            usage_limit, used_count, status, expires_at, notes, created_by, created_at,
+            updated_at, used_by_json, metadata_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            pin_code = excluded.pin_code,
+            assigned_to_type = excluded.assigned_to_type,
+            assigned_to_id = excluded.assigned_to_id,
+            assigned_to_email = excluded.assigned_to_email,
+            school_id = excluded.school_id,
+            usage_limit = excluded.usage_limit,
+            used_count = excluded.used_count,
+            status = excluded.status,
+            expires_at = excluded.expires_at,
+            notes = excluded.notes,
+            created_by = excluded.created_by,
+            updated_at = excluded.updated_at,
+            used_by_json = excluded.used_by_json,
+            metadata_json = excluded.metadata_json
+        `).bind(
+          canonicalId,
+          pinCodeVal,
+          String(merged.assignedToType || 'general'),
+          String(merged.assignedToId || ''),
+          String(merged.assignedToEmail || '').toLowerCase().trim(),
+          String(merged.schoolId || ''),
+          Math.max(1, Number(merged.usageLimit) || 1),
+          Math.max(0, Number(merged.usedCount) || 0),
+          String(merged.status || 'active'),
+          String(merged.expiresAt || ''),
+          String(merged.notes || ''),
+          String(merged.createdBy || 'tonygists@gmail.com'),
+          String(merged.createdAt || now),
+          String(merged.updatedAt || now),
+          JSON.stringify(Array.isArray(merged.usedBy) ? merged.usedBy : []),
+          metaStr
+        ).run();
+      };
+
+      try {
+        await executeAccessPinUpsert();
+      } catch (pinErr: any) {
+        const msg = String(pinErr?.message || pinErr || '').toLowerCase();
+        if (msg.includes('no such column') || msg.includes('has no column named') || msg.includes('no such table')) {
+          await ensureAccessPinsColumnsD1(db);
+          await executeAccessPinUpsert();
+        } else {
+          throw pinErr;
+        }
+      }
+      return { ...merged, id: canonicalId, pinCode: pinCodeVal, updatedAt: String(merged.updatedAt || now) };
+    }
 
     case 'certificates':
       await db.prepare(`
@@ -1453,11 +1507,37 @@ export async function deleteDocD1(
   return Boolean(res.success && (res.meta?.changes || 0) > 0);
 }
 
-let fullSchemaEnsured = false;
+async function ensureAccessPinsColumnsD1(db: D1Database): Promise<void> {
+  await db.prepare(
+    `CREATE TABLE IF NOT EXISTS access_pins (id TEXT PRIMARY KEY, pin_code TEXT UNIQUE NOT NULL, assigned_to_type TEXT NOT NULL DEFAULT 'candidate', assigned_to_id TEXT DEFAULT '', assigned_to_email TEXT DEFAULT '', school_id TEXT DEFAULT '', usage_limit INTEGER NOT NULL DEFAULT 1, used_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', expires_at TEXT DEFAULT '', notes TEXT DEFAULT '', created_by TEXT NOT NULL DEFAULT 'tonygists@gmail.com', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, used_by_json TEXT DEFAULT '[]', metadata_json TEXT)`
+  ).run();
+
+  const alterColumns = [
+    `ALTER TABLE access_pins ADD COLUMN assigned_to_type TEXT NOT NULL DEFAULT 'candidate'`,
+    `ALTER TABLE access_pins ADD COLUMN assigned_to_id TEXT DEFAULT ''`,
+    `ALTER TABLE access_pins ADD COLUMN assigned_to_email TEXT DEFAULT ''`,
+    `ALTER TABLE access_pins ADD COLUMN school_id TEXT DEFAULT ''`,
+    `ALTER TABLE access_pins ADD COLUMN usage_limit INTEGER NOT NULL DEFAULT 1`,
+    `ALTER TABLE access_pins ADD COLUMN used_count INTEGER NOT NULL DEFAULT 0`,
+    `ALTER TABLE access_pins ADD COLUMN status TEXT NOT NULL DEFAULT 'active'`,
+    `ALTER TABLE access_pins ADD COLUMN expires_at TEXT DEFAULT ''`,
+    `ALTER TABLE access_pins ADD COLUMN notes TEXT DEFAULT ''`,
+    `ALTER TABLE access_pins ADD COLUMN created_by TEXT NOT NULL DEFAULT 'tonygists@gmail.com'`,
+    `ALTER TABLE access_pins ADD COLUMN created_at TEXT DEFAULT ''`,
+    `ALTER TABLE access_pins ADD COLUMN updated_at TEXT DEFAULT ''`,
+    `ALTER TABLE access_pins ADD COLUMN used_by_json TEXT DEFAULT '[]'`,
+    `ALTER TABLE access_pins ADD COLUMN metadata_json TEXT`
+  ];
+  for (const stmt of alterColumns) {
+    await db.prepare(stmt).run().catch(() => {});
+  }
+}
+
+const fullSchemaEnsuredDbs = new WeakSet<object>();
 
 export async function ensureFullD1Schema(db: D1Database): Promise<void> {
   await ensureSupportTables(db);
-  if (fullSchemaEnsured) return;
+  if (fullSchemaEnsuredDbs.has(db)) return;
 
   const ddlStatements = [
     `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'student', approval_status TEXT NOT NULL DEFAULT 'pending', department TEXT, school_id TEXT, school_name TEXT, reg_number TEXT, phone TEXT, avatar_url TEXT, password_hash TEXT, auth_provider TEXT DEFAULT 'google', session_token TEXT, last_login_at TEXT, joined_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, metadata_json TEXT)`,
@@ -1492,7 +1572,7 @@ export async function ensureFullD1Schema(db: D1Database): Promise<void> {
       await stmt.run();
     }
   }
-  fullSchemaEnsured = true;
+  fullSchemaEnsuredDbs.add(db);
 }
 
 async function decodeCollectionSeed(colKey: string): Promise<Record<string, any>> {
@@ -1595,12 +1675,6 @@ const SEED_KEY_TO_TABLE: Record<string, string> = Object.fromEntries(
   Object.entries(TABLE_TO_SEED_KEY).map(([tbl, key]) => [key, tbl])
 );
 
-function getCollectionRestoreThreshold(seedColKey: string): number {
-  if (seedColKey === 'users') return 4;
-  if (seedColKey === 'students') return 2;
-  return 1;
-}
-
 export function collectionSeedKeyFromPath(rawPath: string): string | null {
   const info = resolvePathInfo(rawPath);
   if (info.table === 'generic_documents') {
@@ -1636,6 +1710,28 @@ async function getTombstonedClassroomsSet(db: D1Database): Promise<Set<string>> 
   return tombstoned;
 }
 
+function normalizeSeedRecords(seedDocs: any): Array<{ id: string; d: any }> {
+  if (!seedDocs) return [];
+  const list: Array<{ id: string; d: any }> = [];
+  if (Array.isArray(seedDocs)) {
+    for (let i = 0; i < seedDocs.length; i++) {
+      const item = seedDocs[i];
+      if (!item) continue;
+      const inner = item.data && typeof item.data === 'object' ? item.data : item;
+      const id = String(inner.id || item.id || i);
+      list.push({ id, d: { ...inner, id } });
+    }
+  } else if (typeof seedDocs === 'object') {
+    for (const [key, value] of Object.entries(seedDocs)) {
+      if (!value) continue;
+      const inner = (value as any).data && typeof (value as any).data === 'object' ? (value as any).data : value;
+      const id = String((inner as any).id || key);
+      list.push({ id, d: { ...(inner as any), id } });
+    }
+  }
+  return list;
+}
+
 function buildCollectionInsertPayload(
   seedColKey: string,
   seedDocs: Record<string, any>,
@@ -1643,8 +1739,9 @@ function buildCollectionInsertPayload(
   tombstonedClassrooms: Set<string>,
   now: string
 ): { table: string; columns: string[]; rows: any[][] } | null {
-  const entries = Object.entries(seedDocs || {});
-  if (entries.length === 0) return null;
+  const normalized = normalizeSeedRecords(seedDocs);
+  if (normalized.length === 0) return null;
+  const entries: Array<[string, any]> = normalized.map(({ id, d }) => [id, d]);
 
   switch (seedColKey) {
     case 'schools':
@@ -1970,6 +2067,48 @@ function buildCollectionInsertPayload(
   }
 }
 
+async function repairWrappedRowsInTableD1(
+  db: D1Database,
+  table: string,
+  seedColKey: string,
+  deletedEmails: Set<string>,
+  tombstonedClassrooms: Set<string>
+): Promise<number> {
+  if (table === 'classroom_tombstones') return 0;
+  try {
+    const jsonCol = table === 'generic_documents' ? 'data_json' : 'metadata_json';
+    const query =
+      table === 'generic_documents'
+        ? db.prepare(`SELECT path, doc_id, data_json FROM generic_documents WHERE collection_name = ? AND data_json LIKE '{"id":%,"data":%'`).bind(seedColKey)
+        : db.prepare(`SELECT id, ${jsonCol} FROM ${table} WHERE ${jsonCol} LIKE '{"id":%,"data":%'`);
+    const badRes = await query.all<any>();
+    const badRows = badRes.results || [];
+    if (badRows.length === 0) return 0;
+
+    let repaired = 0;
+    for (const r of badRows) {
+      const rowId = String(table === 'generic_documents' ? r.doc_id : r.id);
+      const rawJson = table === 'generic_documents' ? r.data_json : r.metadata_json;
+      const { meta, wasWrapped } = unwrapSeedMeta(safeJsonParse(rawJson, {}), rowId);
+      if (!wasWrapped) continue;
+
+      const em = String(meta.email || '').toLowerCase().trim();
+      if ((seedColKey === 'users' || seedColKey === 'students' || seedColKey === 'staff') && em && deletedEmails.has(em)) {
+        continue;
+      }
+      if (seedColKey === 'classrooms' && tombstonedClassrooms.has(rowId)) {
+        continue;
+      }
+      const targetPath = table === 'generic_documents' ? String(r.path || `${seedColKey}/${rowId}`) : `${seedColKey}/${rowId}`;
+      await upsertDocD1(db, targetPath, meta, false, true).catch(() => {});
+      repaired++;
+    }
+    return repaired;
+  } catch {
+    return 0;
+  }
+}
+
 async function restoreSingleCollectionD1(
   db: D1Database,
   seedColKey: string,
@@ -1987,6 +2126,9 @@ async function restoreSingleCollectionD1(
     ? shared?.tombstones || (await getTombstonedClassroomsSet(db))
     : new Set<string>();
 
+  const table = SEED_KEY_TO_TABLE[seedColKey] || 'generic_documents';
+  const repaired = await repairWrappedRowsInTableD1(db, table, seedColKey, deletedEmails, tombstones);
+
   const seedDocs = await decodeCollectionSeed(seedColKey);
   const payload = buildCollectionInsertPayload(
     seedColKey,
@@ -1995,25 +2137,48 @@ async function restoreSingleCollectionD1(
     tombstones,
     shared?.now || new Date().toISOString()
   );
-  if (!payload || payload.rows.length === 0) return 0;
+  if (!payload || payload.rows.length === 0) return repaired;
 
-  return insertMultiRowBatch(db, payload.table, payload.columns, payload.rows);
+  const inserted = await insertMultiRowBatch(db, payload.table, payload.columns, payload.rows);
+  return inserted + repaired;
 }
 
-const checkedCollectionsInIsolate = new Set<string>();
-const inFlightCollectionRestores = new Map<string, Promise<void>>();
+const checkedCollectionsByDb = new WeakMap<object, Set<string>>();
+const inFlightCollectionRestoresByDb = new WeakMap<object, Map<string, Promise<void>>>();
+const SEED_MARKER_PREFIX = '_system/seed_v2_';
+
+function getCheckedCollectionsSet(db: D1Database): Set<string> {
+  let set = checkedCollectionsByDb.get(db);
+  if (!set) {
+    set = new Set<string>();
+    checkedCollectionsByDb.set(db, set);
+  }
+  return set;
+}
+
+function getInFlightRestoresMap(db: D1Database): Map<string, Promise<void>> {
+  let map = inFlightCollectionRestoresByDb.get(db);
+  if (!map) {
+    map = new Map<string, Promise<void>>();
+    inFlightCollectionRestoresByDb.set(db, map);
+  }
+  return map;
+}
 
 /**
  * Per-collection lazy self-healing for Cloudflare D1.
  * Keeps each Worker request under 1-4 D1 queries and <3ms CPU while guaranteeing
- * every collection is populated via non-destructive INSERT OR IGNORE if missing/empty.
+ * every collection has its canonical records populated and repaired once via
+ * non-destructive INSERT OR IGNORE (preserving all user-created and deleted records).
  */
 export async function ensureCollectionSeededD1(db: D1Database, colPath: string): Promise<void> {
   const seedColKey = collectionSeedKeyFromPath(colPath);
   if (!seedColKey) return;
-  if (checkedCollectionsInIsolate.has(seedColKey)) return;
+  const checkedSet = getCheckedCollectionsSet(db);
+  if (checkedSet.has(seedColKey)) return;
 
-  const existingPromise = inFlightCollectionRestores.get(seedColKey);
+  const inFlightMap = getInFlightRestoresMap(db);
+  const existingPromise = inFlightMap.get(seedColKey);
   if (existingPromise) {
     return existingPromise;
   }
@@ -2021,25 +2186,34 @@ export async function ensureCollectionSeededD1(db: D1Database, colPath: string):
   const run = (async () => {
     try {
       const table = SEED_KEY_TO_TABLE[seedColKey] || 'generic_documents';
-      const threshold = getCollectionRestoreThreshold(seedColKey);
+      const markerPath = `${SEED_MARKER_PREFIX}${seedColKey}`;
       let cnt = 0;
+      let hasSeedV2Marker = false;
 
       try {
-        const row =
+        const countSql =
           table === 'generic_documents'
-            ? await db
-                .prepare('SELECT COUNT(*) as cnt FROM generic_documents WHERE collection_name = ?')
-                .bind(seedColKey)
-                .first<any>()
-            : await db.prepare(`SELECT COUNT(*) as cnt FROM ${table}`).first<any>();
+            ? db.prepare(
+                `SELECT
+                  (SELECT COUNT(*) FROM generic_documents WHERE collection_name = ?) AS cnt,
+                  (SELECT COUNT(*) FROM generic_documents WHERE path = ?) AS marker`
+              ).bind(seedColKey, markerPath)
+            : db.prepare(
+                `SELECT
+                  (SELECT COUNT(*) FROM ${table}) AS cnt,
+                  (SELECT COUNT(*) FROM generic_documents WHERE path = ?) AS marker`
+              ).bind(markerPath);
+        const row = await countSql.first<any>();
         cnt = Number(row?.cnt || 0);
+        hasSeedV2Marker = Number(row?.marker || 0) > 0;
       } catch {
         await ensureFullD1Schema(db);
         cnt = 0;
+        hasSeedV2Marker = false;
       }
 
-      if (cnt >= threshold) {
-        checkedCollectionsInIsolate.add(seedColKey);
+      if (hasSeedV2Marker && cnt > 0) {
+        checkedSet.add(seedColKey);
         return;
       }
 
@@ -2050,15 +2224,25 @@ export async function ensureCollectionSeededD1(db: D1Database, colPath: string):
       }
 
       await restoreSingleCollectionD1(db, seedColKey);
-      checkedCollectionsInIsolate.add(seedColKey);
+
+      await db.prepare(
+        `INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at) VALUES (?, '_system', ?, ?, ?)`
+      ).bind(
+        markerPath,
+        `seed_v2_${seedColKey}`,
+        JSON.stringify({ collection: seedColKey, repairedAt: new Date().toISOString() }),
+        new Date().toISOString()
+      ).run().catch(() => {});
+
+      checkedSet.add(seedColKey);
     } catch (err) {
       console.warn(`[D1 STORE] Lazy seed check warning for ${seedColKey}:`, err);
     } finally {
-      inFlightCollectionRestores.delete(seedColKey);
+      inFlightMap.delete(seedColKey);
     }
   })();
 
-  inFlightCollectionRestores.set(seedColKey, run);
+  inFlightMap.set(seedColKey, run);
   return run;
 }
 
@@ -2079,8 +2263,18 @@ export async function restoreMissingSeedDataD1(
   const forceFullScan = Boolean(options.forceFullScan);
 
   const countMap: Record<string, number> = {};
+  const completedMarkers = new Set<string>();
   if (!forceFullScan) {
     try {
+      const markerRows = await db
+        .prepare(`SELECT doc_id FROM generic_documents WHERE collection_name = '_system' AND path LIKE ?`)
+        .bind(`${SEED_MARKER_PREFIX}%`)
+        .all<any>();
+      for (const r of markerRows.results || []) {
+        const docId = String(r.doc_id || '');
+        if (docId.startsWith('seed_v2_')) completedMarkers.add(docId.slice('seed_v2_'.length));
+      }
+
       const unionSql = `
         SELECT 'users' AS k, COUNT(*) AS cnt FROM users
         UNION ALL SELECT 'students', COUNT(*) FROM students
@@ -2102,8 +2296,8 @@ export async function restoreMissingSeedDataD1(
       for (const r of res.results || []) {
         countMap[String(r.k)] = Number(r.cnt || 0);
       }
-      const needsAny = Object.entries(countMap).some(
-        ([k, c]) => CANONICAL_COLLECTION_SEEDS_B64[k] && c < getCollectionRestoreThreshold(k)
+      const needsAny = Object.keys(CANONICAL_COLLECTION_SEEDS_B64).some(
+        (k) => !completedMarkers.has(k) || (countMap[k] !== undefined && countMap[k] === 0)
       );
       if (!needsAny) {
         return { skipped: true, restoredByCollection: {}, totalRestored: 0 };
@@ -2131,14 +2325,25 @@ export async function restoreMissingSeedDataD1(
   ];
 
   const restoredByCollection: Record<string, number> = {};
+  const checkedSet = getCheckedCollectionsSet(db);
   for (const colKey of allKeys) {
-    if (!forceFullScan && countMap[colKey] !== undefined && countMap[colKey] >= getCollectionRestoreThreshold(colKey)) {
-      checkedCollectionsInIsolate.add(colKey);
+    if (!forceFullScan && completedMarkers.has(colKey) && countMap[colKey] !== undefined && countMap[colKey] > 0) {
+      checkedSet.add(colKey);
       continue;
     }
     const count = await restoreSingleCollectionD1(db, colKey, { deletedEmails, tombstones, now });
     if (count > 0) restoredByCollection[colKey] = count;
-    checkedCollectionsInIsolate.add(colKey);
+
+    await db.prepare(
+      `INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at) VALUES (?, '_system', ?, ?, ?)`
+    ).bind(
+      `${SEED_MARKER_PREFIX}${colKey}`,
+      `seed_v2_${colKey}`,
+      JSON.stringify({ collection: colKey, repairedAt: now }),
+      now
+    ).run().catch(() => {});
+
+    checkedSet.add(colKey);
   }
 
   const totalRestored = Object.values(restoredByCollection).reduce((sum, n) => sum + n, 0);

@@ -165,12 +165,36 @@ class QuerySnapshot {
   }
 }
 
+// Helper to extract detailed error messages from API responses
+async function extractErrorMessage(action: string, res: Response): Promise<string> {
+  let details = '';
+  try {
+    const text = await res.text();
+    try {
+      const json = JSON.parse(text);
+      details = json.error || json.message || json.details || text;
+    } catch {
+      details = text;
+    }
+  } catch {
+    details = res.statusText || `HTTP ${res.status}`;
+  }
+  if (!details || details.trim() === '') {
+    details = res.statusText ? `HTTP ${res.status} ${res.statusText}` : `HTTP ${res.status}`;
+  }
+  return `${action} failed (${res.status}): ${details}`;
+}
+
 // REST call helpers
 export async function getDoc(docRef: any) {
   try {
     const headers = await getAuthHeaders(false);
     const res = await fetch(`${API_BASE}/doc?path=${encodeURIComponent(docRef.path)}`, { headers });
-    if (!res.ok) throw new Error(`getDoc failed: ${res.status} ${res.statusText}`);
+    if (!res.ok) {
+      if (res.status === 404) return new DocumentSnapshot(docRef.id, docRef, null, false);
+      const errMsg = await extractErrorMessage('getDoc', res);
+      throw new Error(errMsg);
+    }
     const body = await res.json();
     return new DocumentSnapshot(docRef.id, docRef, body.doc, false);
   } catch (err) {
@@ -195,7 +219,10 @@ export async function getDocs(queryOrColRef: any) {
       body: JSON.stringify(body)
     });
 
-    if (!res.ok) throw new Error(`getDocs failed: ${res.status} ${res.statusText}`);
+    if (!res.ok) {
+      const errMsg = await extractErrorMessage('getDocs', res);
+      throw new Error(errMsg);
+    }
     const data = await res.json();
     const docs = (data.docs || []).map((d: any) => {
       const id = d.id || d.uid || d.classroomId || d.examId || '';
@@ -222,8 +249,8 @@ export async function setDoc(docRef: any, data: any, options?: { merge?: boolean
       })
     });
     if (!res.ok) {
-      const errData = await res.json().catch(() => null);
-      throw new Error(errData?.error || `setDoc failed: ${res.statusText}`);
+      const errMsg = await extractErrorMessage('setDoc', res);
+      throw new Error(errMsg);
     }
     const result = await res.json();
     
@@ -249,8 +276,8 @@ export async function addDoc(colRef: any, data: any) {
       })
     });
     if (!res.ok) {
-      const errData = await res.json().catch(() => null);
-      throw new Error(errData?.error || `addDoc failed: ${res.statusText}`);
+      const errMsg = await extractErrorMessage('addDoc', res);
+      throw new Error(errMsg);
     }
     const result = await res.json();
     
@@ -279,8 +306,8 @@ export async function deleteDoc(docRef: any) {
       headers
     });
     if (!res.ok) {
-      const errData = await res.json().catch(() => null);
-      throw new Error(errData?.error || `deleteDoc failed: ${res.statusText}`);
+      const errMsg = await extractErrorMessage('deleteDoc', res);
+      throw new Error(errMsg);
     }
     const result = await res.json();
     
@@ -334,8 +361,8 @@ export function writeBatch(dbInstance: any): any {
           body: JSON.stringify({ operations: ops })
         });
         if (!res.ok) {
-          const errData = await res.json().catch(() => null);
-          throw new Error(errData?.error || `batch commit failed: ${res.statusText}`);
+          const errMsg = await extractErrorMessage('batch commit', res);
+          throw new Error(errMsg);
         }
         
         // Notify listeners for all updated paths

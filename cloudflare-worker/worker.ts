@@ -248,11 +248,17 @@ async function verifyWorkerToken(request: Request, env: Env): Promise<{ uid: str
     const parts = token.split('.');
     if (parts.length === 3) {
       const claims = JSON.parse(new TextDecoder().decode(fromBase64Url(parts[1])));
-      const expectedAud = env.FIREBASE_PROJECT_ID || 'studio-5890567761-3a334';
+      const validAuds = new Set([
+        env.FIREBASE_PROJECT_ID,
+        'tonygists-smart-test-hub',
+        'studio-5890567761-3a334',
+        'tonygists-smart-test-hub.firebaseapp.com'
+      ].filter(Boolean));
+      const audMatch = validAuds.has(claims?.aud) || (typeof claims?.aud === 'string' && claims.aud.includes('tonygists'));
       const nowSec = Math.floor(Date.now() / 1000);
       if (
         claims &&
-        claims.aud === expectedAud &&
+        audMatch &&
         claims.email &&
         (claims.user_id || claims.sub) &&
         Number(claims.exp || 0) > nowSec

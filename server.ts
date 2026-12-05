@@ -2154,9 +2154,12 @@ function initDatabase() {
 }
 
 let saveTimeout: NodeJS.Timeout | null = null;
-function saveDbToDisk() {
-  if (saveTimeout) clearTimeout(saveTimeout);
-  saveTimeout = setTimeout(() => {
+function saveDbToDisk(immediate = false) {
+  if (saveTimeout) {
+    clearTimeout(saveTimeout);
+    saveTimeout = null;
+  }
+  const writeNow = () => {
     try {
       const obj: Record<string, any> = {};
       for (const [k, v] of dbDocs.entries()) {
@@ -2166,7 +2169,12 @@ function saveDbToDisk() {
     } catch (err) {
       console.error('[DB ENGINE] Failed to save database to disk:', err);
     }
-  }, 1000);
+  };
+  if (immediate) {
+    writeNow();
+    return;
+  }
+  saveTimeout = setTimeout(writeNow, 1000);
 }
 
 initDatabase();
@@ -2952,6 +2960,29 @@ app.post('/api/db/doc', async (req, res) => {
 
   if (!finalDoc.id) finalDoc.id = docId;
 
+  if (normalized.startsWith('accessPins/')) {
+    const nowIso = new Date().toISOString();
+    const cleanedCode = String(finalDoc.pinCode || docId).toUpperCase().trim();
+    finalDoc = {
+      ...finalDoc,
+      id: cleanedCode,
+      pinCode: cleanedCode,
+      assignedToType: String(finalDoc.assignedToType || 'general'),
+      assignedToId: String(finalDoc.assignedToId || ''),
+      assignedToEmail: String(finalDoc.assignedToEmail || '').toLowerCase().trim(),
+      schoolId: String(finalDoc.schoolId || ''),
+      usageLimit: Math.max(1, Number(finalDoc.usageLimit) || 1),
+      usedCount: Math.max(0, Number(finalDoc.usedCount) || 0),
+      usedBy: Array.isArray(finalDoc.usedBy) ? finalDoc.usedBy : [],
+      expiresAt: String(finalDoc.expiresAt || ''),
+      status: String(finalDoc.status || 'active'),
+      notes: String(finalDoc.notes || ''),
+      createdBy: String(finalDoc.createdBy || authCtx?.email || 'tonygists@gmail.com'),
+      createdAt: String(finalDoc.createdAt || nowIso),
+      updatedAt: nowIso
+    };
+  }
+
   dbDocs.set(normalized, finalDoc);
 
   // Handle nested indexes for subcollections questions
@@ -2962,7 +2993,8 @@ app.post('/api/db/doc', async (req, res) => {
     dbDocs.set(subPath, finalDoc);
   }
 
-  saveDbToDisk();
+  const isCriticalCollection = /^(accessPins|users|students|staff|exams|certificates|schools)\//.test(normalized);
+  saveDbToDisk(isCriticalCollection);
   return res.json({ success: true, doc: sanitizeDbDoc(normalized, finalDoc, Boolean(authCtx?.isAdmin)) });
 });
 
@@ -3050,7 +3082,8 @@ app.delete('/api/db/doc', async (req, res) => {
   }
 
   if (deleted) {
-    saveDbToDisk();
+    const isCriticalCollection = /^(accessPins|users|students|staff|exams|certificates|schools)\//.test(normalized);
+    saveDbToDisk(isCriticalCollection);
   }
   return res.json({ success: true, deleted });
 });
@@ -3308,7 +3341,7 @@ app.post('/api/pins', (req, res) => {
     };
 
     dbDocs.set(pinDocPath, newPin);
-    saveDbToDisk();
+    saveDbToDisk(true);
 
     return res.status(201).json({ success: true, pin: newPin });
   } catch (err: any) {

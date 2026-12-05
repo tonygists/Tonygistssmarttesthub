@@ -9,7 +9,8 @@
     "joinedAt": "2026-06-16T09:33:29.948Z",
     "department": "BACK  END DEVELOPMENT",
     "schoolId": "school_fz8rr6d",
-    "name": "JOHN  ALANI    JADIMPACT"
+    "name": "JOHN  ALANI    JADIMPACT",
+    "approvalStatus": "approved"
   },
   "users/6Mez6F7aHRgT2ylZtXvNk17IPWB3": {
     "id": "6Mez6F7aHRgT2ylZtXvNk17IPWB3",
@@ -21,7 +22,8 @@
     "regNumber": "TG/STU/2026/895067",
     "schoolName": "DIVINE ONYX TECH SCHOOL (DONS TECH)",
     "department": "Computer Science",
-    "role": "student"
+    "role": "student",
+    "approvalStatus": "approved"
   },
   "users/B7HUUJUWgoRceImuSD4qmzBN4yJ3": {
     "id": "B7HUUJUWgoRceImuSD4qmzBN4yJ3",
@@ -33,7 +35,8 @@
     "schoolId": "school_fz8rr6d",
     "uid": "B7HUUJUWgoRceImuSD4qmzBN4yJ3",
     "regNumber": "TG/STU/2026/342499",
-    "name": "Isioma Oyeka"
+    "name": "Isioma Oyeka",
+    "approvalStatus": "approved"
   },
   "users/GIAEHjdE3hPdJaMPw2Tow95qeoL2": {
     "id": "GIAEHjdE3hPdJaMPw2Tow95qeoL2",
@@ -56,7 +59,8 @@
     "schoolId": "school_fz8rr6d",
     "uid": "JDFyopWtF1UePg9iMD8lRURv5cB2",
     "regNumber": "TG/STU/2026/585778",
-    "name": "Miracle Abayomi"
+    "name": "Miracle Abayomi",
+    "approvalStatus": "approved"
   },
   "users/K9qHdcdtMAPcrBymhVCqNqrNUz03": {
     "id": "K9qHdcdtMAPcrBymhVCqNqrNUz03",
@@ -68,7 +72,8 @@
     "role": "student",
     "schoolName": "DIVINE ONYX TECH SCHOOL (DONS TECH)",
     "email": "edemjoy497@gmail.com",
-    "regNumber": "TG/STU/2026/228662"
+    "regNumber": "TG/STU/2026/228662",
+    "approvalStatus": "approved"
   },
   "users/QXhoMKxHuidcnuLp2JFjbsFcAtt1": {
     "id": "QXhoMKxHuidcnuLp2JFjbsFcAtt1",
@@ -80,7 +85,8 @@
     "role": "student",
     "schoolName": "DIVINE ONYX TECH SCHOOL (DONS TECH)",
     "email": "charlesblessing652@gmail.com",
-    "department": "Computer Science"
+    "department": "Computer Science",
+    "approvalStatus": "approved"
   },
   "users/Tmx6eBpj61S1VZziz1kWis3dUCq2": {
     "id": "Tmx6eBpj61S1VZziz1kWis3dUCq2",
@@ -159,7 +165,8 @@
     "role": "admin",
     "department": "Cyber security ",
     "email": "dofmivisions@gmail.com",
-    "joinedAt": "2026-06-09T18:23:17.904Z"
+    "joinedAt": "2026-06-09T18:23:17.904Z",
+    "approvalStatus": "approved"
   },
   "users/kdgCkk4v7KU1JQRDlMtRLLYBXzN2": {
     "id": "kdgCkk4v7KU1JQRDlMtRLLYBXzN2",
@@ -171,7 +178,8 @@
     "schoolName": "DIVINE ONYX TECH SCHOOL (DONS TECH)",
     "joinedAt": "2026-06-19T09:32:12.852Z",
     "email": "onealsworld2022@gmail.com",
-    "schoolId": "school_fz8rr6d"
+    "schoolId": "school_fz8rr6d",
+    "approvalStatus": "approved"
   },
   "users/lkybBvtOm7WBT6Pu1vOx4WSyye23": {
     "id": "lkybBvtOm7WBT6Pu1vOx4WSyye23",
@@ -183,7 +191,8 @@
     "uid": "lkybBvtOm7WBT6Pu1vOx4WSyye23",
     "name": "Aliyah Gift",
     "schoolName": "DIVINE ONYX TECH SCHOOL (DONS TECH)",
-    "department": "Computer Science"
+    "department": "Computer Science",
+    "approvalStatus": "approved"
   },
   "users/zunvgRfSLEcsWsBlTJk0aFpNfzK2": {
     "id": "zunvgRfSLEcsWsBlTJk0aFpNfzK2",
@@ -193,7 +202,8 @@
     "uid": "zunvgRfSLEcsWsBlTJk0aFpNfzK2",
     "email": "sarahasen.alimi85@gmail.com",
     "joinedAt": "2026-06-15T08:52:32.012Z",
-    "regNumber": "TG/STU/2026/801287"
+    "regNumber": "TG/STU/2026/801287",
+    "approvalStatus": "approved"
   },
   "students/1h9dsZB9oTY0PPvDPXws": {
     "id": "1h9dsZB9oTY0PPvDPXws",
@@ -63684,7 +63694,7 @@
     "orgId": "default_org",
     "orgName": "Tonygists Hub",
     "phone": "",
-    "approvalStatus": "pending",
+    "approvalStatus": "approved",
     "status": "pending",
     "departmentName": "Ict",
     "position": "Staff Member",
@@ -64106,14 +64116,18 @@
     "verificationCode": "VER-1EE11E5E98",
     "schoolId": "school_fz8rr6d",
     "schoolIdentifier": "school_fz8rr6d",
-    "receiptFingerprint": "41253886f1610db5"
+    "receiptFingerprint": "d947aa596034b0f9",
+    "department": "Cybersecurity",
+    "studentIdentifier": "TG/STU/2026/506150",
+    "schoolName": "DIVINE ONYX TECH SCHOOL (DONS TECH)",
+    "r2BucketName": "tonygists-smart-test-hubtonygists2gmail"
   },
   "feeTransactions/TG-FEE-1791962418416-YLNKH": {
     "id": "tx_1791962998620",
     "reference": "TG-FEE-1791962418416-YLNKH",
     "studentEmail": "tonygists2@gmail.com",
-    "studentName": "Student Candidate",
-    "classLevel": "All Classes",
+    "studentName": "Favor",
+    "classLevel": "500 Level",
     "academicSession": "2025/2026",
     "term": "First Term",
     "amountPaid": 100,
@@ -64125,11 +64139,16 @@
     "channel": "bank_transfer",
     "verifiedAt": "2026-10-14T07:29:58.850Z",
     "receiptNumber": "RCP-770533",
-    "receiptPdfUrl": "/api/r2/file/school-fees/default_school/2025/2026/First Term/tonygists2@gmail.com/receipts/RCP-770533.pdf",
-    "r2ObjectKey": "school-fees/default_school/2025/2026/First Term/tonygists2@gmail.com/receipts/RCP-770533.pdf",
+    "receiptPdfUrl": "/api/school-fees/receipt/TG-FEE-1791962418416-YLNKH/pdf",
+    "r2ObjectKey": "school-fees/general_tonygists/2025_2026/First_Term/tonygists2@gmail.com/receipts/School-Fees-Receipt-RCP-770533.pdf",
     "paystackTransactionId": 6656129699,
     "paidAt": "2026-10-14T07:21:00.000Z",
     "paystackVerified": true,
-    "verificationCode": "VER-B0F15D4113"
+    "verificationCode": "VER-B0F15D4113",
+    "department": "Backend developer",
+    "studentIdentifier": "TG/STU/2026/529636",
+    "schoolName": "TONYGISTS SMART TEST HUB",
+    "r2BucketName": "tonygists-smart-test-hubtonygists2gmail",
+    "receiptFingerprint": "f8d07726d0166588"
   }
 }

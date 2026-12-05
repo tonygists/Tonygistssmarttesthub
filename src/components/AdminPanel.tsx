@@ -410,6 +410,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
   const [editingPinId, setEditingPinId] = useState<string | null>(null);
   const [pinError, setPinError] = useState('');
   const [pinSuccess, setPinSuccess] = useState('');
+  const [isSavingPin, setIsSavingPin] = useState(false);
 
   // Candidate Search & Filter states
   const [candidateSearchTerm, setCandidateSearchTerm] = useState('');
@@ -660,6 +661,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
   // Search/Filters
   const [searchTerm, setSearchTerm] = useState('');
   const [attendanceDate, setAttendanceDate] = useState(new Date().toISOString().split('T')[0]);
+  const [showAllAttendanceDates, setShowAllAttendanceDates] = useState(false);
   const [attendanceRoleFilter, setAttendanceRoleFilter] = useState<'all' | 'students' | 'staff'>('all');
   const [attendanceSearchQuery, setAttendanceSearchQuery] = useState('');
 
@@ -2135,17 +2137,21 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
 
   const handleSavePin = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSavingPin) return;
+
     setPinError('');
     setPinSuccess('');
 
-    const finalPinCode = pinCode.trim().toUpperCase();
-    if (!finalPinCode) {
-      setPinError('Please enter or generate a PIN code.');
+    const finalPinCode = pinCode.trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    if (!finalPinCode || finalPinCode.length < 4) {
+      setPinError('Please enter or generate a valid PIN code (at least 4 alphanumeric characters).');
       return;
     }
 
+    const normalizedEmail = assignedToEmail.toLowerCase().trim();
+    const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
     if (assignedToType === 'candidate' || assignedToType === 'admin') {
-      if (!assignedToEmail.trim()) {
+      if (!normalizedEmail || !emailPattern.test(normalizedEmail)) {
         setPinError(`Please provide a valid email address for ${assignedToType} assignment.`);
         return;
       }
@@ -2156,71 +2162,101 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       return;
     }
 
+    const parsedLimit = Math.floor(Number(pinUsageLimit));
+    if (!Number.isFinite(parsedLimit) || parsedLimit < 1) {
+      setPinError('Usage limit must be at least 1.');
+      return;
+    }
+
+    let normalizedExpiresAt = '';
+    if (pinExpiresAt && pinExpiresAt.trim()) {
+      const parsedExp = new Date(pinExpiresAt.trim());
+      if (Number.isNaN(parsedExp.getTime())) {
+        setPinError('Please enter a valid expiry date.');
+        return;
+      }
+      normalizedExpiresAt = parsedExp.toISOString();
+    }
+
+    setIsSavingPin(true);
     try {
+      // Ensure admin authentication token is fresh before writing protected PIN record
+      if (auth.currentUser) {
+        await auth.currentUser.getIdToken().catch(() => null);
+      }
+
       const pinRef = doc(db, 'accessPins', finalPinCode);
-      
-      const pinPayload: any = {
+      const nowIso = new Date().toISOString();
+      const existingDoc = editingPinId ? accessPins.find(p => p.id === editingPinId) : null;
+
+      const pinPayload = {
+        id: finalPinCode,
         pinCode: finalPinCode,
-        assignedToType,
-        assignedToId: assignedToType === 'school' ? pinSchoolId : '',
-        assignedToEmail: (assignedToType === 'candidate' || assignedToType === 'admin') ? assignedToEmail.toLowerCase().trim() : '',
-        schoolId: assignedToType === 'school' ? pinSchoolId : '',
-        createdBy: adminUser.email,
-        createdAt: new Date().toISOString(),
-        expiresAt: pinExpiresAt ? new Date(pinExpiresAt).toISOString() : '',
-        status: pinStatus,
-        usageLimit: Number(pinUsageLimit) || 1,
-        usedCount: 0,
-        usedBy: [],
-        notes: pinNotes.trim()
+        assignedToType: assignedToType || 'general',
+        assignedToId: assignedToType === 'school' ? String(pinSchoolId || '') : '',
+        assignedToEmail: (assignedToType === 'candidate' || assignedToType === 'admin') ? normalizedEmail : '',
+        schoolId: assignedToType === 'school' ? String(pinSchoolId || '') : '',
+        usageLimit: parsedLimit,
+        usedCount: existingDoc ? Math.max(0, Number(existingDoc.usedCount) || 0) : 0,
+        usedBy: existingDoc && Array.isArray(existingDoc.usedBy) ? existingDoc.usedBy : [],
+        expiresAt: normalizedExpiresAt,
+        status: pinStatus || 'active',
+        notes: String(pinNotes || '').trim(),
+        createdBy: String(adminUser?.email || auth.currentUser?.email || 'tonygists@gmail.com').toLowerCase().trim(),
+        createdAt: existingDoc?.createdAt || nowIso,
+        updatedAt: nowIso
       };
 
-      if (editingPinId) {
-        const existingDoc = accessPins.find(p => p.id === editingPinId);
-        if (existingDoc) {
-          pinPayload.usedCount = existingDoc.usedCount || 0;
-          pinPayload.usedBy = existingDoc.usedBy || [];
-          pinPayload.createdAt = existingDoc.createdAt || pinPayload.createdAt;
-        }
-        
-        if (editingPinId !== finalPinCode) {
-          await deleteDoc(doc(db, 'accessPins', editingPinId));
-        }
+      if (editingPinId && editingPinId !== finalPinCode) {
+        await deleteDoc(doc(db, 'accessPins', editingPinId));
       }
 
       await setDoc(pinRef, pinPayload);
 
+      // Immediately refresh the Access PIN Registry from the backend database
+      try {
+        const freshSnap = await getDocs(collection(db, 'accessPins'));
+        if (!freshSnap._fromError) {
+          const freshList: any[] = [];
+          freshSnap.forEach((docSnap: any) => {
+            freshList.push({ ...docSnap.data(), id: docSnap.id });
+          });
+          freshList.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+          setAccessPins(freshList);
+        }
+      } catch (refreshErr) {
+        console.warn('[ACCESS PIN] Registry immediate refetch warning:', refreshErr);
+      }
+      refreshAllSnapshotListeners();
+
       // Notify registered candidate of their brand new PIN
-      if (!editingPinId && (assignedToType === 'candidate' || assignedToType === 'admin') && assignedToEmail) {
-        const targetEmail = assignedToEmail.toLowerCase().trim();
-        const matchedStudent = students.find(s => s.email?.toLowerCase().trim() === targetEmail);
+      if (!editingPinId && (assignedToType === 'candidate' || assignedToType === 'admin') && normalizedEmail) {
+        const matchedStudent = students.find(s => s.email?.toLowerCase().trim() === normalizedEmail);
         if (matchedStudent) {
-          // 1. Dashboard Notification
           await addDoc(collection(db, 'notifications'), {
-            recipientId: matchedStudent.uid,
-            recipientEmail: targetEmail,
+            recipientId: matchedStudent.uid || '',
+            recipientEmail: normalizedEmail,
             title: '🔑 New Examination Access PIN Assigned',
             message: `Dear ${matchedStudent.fullName || matchedStudent.name || 'Candidate'}, a new secure CBT Access PIN has been generated and assigned to you: ${finalPinCode}. Use this PIN to authenticate on your dashboard.`,
-            createdAt: new Date().toISOString(),
+            createdAt: nowIso,
             readBy: []
-          }).catch(err => console.error("Database notification creation failed:", err));
+          }).catch(err => console.error('Database notification creation failed:', err));
 
-          // 2. SMTP Email Notification
           await fetch('/api/auth/notify-email', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
-              email: targetEmail,
+              email: normalizedEmail,
               name: matchedStudent.fullName || matchedStudent.name || 'Candidate',
               type: 'pin_assigned',
               pinCode: finalPinCode
             })
-          }).catch(err => console.error("SMTP email dispatch failed:", err));
+          }).catch(err => console.error('SMTP email dispatch failed:', err));
         }
       }
 
-      setPinSuccess(`PIN ${finalPinCode} successfully ${editingPinId ? 'updated' : 'generated'}!`);
-      
+      setPinSuccess(`PIN ${finalPinCode} successfully ${editingPinId ? 'updated' : 'saved & authorized'}!`);
+
       // Reset Form
       setPinCode('');
       setAssignedToType('general');
@@ -2231,10 +2267,13 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       setPinNotes('');
       setPinStatus('active');
       setEditingPinId(null);
-
     } catch (err: any) {
-      console.error('Failed to save PIN:', err);
-      setPinError(err.message || 'Error saving PIN.');
+      const errCode = err?.code ? String(err.code) : '';
+      const errMessage = err?.message ? String(err.message) : String(err || 'Unknown database error');
+      console.error('[ACCESS PIN SAVE ERROR]', { code: errCode, message: errMessage, pinCode: finalPinCode, error: err });
+      setPinError(errCode ? `${errCode}: ${errMessage}` : errMessage);
+    } finally {
+      setIsSavingPin(false);
     }
   };
 
@@ -4332,12 +4371,13 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     );
   });
 
-  // Filter attendances by selected date, role, and search
+  // Filter attendances by selected date (or all dates), role, and search
   const dateAttendance = attendance.filter(a => a.date === attendanceDate);
-  const studentAttendanceCount = dateAttendance.filter(a => a.userType !== 'staff' && a.role !== 'staff').length;
-  const staffAttendanceCount = dateAttendance.filter(a => a.userType === 'staff' || a.role === 'staff').length;
+  const activeAttendanceBase = showAllAttendanceDates ? attendance : dateAttendance;
+  const studentAttendanceCount = activeAttendanceBase.filter(a => a.userType !== 'staff' && a.role !== 'staff').length;
+  const staffAttendanceCount = activeAttendanceBase.filter(a => a.userType === 'staff' || a.role === 'staff').length;
 
-  const filteredAttendance = dateAttendance.filter(a => {
+  const filteredAttendance = activeAttendanceBase.filter(a => {
     const isStaff = a.userType === 'staff' || a.role === 'staff';
     if (attendanceRoleFilter === 'students' && isStaff) return false;
     if (attendanceRoleFilter === 'staff' && !isStaff) return false;
@@ -4791,7 +4831,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
                       <OpenInNewTabLink to="/admin/attendance" label="Open" size="xs" />
                     </div>
                     <div className="text-[10px] text-slate-400 font-mono mt-0.5">
-                      {studentAttendanceCount} students &bull; {staffAttendanceCount} staff
+                      {dateAttendance.filter(a => a.userType !== 'staff' && a.role !== 'staff').length} students &bull; {dateAttendance.filter(a => a.userType === 'staff' || a.role === 'staff').length} staff ({attendance.length} total logs)
                     </div>
                   </div>
                   <div className="bg-white p-4 rounded-xl border border-neutral-200 shadow-sm relative group">
@@ -8876,11 +8916,26 @@ Answer: A`}
                     <p className="text-neutral-500 text-sm">Monitor student and staff daily logins, department registrations, timestamps, and real-time active status.</p>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      type="button"
+                      id="btn-toggle-all-attendance"
+                      onClick={() => setShowAllAttendanceDates((prev) => !prev)}
+                      className={`px-3.5 py-2.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
+                        showAllAttendanceDates
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-neutral-200 hover:bg-neutral-50'
+                      }`}
+                    >
+                      {showAllAttendanceDates ? `Showing All Dates (${attendance.length})` : `All Dates (${attendance.length})`}
+                    </button>
                     <input
                       id="input-attendance-date"
                       type="date"
                       value={attendanceDate}
-                      onChange={(e) => setAttendanceDate(e.target.value)}
+                      onChange={(e) => {
+                        setAttendanceDate(e.target.value);
+                        setShowAllAttendanceDates(false);
+                      }}
                       className="text-sm border border-neutral-200 rounded-xl p-2.5 bg-white font-mono shadow-xs outline-none focus:border-slate-400"
                     />
                     <button
@@ -8935,7 +8990,7 @@ Answer: A`}
                             : 'text-slate-600 hover:text-slate-900'
                         }`}
                       >
-                        All Records ({dateAttendance.length})
+                        All Records ({activeAttendanceBase.length})
                       </button>
                       <button
                         id="btn-filter-att-students"
@@ -8981,11 +9036,11 @@ Answer: A`}
                   <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-2 border-t border-slate-100">
                     <div className="p-3 bg-slate-50 rounded-xl space-y-0.5 border border-slate-100">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Date In Focus</span>
-                      <strong className="text-xs font-mono text-slate-900">{attendanceDate}</strong>
+                      <strong className="text-xs font-mono text-slate-900">{showAllAttendanceDates ? 'All Historical Dates' : attendanceDate}</strong>
                     </div>
                     <div className="p-3 bg-slate-50 rounded-xl space-y-0.5 border border-slate-100">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Total Checked In</span>
-                      <strong className="text-xs font-mono text-slate-900">{dateAttendance.length} Users</strong>
+                      <strong className="text-xs font-mono text-slate-900">{activeAttendanceBase.length} Records</strong>
                     </div>
                     <div className="p-3 bg-blue-50/60 rounded-xl space-y-0.5 border border-blue-100/80">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-blue-600 block">Students Checked In</span>
@@ -9046,25 +9101,36 @@ Answer: A`}
                                 )}
                               </td>
                               <td className="py-3.5 px-4">
-                                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-600 animate-pulse"></span>
-                                  {att.status.toUpperCase()}
-                                </span>
-                              </td>
-                              <td className="py-3.5 px-4 text-neutral-500 font-mono text-xs">{att.date}</td>
-                              <td className="py-3.5 px-4 text-neutral-700 font-mono text-xs font-semibold">
-                                {new Date(att.signInTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
+                                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-600 animate-pulse"></span>
+                                    {(att.status || att.action || 'PRESENT').toUpperCase()}
+                                  </span>
+                                </td>
+                                <td className="py-3.5 px-4 text-neutral-500 font-mono text-xs">{att.date}</td>
+                                <td className="py-3.5 px-4 text-neutral-700 font-mono text-xs font-semibold">
+                                  {att.signInTime ? new Date(att.signInTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'N/A'}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                          {filteredAttendance.length === 0 && (
+                            <tr>
+                              <td colSpan={7} className="text-center py-12 text-neutral-400 text-xs font-mono space-y-3">
+                                <div>
+                                  No attendance check-ins found for {showAllAttendanceDates ? 'the selected filters' : attendanceDate}.
+                                </div>
+                                {!showAllAttendanceDates && attendance.length > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowAllAttendanceDates(true)}
+                                    className="px-4 py-2 rounded-lg bg-slate-900 text-white font-sans font-semibold text-xs hover:bg-slate-800 transition cursor-pointer"
+                                  >
+                                    Show All {attendance.length} Restored Attendance Records
+                                  </button>
+                                )}
                               </td>
                             </tr>
-                          );
-                        })}
-                        {filteredAttendance.length === 0 && (
-                          <tr>
-                            <td colSpan={7} className="text-center py-12 text-neutral-400 text-xs font-mono">
-                              No attendance check-ins found for {attendanceDate} matching the current filters.
-                            </td>
-                          </tr>
-                        )}
+                          )}
                       </tbody>
                     </table>
                   </div>
@@ -10738,9 +10804,10 @@ Answer: A`}
                       <div className="pt-2 flex gap-2">
                         <button
                           type="submit"
-                          className="flex-1 py-2.5 px-4 bg-amber-500 hover:bg-amber-600 text-slate-950 font-black rounded-lg text-xs transition duration-150 text-center shadow cursor-pointer"
+                          disabled={isSavingPin}
+                          className="flex-1 py-2.5 px-4 bg-amber-500 hover:bg-amber-600 disabled:opacity-60 disabled:cursor-not-allowed text-slate-950 font-black rounded-lg text-xs transition duration-150 text-center shadow cursor-pointer"
                         >
-                          {editingPinId ? 'Update Config' : 'Authorize & Set PIN'}
+                          {isSavingPin ? 'Saving PIN...' : (editingPinId ? 'Update Config' : 'Authorize & Set PIN')}
                         </button>
                         {editingPinId && (
                           <button

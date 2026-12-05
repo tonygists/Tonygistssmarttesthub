@@ -15,7 +15,7 @@ function main() {
   }
 
   const raw = JSON.parse(fs.readFileSync(srvPath, 'utf-8')) as Record<string, any>;
-  const docs: Record<string, Array<{ id: string; data: any }>> = {};
+  const docs: Record<string, Record<string, any>> = {};
   const counts: Record<string, number> = {};
 
   for (const [fullPath, value] of Object.entries(raw)) {
@@ -25,15 +25,15 @@ function main() {
       const [col, id] = segments;
       // Skip giant backup archives and ephemeral sessions inside Worker bundle
       if (col === 'backups' || col === 'active_sessions') continue;
-      if (!docs[col]) docs[col] = [];
-      docs[col].push({ id, data: { id, ...value } });
+      if (!docs[col]) docs[col] = {};
+      docs[col][id] = { id, ...value };
       counts[col] = (counts[col] || 0) + 1;
     } else if (segments.length === 4 && segments[0] === 'exams' && segments[2] === 'questions') {
       const examId = segments[1];
       const qId = segments[3];
-      if (!docs['questions']) docs['questions'] = [];
-      if (!docs['questions'].some((q) => q.id === qId)) {
-        docs['questions'].push({ id: qId, data: { id: qId, examId, ...value } });
+      if (!docs['questions']) docs['questions'] = {};
+      if (!docs['questions'][qId]) {
+        docs['questions'][qId] = { id: qId, examId, ...value };
         counts['questions'] = (counts['questions'] || 0) + 1;
       }
     }
