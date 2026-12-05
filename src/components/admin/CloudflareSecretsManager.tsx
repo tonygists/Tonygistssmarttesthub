@@ -16,6 +16,42 @@ import {
   Check
 } from 'lucide-react';
 
+import { auth } from '../../firebase';
+
+async function getAdminAuthHeaders(includeJson = false): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  try {
+    if (auth.currentUser) {
+      const token = await auth.currentUser.getIdToken();
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+        return headers;
+      }
+    }
+    if (typeof window !== 'undefined') {
+      const pinToken = localStorage.getItem('cbt_pin_session_token');
+      if (pinToken) headers['Authorization'] = `Bearer ${pinToken}`;
+    }
+  } catch {
+    // Best-effort auth header
+  }
+  return headers;
+}
+
+async function safeParseJson(res: Response): Promise<{ ok: boolean; status: number; data: any; rawText: string }> {
+  const rawText = await res.text().catch(() => '');
+  let data: any = null;
+  if (rawText.trim()) {
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
+  }
+  return { ok: res.ok, status: res.status, data, rawText };
+}
+
 interface CredentialsState {
   R2_ACCOUNT_ID: string;
   R2_ACCESS_KEY_ID: string;
@@ -64,9 +100,10 @@ export const CloudflareSecretsManager: React.FC = () => {
   const fetchCredentials = async () => {
     try {
       setLoading(true);
-      const res = await fetch('/api/cloudflare/credentials');
-      const data = await res.json();
-      if (data.success && data.credentials) {
+      const headers = await getAdminAuthHeaders(false);
+      const res = await fetch('/api/cloudflare/credentials', { headers });
+      const { data } = await safeParseJson(res);
+      if (data?.success && data?.credentials) {
         setMaskedStatus(data.credentials);
         setFormData(prev => ({
           ...prev,
@@ -111,22 +148,23 @@ export const CloudflareSecretsManager: React.FC = () => {
     try {
       setSaving(true);
       setSaveMessage(null);
+      const headers = await getAdminAuthHeaders(true);
       const res = await fetch('/api/cloudflare/credentials', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify(formData)
       });
-      const data = await res.json();
-      if (data.success) {
+      const { ok, status, data } = await safeParseJson(res);
+      if (ok && data?.success) {
         setSaveMessage({
           type: 'success',
-          text: '✓ Credentials successfully saved to /.env and activated in runtime memory!'
+          text: data.message || 'Credentials successfully saved and activated in runtime memory!'
         });
         await fetchCredentials();
       } else {
         setSaveMessage({
           type: 'error',
-          text: data.error || 'Failed to save credentials'
+          text: data?.error || data?.message || `Failed to save credentials (HTTP ${status})`
         });
       }
     } catch (err: any) {
@@ -143,11 +181,15 @@ export const CloudflareSecretsManager: React.FC = () => {
     try {
       setTestingR2(true);
       setTestResult(null);
-      const res = await fetch('/api/cloudflare/test-r2', { method: 'POST' });
-      const data = await res.json();
+      const headers = await getAdminAuthHeaders(true);
+      const res = await fetch('/api/cloudflare/test-r2', { method: 'POST', headers });
+      const { ok, status, data } = await safeParseJson(res);
       setTestResult({
-        success: data.success,
-        message: data.message || (data.success ? 'R2 Connection verified!' : 'Connection failed')
+        success: Boolean(ok && data?.success),
+        message:
+          data?.message ||
+          data?.error ||
+          (ok ? 'R2 Connection verified!' : `R2 check failed (HTTP ${status})`)
       });
     } catch (err: any) {
       setTestResult({

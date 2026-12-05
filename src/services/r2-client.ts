@@ -68,6 +68,9 @@ export async function getCurrentUserToken(): Promise<string | null> {
     if (user) {
       return await user.getIdToken();
     }
+    if (typeof window !== 'undefined') {
+      return localStorage.getItem('cbt_pin_session_token');
+    }
   } catch (err) {
     console.warn('Could not retrieve current user token:', err);
   }

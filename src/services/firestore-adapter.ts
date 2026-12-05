@@ -180,7 +180,11 @@ async function extractErrorMessage(action: string, res: Response): Promise<strin
     details = res.statusText || `HTTP ${res.status}`;
   }
   if (!details || details.trim() === '') {
-    details = res.statusText ? `HTTP ${res.status} ${res.statusText}` : `HTTP ${res.status}`;
+    if (res.status === 405) {
+      details = 'HTTP 405 Method Not Allowed (API backend unavailable on static host; ensure Cloudflare Pages Functions or Worker/Express server is active)';
+    } else {
+      details = res.statusText ? `HTTP ${res.status} ${res.statusText}` : `HTTP ${res.status}`;
+    }
   }
   return `${action} failed (${res.status}): ${details}`;
 }

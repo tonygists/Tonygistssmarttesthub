@@ -3585,6 +3585,133 @@ app.post('/api/cloudflare/test-r2', async (req, res) => {
   }
 });
 
+app.get('/api/cloudflare/credentials', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+    }
+    const r2Cfg = getR2Config();
+    const maskVal = (val: string | undefined) => {
+      const v = (val || '').trim();
+      if (!v) return { isSet: false, masked: '', raw: '' };
+      return {
+        isSet: true,
+        masked: v.length > 8 ? `${v.slice(0, 4)}••••${v.slice(-4)}` : '••••••••',
+        raw: ''
+      };
+    };
+    const safeField = (val: string | undefined, fallback = '') => {
+      const v = (val || fallback).trim();
+      return { isSet: Boolean(v), masked: v, raw: v };
+    };
+    return res.json({
+      success: true,
+      credentials: {
+        R2_ACCOUNT_ID: safeField(process.env.R2_ACCOUNT_ID, r2Cfg.accountId),
+        R2_ACCESS_KEY_ID: maskVal(process.env.R2_ACCESS_KEY_ID),
+        R2_SECRET_ACCESS_KEY: maskVal(process.env.R2_SECRET_ACCESS_KEY),
+        R2_BUCKET_NAME: safeField(process.env.R2_BUCKET_NAME, r2Cfg.bucketName),
+        R2_ENDPOINT: safeField(process.env.R2_ENDPOINT, r2Cfg.endpoint),
+        R2_PUBLIC_DOMAIN: safeField(process.env.R2_PUBLIC_DOMAIN, 'https://sth.tonygists.name.ng'),
+        CLOUDFLARE_ACCOUNT_ID: safeField(process.env.CLOUDFLARE_ACCOUNT_ID, r2Cfg.accountId),
+        CLOUDFLARE_API_TOKEN: maskVal(process.env.CLOUDFLARE_API_TOKEN),
+        CLOUDFLARE_DATABASE_ID: safeField(process.env.CLOUDFLARE_D1_DATABASE_ID, '9de5ceb4-6d44-4c10-8f16-254e5c424284'),
+        CLOUDFLARE_WORKER_URL: safeField(process.env.CLOUDFLARE_WORKER_URL, 'https://sth.tonygists.name.ng'),
+        SMTP_HOST: safeField(process.env.SMTP_HOST, 'smtp.gmail.com'),
+        SMTP_PORT: safeField(process.env.SMTP_PORT, '587'),
+        SMTP_USER: safeField(process.env.SMTP_USER, ''),
+        SMTP_PASS: maskVal(process.env.SMTP_PASS),
+        SMTP_FROM: safeField(process.env.SMTP_FROM, 'Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>')
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to read credentials status.' });
+  }
+});
+
+app.post('/api/cloudflare/credentials', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+    }
+    const allowedKeys = [
+      'R2_ACCOUNT_ID',
+      'R2_ACCESS_KEY_ID',
+      'R2_SECRET_ACCESS_KEY',
+      'R2_BUCKET_NAME',
+      'R2_ENDPOINT',
+      'R2_PUBLIC_DOMAIN',
+      'CLOUDFLARE_ACCOUNT_ID',
+      'CLOUDFLARE_API_TOKEN',
+      'CLOUDFLARE_D1_DATABASE_ID',
+      'CLOUDFLARE_WORKER_URL',
+      'SMTP_HOST',
+      'SMTP_PORT',
+      'SMTP_USER',
+      'SMTP_PASS',
+      'SMTP_FROM'
+    ];
+    const body = req.body || {};
+    const updates: Record<string, string> = {};
+    for (const k of allowedKeys) {
+      const incomingKey = k === 'CLOUDFLARE_D1_DATABASE_ID' && body.CLOUDFLARE_DATABASE_ID ? 'CLOUDFLARE_DATABASE_ID' : k;
+      const val = typeof body[incomingKey] === 'string' ? body[incomingKey].trim() : '';
+      if (val && !val.includes('••••')) {
+        updates[k] = val;
+        process.env[k] = val;
+      }
+    }
+    const envPath = path.join(process.cwd(), '.env');
+    const existingLines = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf-8').split(/\r?\n/) : [];
+    const envMap = new Map<string, string>();
+    for (const line of existingLines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) envMap.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1));
+    }
+    for (const [k, v] of Object.entries(updates)) {
+      envMap.set(k, v);
+    }
+    const serialized = Array.from(envMap.entries()).map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+    fs.writeFileSync(envPath, serialized, 'utf-8');
+    return res.json({ success: true, message: 'Credentials updated and activated in runtime memory.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to save credentials.' });
+  }
+});
+
+app.post('/api/cloudflare/run-migration', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+    }
+    if (isD1RestConfigured()) {
+      await hydrateMemoryFromD1(dbDocs).catch(() => {});
+    }
+    const syncResult = restoreAndSynchronizeAccounts();
+    saveDbToDisk(true);
+    const tableCounts: Record<string, number> = {};
+    for (const [k] of dbDocs.entries()) {
+      const col = k.split('/')[0];
+      tableCounts[col] = (tableCounts[col] || 0) + 1;
+    }
+    return res.json({
+      success: true,
+      summary: {
+        totalRecordsProcessed: dbDocs.size,
+        restoredCount: syncResult?.restoredCount || 0
+      },
+      tableCounts
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Cloudflare migration failed.' });
+  }
+});
+
 // ==========================================
 // SCHOOL FEES & PAYSTACK PAYMENT GATEWAY
 // ==========================================
@@ -4037,6 +4164,14 @@ app.post('/api/migration/run', async (req, res) => {
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err.message });
   }
+});
+
+// Ensure unmatched /api/* endpoints always return JSON 404 rather than HTML/empty body
+app.all('/api/*', (req, res) => {
+  return res.status(404).json({
+    success: false,
+    error: `API route not found: ${req.method} ${req.path}`
+  });
 });
 
 // Integrate Vite middleware for assets/routes in developer vs production

@@ -887,6 +887,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       // Sort with latest issue date first
       list.sort((a, b) => new Date(b.issueDate || 0).getTime() - new Date(a.issueDate || 0).getTime());
       setCertificates(list);
+      setDbSyncWarning('');
     }, (err) => {
       console.error("Failed to list certificates in subscription", err);
     });
@@ -897,6 +898,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         pinsList.push({ ...docSnap.data(), id: docSnap.id });
       });
       setAccessPins(pinsList);
+      setDbSyncWarning('');
     }, (err) => reportListenerError('accessPins', err));
 
     return () => {
@@ -1803,8 +1805,19 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
           ...(token ? { Authorization: `Bearer ${token}` } : {})
         }
       });
-      const data = await res.json().catch(() => ({}));
+      const rawText = await res.text().catch(() => '');
+      let data: any = {};
+      if (rawText.trim()) {
+        try {
+          data = JSON.parse(rawText);
+        } catch {
+          data = {};
+        }
+      }
       if (!res.ok || !data?.success) {
+        if (res.status === 405) {
+          throw new Error('Restoration failed (405): API backend unavailable on static host; ensure Cloudflare Pages Functions or Worker/Express server is active.');
+        }
         throw new Error(data?.error || `Restoration failed (${res.status})`);
       }
 
@@ -13872,10 +13885,10 @@ Answer: A`}
         <footer className="h-8 bg-slate-100 border-t border-slate-200 flex items-center justify-between px-6 text-[10px] text-slate-500 flex-shrink-0">
           <div className="flex space-x-4">
             <span className="flex items-center">
-              <span className="w-1.5 h-1.5 rounded-full bg-green-500 mr-2 animate-pulse"></span>
-              <span>DB Connection: Optimal</span>
+              <span className={`w-1.5 h-1.5 rounded-full mr-2 ${dbSyncWarning || restoreError ? 'bg-amber-500' : 'bg-green-500 animate-pulse'}`}></span>
+              <span>{dbSyncWarning || restoreError ? 'Database Sync Interrupted' : 'DB Connection: Optimal'}</span>
             </span>
-            <span>Sync: Live (2.4s latency)</span>
+            <span>{dbSyncWarning ? 'Awaiting API Recovery' : 'Sync: Live'}</span>
           </div>
           <div>
             TonyGists CBT v2.4.0 • Built with Enterprise ExamMaker Logic

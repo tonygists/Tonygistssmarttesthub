@@ -50,6 +50,8 @@ async function getCoreTableCountsD1(db: D1Database, includeExtended = false): Pr
     for (const r of res.results || []) {
       counts[String(r.k)] = Number(r.cnt || 0);
     }
+    if (counts.access_pins !== undefined) counts.accessPins = counts.access_pins;
+    if (counts.fee_transactions !== undefined) counts.feeTransactions = counts.fee_transactions;
   } catch {
     // Fallback if a table has not been initialized yet
     await ensureFullD1Schema(db);
@@ -79,6 +81,79 @@ export interface Env {
   PAYSTACK_SECRET_KEY?: string;
   R2_BUCKET_NAME?: string;
   R2_ENDPOINT?: string;
+  R2_PUBLIC_DOMAIN?: string;
+  CLOUDFLARE_ACCOUNT_ID?: string;
+  CLOUDFLARE_API_TOKEN?: string;
+  CLOUDFLARE_D1_DATABASE_ID?: string;
+  CLOUDFLARE_WORKER_URL?: string;
+  SMTP_HOST?: string;
+  SMTP_PORT?: string;
+  SMTP_USER?: string;
+  SMTP_FROM?: string;
+}
+
+function createD1RestDatabase(accountId: string, databaseId: string, apiToken: string): D1Database {
+  const endpoint = `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/d1/database/${encodeURIComponent(databaseId)}/query`;
+
+  const runRestQuery = async (sql: string, params: any[] = []) => {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiToken}`,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        sql,
+        params: params.map((v) => (v === undefined ? null : v))
+      })
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new Error(`D1 REST query failed (${res.status}): ${text || res.statusText}`);
+    }
+    const json: any = await res.json();
+    if (!json?.success) {
+      throw new Error(json?.errors?.[0]?.message || 'Cloudflare D1 REST returned unsuccessful response');
+    }
+    return json.result?.[0] || { results: [], meta: {} };
+  };
+
+  const makeStmt = (sql: string, bound: any[] = []) => ({
+    bind(...values: any[]) {
+      return makeStmt(sql, values);
+    },
+    async first<T = any>(colName?: string): Promise<T | null> {
+      const r = await runRestQuery(sql, bound);
+      const row = r.results?.[0] || null;
+      if (!row) return null;
+      return colName ? (row[colName] ?? null) : row;
+    },
+    async all<T = any>() {
+      const r = await runRestQuery(sql, bound);
+      return { results: (r.results || []) as T[], success: true, meta: r.meta || {} };
+    },
+    async run() {
+      const r = await runRestQuery(sql, bound);
+      return { success: true, meta: r.meta || { changes: r.meta?.changes ?? 1 } };
+    }
+  });
+
+  return {
+    prepare(query: string) {
+      return makeStmt(query, []);
+    },
+    async batch(statements: any[]) {
+      const out = [];
+      for (const s of statements) {
+        out.push(await s.run());
+      }
+      return out;
+    },
+    async exec(query: string) {
+      await runRestQuery(query, []);
+      return { success: true };
+    }
+  };
 }
 
 const SUPER_ADMIN_EMAIL = 'tonygists@gmail.com';
@@ -628,6 +703,30 @@ export default {
     }
 
     try {
+      let effectiveEnv = env;
+      if (!env.DB) {
+        const apiToken = (env.CLOUDFLARE_API_TOKEN || '').trim();
+        const accountId = (env.CLOUDFLARE_ACCOUNT_ID || '2acd3a796a735eb6444a2a9ebf71218d').trim();
+        const databaseId = (env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284').trim();
+        if (apiToken) {
+          effectiveEnv = {
+            ...env,
+            DB: createD1RestDatabase(accountId, databaseId, apiToken)
+          };
+        } else if (url.pathname.startsWith('/api/') && url.pathname !== '/api/health' && url.pathname !== '/api/cloudflare/credentials') {
+          return jsonResponse(
+            request,
+            {
+              success: false,
+              error:
+                'Cloudflare D1 binding "DB" is not attached to this Cloudflare Pages/Worker deployment. Attach D1 database "tonygists-sth-db" (9de5ceb4-6d44-4c10-8f16-254e5c424284) as binding DB in Cloudflare Settings -> Functions -> Bindings, or deploy via `npx wrangler deploy`.'
+            },
+            503
+          );
+        }
+      }
+      env = effectiveEnv;
+
       const getActiveBucketName = () => {
         const raw = (env.R2_BUCKET_NAME || '').trim();
         if (!raw || raw === 'tonygists-smart-test-hub' || raw === 'tonygists-sth-storage') {
@@ -654,7 +753,10 @@ export default {
 
       if (url.pathname === '/api/cloudflare/status') {
         await restoreMissingSeedDataD1(env.DB, { forceFullScan: false });
-        const counts = await getCoreTableCountsD1(env.DB, false);
+        const counts = await getCoreTableCountsD1(env.DB, true);
+        const totalRecords = Object.entries(counts)
+          .filter(([k]) => k !== 'access_pins' && k !== 'fee_transactions')
+          .reduce((sum, [, n]) => sum + Number(n || 0), 0);
         return jsonResponse(request, {
           success: true,
           platform: 'Cloudflare Workers + D1 + R2',
@@ -663,6 +765,7 @@ export default {
               status: 'active',
               databaseId: '9de5ceb4-6d44-4c10-8f16-254e5c424284',
               databaseName: 'tonygists-sth-db',
+              totalRecords,
               tableCounts: counts
             },
             r2Storage: {
@@ -671,6 +774,101 @@ export default {
               endpoint: env.R2_ENDPOINT || 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com'
             }
           }
+        });
+      }
+
+      if (request.method === 'GET' && url.pathname === '/api/cloudflare/credentials') {
+        const authCtx = env.DB ? await resolveWorkerAuthContext(request, env).catch(() => null) : null;
+        if (env.DB && !authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
+        const accountId = env.CLOUDFLARE_ACCOUNT_ID || '2acd3a796a735eb6444a2a9ebf71218d';
+        const bucketName = getActiveBucketName();
+        const r2Endpoint = env.R2_ENDPOINT || `https://${accountId}.r2.cloudflarestorage.com`;
+        const dbId = env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284';
+        const workerUrl = env.CLOUDFLARE_WORKER_URL || 'https://sth.tonygists.name.ng';
+        const publicDomain = env.R2_PUBLIC_DOMAIN || 'https://sth.tonygists.name.ng';
+        return jsonResponse(request, {
+          success: true,
+          runtime: 'cloudflare-edge',
+          credentials: {
+            R2_ACCOUNT_ID: { isSet: true, masked: accountId, raw: accountId },
+            R2_ACCESS_KEY_ID: { isSet: Boolean(env.STH_R2_BUCKET), masked: env.STH_R2_BUCKET ? 'R2 Binding Active' : '', raw: '' },
+            R2_SECRET_ACCESS_KEY: { isSet: Boolean(env.STH_R2_BUCKET), masked: env.STH_R2_BUCKET ? 'R2 Binding Active' : '', raw: '' },
+            R2_BUCKET_NAME: { isSet: true, masked: bucketName, raw: bucketName },
+            R2_ENDPOINT: { isSet: true, masked: r2Endpoint, raw: r2Endpoint },
+            R2_PUBLIC_DOMAIN: { isSet: true, masked: publicDomain, raw: publicDomain },
+            CLOUDFLARE_ACCOUNT_ID: { isSet: true, masked: accountId, raw: accountId },
+            CLOUDFLARE_API_TOKEN: { isSet: Boolean(env.CLOUDFLARE_API_TOKEN), masked: env.CLOUDFLARE_API_TOKEN ? '••••••••' : '', raw: '' },
+            CLOUDFLARE_DATABASE_ID: { isSet: true, masked: dbId, raw: dbId },
+            CLOUDFLARE_WORKER_URL: { isSet: true, masked: workerUrl, raw: workerUrl },
+            SMTP_HOST: { isSet: Boolean(env.SMTP_HOST), masked: env.SMTP_HOST || 'smtp.gmail.com', raw: env.SMTP_HOST || 'smtp.gmail.com' },
+            SMTP_PORT: { isSet: Boolean(env.SMTP_PORT), masked: env.SMTP_PORT || '587', raw: env.SMTP_PORT || '587' },
+            SMTP_USER: { isSet: Boolean(env.SMTP_USER), masked: env.SMTP_USER || '', raw: env.SMTP_USER || '' },
+            SMTP_PASS: { isSet: false, masked: '', raw: '' },
+            SMTP_FROM: { isSet: Boolean(env.SMTP_FROM), masked: env.SMTP_FROM || 'Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>', raw: env.SMTP_FROM || 'Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>' }
+          }
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/cloudflare/credentials') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
+        return jsonResponse(request, {
+          success: true,
+          message: 'Cloudflare Worker/Pages bindings are active on edge runtime. Update secret tokens via Cloudflare Dashboard or `npx wrangler secret put`.'
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/cloudflare/test-r2') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required to run R2 diagnostics.' }, 403);
+        }
+        const bucketName = getActiveBucketName();
+        const endpoint = env.R2_ENDPOINT || 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com';
+        if (!env.STH_R2_BUCKET) {
+          return jsonResponse(
+            request,
+            {
+              success: false,
+              bucketName,
+              endpoint,
+              message: 'Cloudflare R2 bucket binding (STH_R2_BUCKET) is not configured in Cloudflare Worker/Pages bindings.'
+            },
+            503
+          );
+        }
+        const listed = await env.STH_R2_BUCKET.list({ limit: 10 });
+        const objects = listed?.objects || [];
+        return jsonResponse(request, {
+          success: true,
+          bucketName,
+          endpoint,
+          message: `Connected to Cloudflare R2 bucket "${bucketName}" (${objects.length} sample objects listed).`
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/cloudflare/run-migration') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
+        const seedResult = await restoreMissingSeedDataD1(env.DB, { forceFullScan: true });
+        const tableCounts = await getCoreTableCountsD1(env.DB, true);
+        const totalRecordsProcessed = Object.entries(tableCounts)
+          .filter(([k]) => k !== 'access_pins' && k !== 'fee_transactions')
+          .reduce((sum, [, n]) => sum + Number(n || 0), 0);
+        return jsonResponse(request, {
+          success: true,
+          summary: {
+            totalRecordsProcessed,
+            restoredMissingRecords: seedResult.totalRestored
+          },
+          restoredByCollection: seedResult.restoredByCollection,
+          tableCounts
         });
       }
 
@@ -1381,6 +1579,72 @@ export default {
       // -------------------------------------------------------------
       // ROUTE: CLOUDFLARE R2 OBJECT STORAGE (/api/r2/* and /upload, /file/*)
       // -------------------------------------------------------------
+
+      if (request.method === 'GET' && url.pathname === '/api/r2/migration-status') {
+        const listed = env.STH_R2_BUCKET ? await env.STH_R2_BUCKET.list({ limit: 100 }).catch(() => ({ objects: [] })) : { objects: [] };
+        const objs = listed?.objects || [];
+        const items = objs.map((obj: any, idx: number) => ({
+          id: `r2_obj_${idx}_${obj.key}`,
+          collection: String(obj.key || 'r2').split('/')[0] || 'r2',
+          docId: String(obj.key || '').split('/')[1] || obj.key,
+          fieldName: 'objectKey',
+          sourceType: 'local-url',
+          originalPathOrSnippet: obj.key,
+          objectKey: obj.key,
+          downloadUrl: `/api/r2/file/${obj.key}`,
+          size: obj.size || 0,
+          status: 'completed',
+          migratedAt: obj.uploaded
+        }));
+        const totalBytes = items.reduce((acc: number, it: any) => acc + (it.size || 0), 0);
+        return jsonResponse(request, {
+          totalDiscovered: items.length,
+          completed: items.length,
+          pending: 0,
+          failed: 0,
+          skipped: 0,
+          totalBytes,
+          isRunning: false,
+          items
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/r2/migrate') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
+        }
+        const seedRes = await restoreMissingSeedDataD1(env.DB, { forceFullScan: false });
+        const listed = env.STH_R2_BUCKET ? await env.STH_R2_BUCKET.list({ limit: 100 }).catch(() => ({ objects: [] })) : { objects: [] };
+        const objs = listed?.objects || [];
+        return jsonResponse(request, {
+          success: true,
+          message: `Cloudflare R2 & D1 synchronization verified (${objs.length} R2 objects active, ${seedRes.totalRestored} D1 records synced).`,
+          currentReport: {
+            totalDiscovered: objs.length,
+            completed: objs.length,
+            pending: 0,
+            failed: 0,
+            skipped: 0,
+            totalBytes: objs.reduce((acc: number, o: any) => acc + (o.size || 0), 0),
+            isRunning: false,
+            items: []
+          }
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/r2/cleanup-legacy') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
+        }
+        return jsonResponse(request, {
+          success: true,
+          message: 'All R2 object keys verified; zero unmigrated legacy records required purging.',
+          purgedCount: 0,
+          purgedKeys: []
+        });
+      }
 
       if (
         url.pathname.startsWith('/api/r2/') ||

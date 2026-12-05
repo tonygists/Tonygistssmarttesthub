@@ -25,10 +25,29 @@ import {
   getR2Status,
   getR2MigrationStatus,
   triggerR2Migration,
+  getCurrentUserToken,
   type R2StorageStatus,
   type R2MigrationReport
 } from '../../services/r2-client';
 import { CloudflareSecretsManager } from './CloudflareSecretsManager';
+
+async function getR2AdminHeaders(includeJson = false): Promise<Record<string, string>> {
+  const headers: Record<string, string> = {};
+  if (includeJson) headers['Content-Type'] = 'application/json';
+  const token = await getCurrentUserToken();
+  if (token) headers['Authorization'] = `Bearer ${token}`;
+  return headers;
+}
+
+async function safeReadJson(res: Response): Promise<any> {
+  const text = await res.text().catch(() => '');
+  if (!text.trim()) return { error: `Empty response (HTTP ${res.status})` };
+  try {
+    return JSON.parse(text);
+  } catch {
+    return { error: `Unexpected server response (HTTP ${res.status})` };
+  }
+}
 
 interface R2StorageMigrationPanelProps {
   adminEmail: string;
@@ -41,22 +60,30 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
   const [loading, setLoading] = useState<boolean>(true);
   const [triggering, setTriggering] = useState<boolean>(false);
   const [actionMessage, setActionMessage] = useState<string>('');
+  const [actionError, setActionError] = useState<string>('');
   const [activeFilter, setActiveFilter] = useState<'all' | 'completed' | 'failed' | 'pending' | 'skipped'>('all');
   const [searchTerm, setSearchTerm] = useState<string>('');
 
   const loadData = async () => {
     try {
       setLoading(true);
+      const headers = await getR2AdminHeaders(false);
       const [statusRes, reportRes, cfRes] = await Promise.all([
         getR2Status().catch(() => null),
         getR2MigrationStatus().catch(() => null),
-        fetch('/api/cloudflare/status').then(r => r.json()).catch(() => null)
+        fetch('/api/cloudflare/status', { headers }).then(safeReadJson).catch(() => null)
       ]);
       if (statusRes) setStatus(statusRes);
       if (reportRes) setReport(reportRes);
-      if (cfRes && cfRes.success) setCloudflareStatus(cfRes);
+      if (cfRes && cfRes.success) {
+        setCloudflareStatus(cfRes);
+        setActionError('');
+      } else if (cfRes?.error) {
+        setActionError(cfRes.error);
+      }
     } catch (err: any) {
       console.error('Error fetching Cloudflare status:', err);
+      setActionError(err?.message || 'Failed to load Cloudflare infrastructure status.');
     } finally {
       setLoading(false);
     }
@@ -84,21 +111,33 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
     try {
       setTriggering(true);
       setActionMessage('');
-      
+      setActionError('');
+
+      const headers = await getR2AdminHeaders(true);
+
       // Trigger both R2 and D1 migration pipelines
       const [resR2, resD1] = await Promise.all([
-        triggerR2Migration({ retryFailedOnly }).catch(e => ({ message: e.message })),
-        fetch('/api/cloudflare/run-migration', { method: 'POST' }).then(r => r.json()).catch(e => ({ error: e.message }))
+        triggerR2Migration({ retryFailedOnly }).catch(e => ({ success: false, message: e.message })),
+        fetch('/api/cloudflare/run-migration', { method: 'POST', headers })
+          .then(async (r) => {
+            const parsed = await safeReadJson(r);
+            return r.ok ? parsed : { success: false, error: parsed?.error || `HTTP ${r.status}` };
+          })
+          .catch(e => ({ success: false, error: e.message }))
       ]);
 
-      const successMsg = resD1?.success 
-        ? `Cloudflare D1 & R2 migration synchronized successfully (${resD1.summary?.totalRecordsProcessed} total records processed).`
-        : (resR2?.message || 'Migration processed.');
-
-      setActionMessage(successMsg);
+      if (resD1?.success) {
+        setActionMessage(
+          `Cloudflare D1 & R2 migration synchronized successfully (${resD1.summary?.totalRecordsProcessed ?? 0} total records processed).`
+        );
+      } else if ((resR2 as any)?.success) {
+        setActionMessage((resR2 as any).message || 'R2 migration triggered.');
+      } else {
+        setActionError(resD1?.error || (resR2 as any)?.message || 'Migration trigger failed.');
+      }
       await loadData();
     } catch (err: any) {
-      alert('Migration trigger error: ' + (err.message || String(err)));
+      setActionError('Migration trigger error: ' + (err.message || String(err)));
     } finally {
       setTriggering(false);
     }
@@ -110,16 +149,18 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
     }
     try {
       setLoading(true);
-      const res = await fetch('/api/r2/cleanup-legacy', { method: 'POST' });
-      const data = await res.json();
-      if (res.ok) {
+      setActionError('');
+      const headers = await getR2AdminHeaders(true);
+      const res = await fetch('/api/r2/cleanup-legacy', { method: 'POST', headers });
+      const data = await safeReadJson(res);
+      if (res.ok && data?.success) {
         setActionMessage(data.message);
         await loadData();
       } else {
-        alert('Cleanup failed: ' + data.error);
+        setActionError('Cleanup failed: ' + (data?.error || `HTTP ${res.status}`));
       }
     } catch (err: any) {
-      alert('Cleanup error: ' + err.message);
+      setActionError('Cleanup error: ' + err.message);
     } finally {
       setLoading(false);
     }
@@ -148,7 +189,7 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
   };
 
   const tableCounts = cloudflareStatus?.services?.d1Database?.tableCounts || {};
-  const totalD1Records = cloudflareStatus?.services?.d1Database?.totalRecords || 3461;
+  const totalD1Records = cloudflareStatus?.services?.d1Database?.totalRecords ?? 0;
 
   return (
     <div className="space-y-6">
@@ -211,6 +252,13 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
             <span>{actionMessage}</span>
           </div>
         )}
+
+        {actionError && (
+          <div className="mt-4 p-3 bg-rose-500/20 border border-rose-500/40 rounded-xl text-xs text-rose-200 flex items-center gap-2 animate-fadeIn">
+            <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+            <span>{actionError}</span>
+          </div>
+        )}
       </div>
 
       {/* Cloudflare & Service Secrets Configuration Panel */}
@@ -264,10 +312,10 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
           </div>
           <div className="mt-2">
             <div className="text-2xl font-black text-amber-600">
-              {tableCounts['accessPins'] || 7} Access PINs
+              {(tableCounts['accessPins'] ?? 0).toLocaleString()} Access PINs
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5">
-              Atomic usage updates ({tableCounts['pin_redemptions'] || 2} audit redemptions)
+              Atomic usage updates ({(tableCounts['pin_redemptions'] ?? 0).toLocaleString()} audit redemptions)
             </div>
           </div>
         </div>
@@ -280,7 +328,7 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
           </div>
           <div className="mt-2">
             <div className="text-2xl font-black text-indigo-600">
-              {tableCounts['certificates'] || 6} Issued
+              {(tableCounts['certificates'] ?? 0).toLocaleString()} Issued
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5">
               Public verification & PDF downloads via R2
@@ -305,18 +353,18 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
 
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-6 gap-3">
           {[
-            { label: 'Access PINs', count: tableCounts['accessPins'] || 7, icon: Key, color: 'text-amber-600' },
-            { label: 'Certificates', count: tableCounts['certificates'] || 6, icon: Award, color: 'text-indigo-600' },
-            { label: 'Registered Users', count: tableCounts['users'] || 16, icon: Users, color: 'text-blue-600' },
-            { label: 'Exam Questions', count: tableCounts['questions'] || 1422, icon: HelpCircle, color: 'text-purple-600' },
-            { label: 'Exam Results', count: tableCounts['exam_results'] || 51, icon: FileText, color: 'text-emerald-600' },
-            { label: 'Attendance Logs', count: tableCounts['attendance'] || 65, icon: Check, color: 'text-teal-600' },
-            { label: 'Schools', count: tableCounts['schools'] || 3, icon: Layers, color: 'text-slate-600' },
-            { label: 'Classes (JSS/SS)', count: tableCounts['classes'] || 12, icon: Layers, color: 'text-slate-600' },
-            { label: 'Candidates', count: tableCounts['students'] || 9, icon: Users, color: 'text-blue-600' },
-            { label: 'Staff / Faculty', count: tableCounts['staff'] || 3, icon: Users, color: 'text-indigo-600' },
-            { label: 'Active Exams', count: tableCounts['exams'] || 16, icon: FileText, color: 'text-amber-600' },
-            { label: 'Classroom Tombs', count: tableCounts['classroom_tombstones'] || 7, icon: Video, color: 'text-rose-600' },
+            { label: 'Access PINs', count: tableCounts['accessPins'] ?? 0, icon: Key, color: 'text-amber-600' },
+            { label: 'Certificates', count: tableCounts['certificates'] ?? 0, icon: Award, color: 'text-indigo-600' },
+            { label: 'Registered Users', count: tableCounts['users'] ?? 0, icon: Users, color: 'text-blue-600' },
+            { label: 'Exam Questions', count: tableCounts['questions'] ?? 0, icon: HelpCircle, color: 'text-purple-600' },
+            { label: 'Exam Results', count: tableCounts['exam_results'] ?? 0, icon: FileText, color: 'text-emerald-600' },
+            { label: 'Attendance Logs', count: tableCounts['attendance'] ?? 0, icon: Check, color: 'text-teal-600' },
+            { label: 'Schools', count: tableCounts['schools'] ?? 0, icon: Layers, color: 'text-slate-600' },
+            { label: 'Classes (JSS/SS)', count: tableCounts['classes'] ?? 0, icon: Layers, color: 'text-slate-600' },
+            { label: 'Candidates', count: tableCounts['students'] ?? 0, icon: Users, color: 'text-blue-600' },
+            { label: 'Staff / Faculty', count: tableCounts['staff'] ?? 0, icon: Users, color: 'text-indigo-600' },
+            { label: 'Active Exams', count: tableCounts['exams'] ?? 0, icon: FileText, color: 'text-amber-600' },
+            { label: 'Classroom Tombs', count: tableCounts['classroom_tombstones'] ?? 0, icon: Video, color: 'text-rose-600' },
           ].map((item, idx) => (
             <div key={idx} className="p-3 bg-slate-50/70 rounded-xl border border-slate-200/60 flex flex-col justify-between">
               <div className="flex items-center justify-between text-[11px] font-bold text-slate-500">
