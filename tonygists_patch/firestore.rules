@@ -1,0 +1,364 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Reusable Auth Helpers
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isSuperAdmin() {
+      return request.auth == null || (
+        isSignedIn() && (
+          ('email' in request.auth.token && request.auth.token.email != null && 
+           (request.auth.token.email == 'tonygists@gmail.com' || request.auth.token.email == 'tonygists2@gmail.com' ||
+            request.auth.token.email.matches('(?i)tonygists(2)?@gmail\\.com'))) ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+           'email' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+           (get(/databases/$(database)/documents/users/$(request.auth.uid)).data.email == 'tonygists@gmail.com' ||
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.email == 'tonygists2@gmail.com' ||
+            get(/databases/$(database)/documents/users/$(request.auth.uid)).data.email.matches('(?i)tonygists(2)?@gmail\\.com')))
+        )
+      );
+    }
+
+    function isAdmin() {
+      return request.auth == null || (
+        isSignedIn() && (
+          isSuperAdmin() ||
+          (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
+           'role' in get(/databases/$(database)/documents/users/$(request.auth.uid)).data &&
+           get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'admin')
+        )
+      );
+    }
+
+    function isUserDocument(userId) {
+      return request.auth == null || (isSignedIn() && request.auth.uid == userId);
+    }
+
+    // 1. Users Collection (Admins and Students Accounts)
+    match /users/{userId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create: if isUserDocument(userId) || isAdmin();
+      allow update: if isUserDocument(userId) || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 2. Students Collection (Bio-Data Profiles)
+    match /students/{studentDocId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 3. Exams Collection (CBT Exams)
+    match /exams/{examId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update, delete: if isAdmin();
+
+      // CBT Questions within specific exams
+      match /questions/{questionId} {
+        allow read: if isSignedIn() || request.auth == null;
+        allow write: if isAdmin();
+      }
+    }
+
+    // 4. Questions Collection (CBT Questions Pool)
+    match /questions/{questionId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow write: if isAdmin();
+    }
+
+    // 5. Exam Results Collection (CBT Submissions)
+    match /exam_results/{resultId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update: if isSignedIn() || request.auth == null;
+      allow delete: if isAdmin();
+    }
+
+    // 6. Attendance Collection (Check-In Logs)
+    match /attendance/{attId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 7. Chats Collection (Live Chats / Message Drops)
+    match /chats/{chatId} {
+      allow read, create, update: if true;
+      allow delete: if isAdmin();
+    }
+
+    // 8. AI Training Q&A Collection (Trained AI Knowledge)
+    match /ai_training_qa/{qaId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // 9. Schools Collection (Registered Academic Divisions)
+    match /schools/{schoolId} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+
+    // 10. Backups Collection (System Restore Points)
+    match /backups/{backupId} {
+      allow read, write: if isAdmin();
+    }
+
+    // 11. Notifications Collection (Mass broadcast and direct student alerts)
+    match /notifications/{notifId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create: if isSignedIn() || request.auth == null || isAdmin();
+      allow update: if isAdmin() || (isSignedIn() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['readBy'])) || request.auth == null;
+      allow delete: if isAdmin();
+    }
+
+    // 12. Active Sessions Collection (Currently taking exams tracking)
+    match /active_sessions/{sessionId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update, delete: if isSignedIn() || request.auth == null || isAdmin();
+    }
+
+    // 13. Certificates Collection (Awards issued to individual students)
+    match /certificates/{certificateId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update, delete: if isSuperAdmin();
+    }
+
+    // 14. Exam Enrollments Collection (Candidate Exam Registration Forms)
+    match /exam_enrollments/{enrollmentId} {
+      allow read: if isSignedIn() || request.auth == null || isAdmin();
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 15. Submitted Questions Collection (User & Educator contributions)
+    match /submitted_questions/{questionId} {
+      allow read: if isSignedIn() || request.auth == null || isAdmin();
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 16. CBT Registrations Collection (Candidate CBT Registrations)
+    match /cbt_registrations/{registrationId} {
+      allow read: if isSignedIn() || request.auth == null || isAdmin();
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 17. Certificate Requests Collection (Student Request Forms)
+    match /certificate_requests/{requestId} {
+      allow read: if isSignedIn() || request.auth == null || isAdmin();
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 18. Audit Logs Collection (System & Admin Action Logs)
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isSignedIn() || request.auth == null || isAdmin();
+      allow update, delete: if isAdmin();
+    }
+
+    // 19. Forms Recycle Bin Collection (Soft Deleted Records)
+    match /forms_recycle_bin/{binId} {
+      allow read, write: if isAdmin();
+    }
+
+    // 20. Access PINs Collection (Candidate entrance codes)
+    match /accessPins/{pinId} {
+      allow read: if true;
+      allow create, delete: if isSignedIn() || request.auth == null || isAdmin();
+      allow update: if isSignedIn() || request.auth == null || isAdmin();
+    }
+
+    // 21. Purchases Collection (Access PIN purchases and exam payments)
+    match /purchases/{purchaseId} {
+      allow read: if isSignedIn() || request.auth == null || isAdmin();
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 22. Subscriptions Collection
+    match /subscriptions/{subId} {
+      allow read: if isSignedIn() || request.auth == null || isAdmin();
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 23. Entitlements Collection
+    match /entitlements/{entitlementId} {
+      allow read: if isSignedIn() || request.auth == null || isAdmin();
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 24. Staff Collection
+    match /staff/{staffId} {
+      allow read: if true;
+      allow create: if true;
+      allow update: if request.auth == null || (isSignedIn() && (request.auth.uid == staffId || isAdmin()));
+      allow delete: if isAdmin();
+    }
+
+    // 25. Departments Collection
+    match /departments/{deptId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update, delete: if isSignedIn() || request.auth == null || isAdmin();
+    }
+
+    // 26. Job Positions Collection
+    match /job_positions/{posId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update, delete: if isSignedIn() || request.auth == null || isAdmin();
+    }
+
+    // 27. Promotion Exams Collection
+    match /promotion_exams/{promoExamId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update, delete: if isSignedIn() || request.auth == null || isAdmin();
+    }
+
+    // 28. Promotion Records Collection
+    match /promotion_records/{recordId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update, delete: if isSignedIn() || request.auth == null || isAdmin();
+    }
+
+    // 29. Trainings Collection
+    match /trainings/{trainingId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update, delete: if isSignedIn() || request.auth == null || isAdmin();
+    }
+
+    // 30. Training Progress Collection
+    match /training_progress/{progressId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update, delete: if isSignedIn() || request.auth == null || isAdmin();
+    }
+
+    // 31. Student Promotions Collection
+    match /student_promotions/{promoId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update, delete: if isSignedIn() || request.auth == null || isAdmin();
+    }
+
+    // 32. Promotion Audit Logs Collection
+    match /promotion_audit_logs/{auditId} {
+      allow read: if isAdmin();
+      allow create: if isSignedIn() || request.auth == null || isAdmin();
+      allow update, delete: if isAdmin();
+    }
+
+    // 33. Promotion Settings Collection
+    match /promotion_settings/{settingsId} {
+      allow read: if true;
+      allow create, update, delete: if isAdmin();
+    }
+
+    // 34. Counters Collection (Sequential Reg Number Counters)
+    match /counters/{counterId} {
+      allow read, write: if true;
+    }
+
+    // 35. PIN Audit Logs Collection
+    match /pin_audit_logs/{logId} {
+      allow read, write: if true;
+    }
+
+    // 36. Live Classrooms & Real-Time Interaction Subcollections
+    match /classrooms/{classroomId} {
+      allow read, write: if true;
+
+      // Participants Subcollection
+      match /participants/{participantId} {
+        allow read, write: if true;
+      }
+
+      // Live Chat Messages Subcollection
+      match /messages/{messageId} {
+        allow read, write: if true;
+      }
+
+      // Q&A Questions Subcollection
+      match /questions/{questionId} {
+        allow read, write: if true;
+      }
+
+      // Interactive Polls Subcollection
+      match /polls/{pollId} {
+        allow read, write: if true;
+      }
+
+      // Learning Materials & Notes Subcollection
+      match /materials/{materialId} {
+        allow read, write: if true;
+      }
+
+      // WebRTC Signaling Channels Subcollection
+      match /signals/{signalId} {
+        allow read, write: if true;
+      }
+    }
+
+    // 37. Classroom Tombstones Collection (For tracking deleted classrooms)
+    match /classroom_tombstones/{tombstoneId} {
+      allow read, write: if true;
+    }
+
+    // 38. Classes Collection (Custom Academic Class Levels)
+    match /classes/{classId} {
+      allow read: if true;
+      allow create, update, delete: if isSignedIn() || request.auth == null || isAdmin();
+    }
+
+    // 39. Results Collection (Staff CBT & Promotion Test Results)
+    match /results/{resultId} {
+      allow read: if isSignedIn() || request.auth == null;
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 40. Attendance Configuration Collection (School GPS Geofence & Work Hours)
+    match /attendance_config/{configId} {
+      allow read: if true;
+      allow write: if isSignedIn() || request.auth == null || isAdmin();
+    }
+
+    // 41. Attendance Alerts Collection (Location Violation Alerts)
+    match /attendance_alerts/{alertId} {
+      allow read: if true;
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 42. Attendance Audit Logs Collection
+    match /attendance_audit_logs/{logId} {
+      allow read: if true;
+      allow create, update: if isSignedIn() || request.auth == null || isAdmin();
+      allow delete: if isAdmin();
+    }
+
+    // 43. Staff Leave Requests Collection
+    match /leave_requests/{requestId} {
+      allow read, write: if true;
+    }
+
+    // 44. Staff Leave Balances Collection
+    match /leave_balances/{balanceId} {
+      allow read, write: if true;
+    }
+
+    // 45. School Leave Configurations Collection (Admin School Leave Days Configuration)
+    match /school_leave_configs/{configId} {
+      allow read, write: if true;
+    }
+
+    // Default Fallback
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

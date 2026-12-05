@@ -1,0 +1,17 @@
+User-agent: *
+Allow: /
+Allow: /sitemap.xml
+Allow: /?page=enrollment
+Allow: /?page=cbt-registration
+Allow: /?page=question-submission
+
+# Disallow private user-specific and dashboard areas
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+Disallow: /health
+Disallow: /api/health
+
+Sitemap: https://sth.tonygists.name.ng/sitemap.xml

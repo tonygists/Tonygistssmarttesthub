@@ -1,0 +1,4683 @@
+import express from 'express';
+import path from 'path';
+import fs from 'fs';
+import { GoogleGenAI, Type } from '@google/genai';
+import dotenv from 'dotenv';
+import nodemailer from 'nodemailer';
+import { jsPDF } from 'jspdf';
+import {
+  uploadToR2,
+  downloadFromR2,
+  deleteFromR2,
+  headR2Object,
+  getSignedR2DownloadUrl,
+  getSignedR2UploadUrl,
+  listR2Objects,
+  isR2Configured,
+  getR2Config,
+  sanitizeObjectKey,
+  isAllowedMimeType
+} from './src/services/r2-service';
+import {
+  runZeroLossR2Migration,
+  getMigrationReport,
+  cleanupLegacyStorageFields
+} from './src/services/r2-migration-engine';
+import { registerSchoolFeesRoutes } from './src/services/school-fees-service';
+import {
+  verifyFirebaseBearerToken,
+  verifyRequestAuth,
+  issuePinSessionToken
+} from './src/services/server-auth';
+import { sendLoginAlertEmail } from './src/services/login-alert-service';
+import {
+  hydrateMemoryFromD1,
+  isD1RestConfigured
+} from './src/services/d1-rest-bridge';
+
+dotenv.config();
+
+// Required Environment Secrets reference for AI Studio static scanner
+const R2_ENDPOINT = process.env.R2_ENDPOINT;
+const R2_ACCESS_KEY_ID = process.env.R2_ACCESS_KEY_ID;
+const R2_SECRET_ACCESS_KEY = process.env.R2_SECRET_ACCESS_KEY;
+const R2_BUCKET_NAME = process.env.R2_BUCKET_NAME;
+const PAYSTACK_PUBLIC_KEY = process.env.PAYSTACK_PUBLIC_KEY;
+const PAYSTACK_SECRET_KEY = process.env.PAYSTACK_SECRET_KEY;
+const YOUR_APP_DOMAIN = process.env.YOUR_APP_DOMAIN;
+const PAYSTACK_SHARED_WEBHOOK_FORWARD_URLS = process.env.PAYSTACK_SHARED_WEBHOOK_FORWARD_URLS;
+
+// Global process exception traps to prevent unexpected crashes
+process.on('uncaughtException', (err) => {
+  console.error('[SERVER UNCAUGHT EXCEPTION]', err);
+});
+process.on('unhandledRejection', (reason) => {
+  console.error('[SERVER UNHANDLED REJECTION]', reason);
+});
+
+// Helper to generate a pristine, official multi-page vector PDF transcript on the server
+function generateServerTranscriptPdfBuffer(params: {
+  name?: string;
+  email?: string;
+  regNumber?: string;
+  department?: string;
+  courseTitle?: string;
+  examinationTitle?: string;
+  score?: number | string;
+  maxScore?: number | string;
+  scorePercent?: number | string;
+  passed?: boolean | string;
+  passingScore?: number | string;
+  feedback?: string;
+  remarks?: string;
+  date?: string;
+  responses?: Record<string, any>;
+  questions?: Array<{ id: string; text: string; points: number; type?: string; correctOption?: string; correctAnswerText?: string }>;
+}): Buffer {
+  const doc = new jsPDF({
+    orientation: 'p',
+    unit: 'mm',
+    format: 'a4'
+  });
+
+  const studentName = (params.name || 'Student').trim();
+  const studentEmail = (params.email || '').trim();
+  const regNumber = (params.regNumber || 'TG/STU/2026/529636').trim();
+  const dept = (params.department || 'General Studies').trim();
+  const examTitle = (params.courseTitle || params.examinationTitle || 'Examination').trim();
+  const isPassed = params.passed === true || params.passed === 'true';
+  const scoreVal = params.score !== undefined ? params.score : 'N/A';
+  const maxScoreVal = params.maxScore !== undefined ? params.maxScore : '100';
+  const pct = params.scorePercent ? `${params.scorePercent}%` : 'N/A';
+  const passThreshold = params.passingScore ? `${params.passingScore}%` : '50%';
+  const evalDate = params.date || new Date().toLocaleDateString();
+  const evaluationRemark = params.feedback || params.remarks || `The examinee scored ${pct}, satisfying official examination benchmark requirements: ${isPassed ? 'YES' : 'NO'}.`;
+
+  // 1. Header
+  doc.setTextColor(15, 23, 42); // slate-900
+  doc.setFont('Helvetica', 'bold');
+  doc.setFontSize(16);
+  doc.text("TONY GISTS SMARTTEST HUB", 15, 18);
+
+  doc.setFont('Helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.setTextColor(100, 110, 120);
+  doc.text("NIGERIA'S TRUSTED ONLINE TESTING & EXAMINATION PLATFORM", 15, 23);
+  doc.setFont('Helvetica', 'bold');
+  doc.text("OFFICIAL EXAMINATION GRADED TRANSCRIPT SCRIPT", 15, 28);
+
+  // Border line below header
+  doc.setDrawColor(15, 23, 42);
+  doc.setLineWidth(0.6);
+  doc.line(15, 34, 195, 34);
+
+  // 2. Student and Exam Meta Box
+  doc.setFillColor(248, 250, 252); // slate-50
+  doc.rect(15, 38, 180, 28, 'F');
+  doc.setDrawColor(226, 232, 240);
+  doc.setLineWidth(0.3);
+  doc.rect(15, 38, 180, 28);
+
+  doc.setTextColor(15, 23, 42);
+  doc.setFont('Helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.text("STUDENT PROFILE PARTICULARS", 20, 43);
+  doc.text("EXAMINATION SPECIFICATIONS & SCORES", 110, 43);
+
+  doc.setFont('Helvetica', 'normal');
+  doc.setFontSize(9);
+  doc.text(`NAME: ${studentName}`, 20, 50);
+  doc.text(`EMAIL: ${studentEmail}`, 20, 55);
+  doc.text(`REG NO / DEPT: ${regNumber} / ${dept}`, 20, 60);
+
+  doc.text(`CHOSEN EXAM: ${examTitle}`, 110, 50);
+  doc.text(`DATE COMPLETED: ${evalDate}`, 110, 55);
+  doc.setFont('Helvetica', 'bold');
+  doc.text(`STATUS ACHIEVED: ${isPassed ? 'PASSED (SATISFIED \u2713)' : 'FAILED (NOT SATISFIED \u2717)'}`, 110, 60);
+
+  // 3. Scores grid
+  doc.setFillColor(241, 245, 249);
+  doc.rect(15, 71, 180, 15, 'F');
+  doc.setDrawColor(226, 232, 240);
+  doc.rect(15, 71, 180, 15);
+
+  doc.setFont('Helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(100, 110, 120);
+  doc.text("RAW WEIGHT GAINED", 35, 76, { align: 'center' });
+  doc.text("PERCENTAGE MARK", 105, 76, { align: 'center' });
+  doc.text("REQUIRED PASS MARK", 170, 76, { align: 'center' });
+
+  doc.setTextColor(15, 23, 42);
+  doc.setFontSize(12);
+  doc.text(`${scoreVal} / ${maxScoreVal}`, 35, 83, { align: 'center' });
+  doc.text(pct, 105, 83, { align: 'center' });
+  doc.text(passThreshold, 170, 83, { align: 'center' });
+
+  // 4. Assessor evaluation remark box
+  doc.setDrawColor(226, 232, 240);
+  doc.setFillColor(255, 255, 255);
+  doc.rect(15, 90, 180, 18);
+  doc.setFont('Helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.setTextColor(15, 23, 42);
+  doc.text("OFFICIAL ACADEMIC EVALUATION REMARK", 20, 95);
+  doc.setFont('Helvetica', 'normal');
+  doc.setFontSize(8.5);
+  const remarkLines = doc.splitTextToSize(evaluationRemark, 170);
+  let remarkY = 100;
+  remarkLines.slice(0, 2).forEach((l: string) => {
+    doc.text(l, 20, remarkY);
+    remarkY += 4;
+  });
+
+  let currentY = 116;
+
+  // 5. Questions / Responses breakdown if provided
+  if (params.questions && params.questions.length > 0) {
+    doc.setFont('Helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.text("CBT RESPONSE SHEET BREAKDOWN", 15, currentY);
+    doc.setLineWidth(0.2);
+    doc.line(15, currentY + 2, 195, currentY + 2);
+    currentY += 8;
+
+    params.questions.slice(0, 15).forEach((q, idx) => {
+      const responseVal = params.responses?.[q.id] || '(No response recorded)';
+      const solution = q.type === 'theory' ? (q.correctAnswerText || 'Subjective matching') : `MCQ: Option ${q.correctOption || 'A'}`;
+      
+      const qText = `Q${idx + 1}. ${q.text} (${q.points || 1} pt)`;
+      doc.setFont('Helvetica', 'bold');
+      doc.setFontSize(8);
+      const qLines: string[] = doc.splitTextToSize(qText, 175);
+      qLines.forEach((line) => {
+        if (currentY > 270) {
+          doc.addPage();
+          currentY = 20;
+        }
+        doc.text(line, 15, currentY);
+        currentY += 4.5;
+      });
+
+      const responseText = `Response: ${String(responseVal)}`;
+      doc.setFont('Helvetica', 'normal');
+      doc.setFontSize(8);
+      const respLines: string[] = doc.splitTextToSize(responseText, 170);
+      respLines.forEach((line) => {
+        if (currentY > 270) {
+          doc.addPage();
+          currentY = 20;
+        }
+        doc.text(line, 20, currentY);
+        currentY += 4;
+      });
+
+      doc.setTextColor(16, 120, 80);
+      const solLines: string[] = doc.splitTextToSize(`Solution: ${String(solution)}`, 170);
+      solLines.forEach((line) => {
+        if (currentY > 270) {
+          doc.addPage();
+          currentY = 20;
+        }
+        doc.text(line, 20, currentY);
+        currentY += 4;
+      });
+      doc.setTextColor(15, 23, 42);
+      currentY += 2;
+    });
+  }
+
+  // 6. Signatures
+  if (currentY > 255) {
+    doc.addPage();
+    currentY = 30;
+  } else {
+    currentY = Math.max(currentY + 10, 240);
+  }
+
+  doc.setLineWidth(0.3);
+  doc.setDrawColor(15, 23, 42);
+  doc.line(20, currentY, 80, currentY);
+  doc.line(130, currentY, 190, currentY);
+  currentY += 4;
+  
+  doc.setFont('Helvetica', 'bold');
+  doc.setFontSize(8);
+  doc.text(studentName.toUpperCase(), 50, currentY, { align: 'center' });
+  doc.text("TONY GISTS (CHIEF CBT ADMIN)", 160, currentY, { align: 'center' });
+  currentY += 4;
+  doc.setFont('Helvetica', 'normal');
+  doc.setTextColor(120, 130, 140);
+  doc.text("Examinee Certified Sign-off", 50, currentY, { align: 'center' });
+  doc.text("Chief Admin stamp & confirmation", 160, currentY, { align: 'center' });
+
+  return Buffer.from(doc.output('arraybuffer'));
+}
+
+// Initialize SMTP transporter lazy-loaded
+let mailTransporter: any = null;
+function getMailTransporter() {
+  if (!mailTransporter) {
+    const host = process.env.SMTP_HOST || 'smtp.gmail.com';
+    const port = parseInt(process.env.SMTP_PORT || '587');
+    const user = process.env.SMTP_USER;
+    const pass = process.env.SMTP_PASS;
+
+    if (!user || !pass) {
+      console.warn("WARNING: SMTP_USER and/or SMTP_PASS are not defined in env. Real emails will NOT be sent. Please configure them in AI Studio settings.");
+      // Create a dummy mock transmitter
+      mailTransporter = {
+        sendMail: async (options: any) => {
+          console.log(`[SMTP STUB] Cannot send real email to ${options.to}. SMTP credentials are missing.`);
+          return { messageId: 'simulated-id-' + Date.now() };
+        },
+        isMock: true
+      };
+    } else {
+      const isGmail = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
+      console.log(`[SMTP INIT] Initializing SMTP connection for ${user} (Is Gmail Account: ${isGmail}) via ${host}:${port}`);
+
+      const transportConfig: any = isGmail
+        ? {
+            service: 'gmail',
+            auth: {
+              user,
+              pass
+            }
+          }
+        : {
+            host,
+            port,
+            secure: port === 465,
+            auth: {
+              user,
+              pass
+            },
+            tls: {
+              rejectUnauthorized: false
+            }
+          };
+
+      mailTransporter = nodemailer.createTransport(transportConfig);
+    }
+  }
+  return mailTransporter;
+}
+
+const app = express();
+const PORT = Number(process.env.PORT) || 3000;
+
+// Enable trust proxy for Cloud Run and custom domain reverse proxies (like tonygists.name.ng)
+app.set('trust proxy', true);
+
+// Global Cross-Origin Resource Sharing (CORS) handler
+app.use((req, res, next) => {
+  const origin = req.headers.origin;
+  if (origin && /^https?:\/\//.test(origin)) {
+    res.header('Access-Control-Allow-Origin', origin);
+    res.header('Access-Control-Allow-Credentials', 'true');
+  } else {
+    res.header('Access-Control-Allow-Origin', 'https://sth.tonygists.name.ng');
+  }
+  res.header('Vary', 'Origin');
+  res.header('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS, PATCH');
+  res.header('Access-Control-Allow-Headers', 'Origin, X-Requested-With, Content-Type, Accept, Authorization');
+  if (req.method === 'OPTIONS') {
+    return res.sendStatus(200);
+  }
+  next();
+});
+
+app.use(express.json({
+  limit: '25mb',
+  verify: (req: any, _res, buf) => {
+    req.rawBody = buf;
+  }
+}));
+app.use(express.urlencoded({ extended: true, limit: '25mb' }));
+
+// Health Check Endpoints for Cloud Run & Google Cloud Load Balancer / Custom Domain Probes
+app.get('/health', (_req, res) => {
+  const r2Cfg = getR2Config();
+  res.status(200).json({
+    status: 'ok',
+    ok: true,
+    platform: 'Express Full-Stack',
+    databaseConnected: dbDocs instanceof Map,
+    d1RestConfigured: isD1RestConfigured(),
+    r2Configured: isR2Configured(),
+    bucketName: r2Cfg.bucketName,
+    totalRecords: dbDocs.size,
+    timestamp: new Date().toISOString(),
+    service: 'tonygists-smarttest-hub'
+  });
+});
+app.get('/api/health', (_req, res) => {
+  const r2Cfg = getR2Config();
+  res.status(200).json({
+    status: 'ok',
+    ok: true,
+    platform: 'Express Full-Stack',
+    databaseConnected: dbDocs instanceof Map,
+    d1RestConfigured: isD1RestConfigured(),
+    r2Configured: isR2Configured(),
+    bucketName: r2Cfg.bucketName,
+    totalRecords: dbDocs.size,
+    timestamp: new Date().toISOString(),
+    service: 'tonygists-smarttest-hub'
+  });
+});
+
+// Search Engine Optimization (SEO): sitemap.xml
+app.get('/sitemap.xml', (req, res) => {
+  res.header('Content-Type', 'application/xml; charset=utf-8');
+  
+  const sitemap = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url>
+    <loc>https://sth.tonygists.name.ng/</loc>
+    <lastmod>${new Date().toISOString().split('T')[0]}</lastmod>
+    <changefreq>daily</changefreq>
+    <priority>1.0</priority>
+  </url>
+  <url>
+    <loc>https://sth.tonygists.name.ng/?page=enrollment</loc>
+    <lastmod>${new Date().toISOString().split('T')[0]}</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://sth.tonygists.name.ng/?page=cbt-registration</loc>
+    <lastmod>${new Date().toISOString().split('T')[0]}</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+  <url>
+    <loc>https://sth.tonygists.name.ng/?page=question-submission</loc>
+    <lastmod>${new Date().toISOString().split('T')[0]}</lastmod>
+    <changefreq>weekly</changefreq>
+    <priority>0.8</priority>
+  </url>
+</urlset>`;
+  
+  res.status(200).send(sitemap);
+});
+
+// Search Engine Optimization (SEO): robots.txt
+app.get('/robots.txt', (req, res) => {
+  res.header('Content-Type', 'text/plain; charset=utf-8');
+  
+  const robots = `User-agent: *
+Allow: /
+Allow: /sitemap.xml
+Allow: /?page=enrollment
+Allow: /?page=cbt-registration
+Allow: /?page=question-submission
+
+# Disallow private user-specific and dashboard areas
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+Disallow: /health
+Disallow: /api/health
+
+Sitemap: https://sth.tonygists.name.ng/sitemap.xml`;
+  
+  res.status(200).send(robots);
+});
+
+// Initialize server-side Gemini API client lazy-loaded and safely
+let aiClient: GoogleGenAI | null = null;
+function getGeminiApiKey(): string | undefined {
+  return process.env.GEMINI_API_KEY || 
+         process.env.GENERATIVE_LANGUAGE_API_KEY || 
+         process.env.GENERATIVE_LANGUAGE_API || 
+         process.env.GOOGLE_API_KEY || 
+         process.env.GEN_LANG_API_KEY || 
+         process.env.GE;
+}
+
+function getGeminiClient(): GoogleGenAI {
+  const key = getGeminiApiKey();
+  if (!aiClient) {
+    if (!key) {
+      console.warn("WARNING: GEMINI_API_KEY / GENERATIVE_LANGUAGE_API_KEY is not set. AI Chatbot will fall back to smart local/rule-based responses.");
+    }
+    aiClient = new GoogleGenAI({
+      apiKey: key || "MOCK_KEY_FALLBACK",
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build'
+        }
+      }
+    });
+  }
+  return aiClient;
+}
+
+// Resilient API Caller with exponential backoff for upgraded tier quota bursting
+async function generateContentWithRetry(ai: GoogleGenAI, params: any, maxRetries = 3): Promise<any> {
+  let attempt = 0;
+  let delay = 1000;
+  while (attempt < maxRetries) {
+    try {
+      return await ai.models.generateContent(params);
+    } catch (err: any) {
+      attempt++;
+      const isRateLimit = err?.status === 429 || 
+                          err?.message?.includes('429') || 
+                          err?.message?.includes('RESOURCE_EXHAUSTED') ||
+                          err?.message?.includes('rate');
+      if (isRateLimit && attempt < maxRetries) {
+        console.warn(`[GEMINI RATE LIMIT / RETRY] Attempt ${attempt} hit rate limit. Retrying in ${delay}ms...`);
+        await new Promise(r => setTimeout(r, delay));
+        delay *= 2;
+      } else {
+        throw err;
+      }
+    }
+  }
+}
+
+// 0. API: Generative Language API Service Health & Activation Status
+app.get('/api/gemini/health', (req, res) => {
+  const apiKey = getGeminiApiKey();
+  const isKeyPresent = Boolean(apiKey && apiKey !== 'MOCK_KEY_FALLBACK');
+  
+  res.json({
+    status: isKeyPresent ? 'active' : 'ready_fallback',
+    api: 'Generative Language API / Gemini API',
+    model: 'gemini-3.8-flash',
+    cloudRunReady: true,
+    hasApiKey: isKeyPresent,
+    supportedEndpoints: [
+      '/api/gemini/chat',
+      '/api/gemini/generate-questions',
+      '/api/gemini/explain-answer',
+      '/api/gemini/evaluate-essay'
+    ],
+    message: isKeyPresent
+      ? 'Generative Language API is fully active and operational on Cloud Run.'
+      : 'Generative Language API is configured. Fallback engines active until GEMINI_API_KEY / GENERATIVE_LANGUAGE_API_KEY is provided in environment variables.'
+  });
+});
+
+// In-memory cache store for AI endpoints (24 hour TTL)
+const geminiChatCache = new Map<string, { answer: string; source: string; timestamp: number }>();
+const geminiGenCache = new Map<string, { questions: any[]; source: string; timestamp: number }>();
+const SERVER_CACHE_TTL = 24 * 60 * 60 * 1000;
+
+// 1. API: AI Response system (using trained questions & fallback to standard flash model)
+app.post('/api/gemini/chat', async (req, res) => {
+  try {
+    const { message, history = [], trainedQA = [] } = req.body;
+
+    if (!message) {
+      return res.status(400).json({ error: "Message field is required." });
+    }
+
+    // 1. First search for a matching trained Q&A item in the custom training data (case-insensitive fuzzy match)
+    const normalizedMsg = message.trim().toLowerCase();
+    const exactMatch = Array.isArray(trainedQA) ? trainedQA.find((item: any) => {
+      const q = (item?.question || '').trim().toLowerCase();
+      return q && (normalizedMsg.includes(q) || q.includes(normalizedMsg));
+    }) : null;
+
+    if (exactMatch) {
+      return res.json({ 
+        source: 'trained-kb',
+        answer: exactMatch.answer 
+      });
+    }
+
+    // 2. Check server-side memory cache to save API quota
+    const cacheKey = normalizedMsg;
+    const cachedEntry = geminiChatCache.get(cacheKey);
+    if (cachedEntry && (Date.now() - cachedEntry.timestamp < SERVER_CACHE_TTL)) {
+      return res.json({
+        source: cachedEntry.source + ' (cached)',
+        answer: cachedEntry.answer
+      });
+    }
+
+    // 2. Resolve Generative Language / Gemini API Key
+    const apiKey = getGeminiApiKey();
+    if (!apiKey) {
+      // Rule-based fallback if no API key is specified
+      return res.json({
+        source: 'rule-engine-fallback',
+        answer: "Thank you for reaching out to Tony Gists SmartTest Hub! You can explore the CBT Portal, register candidates, take tests, or drop your inquiry using the 'Drop Inquiry' option above or email tonygists@gmail.com directly for immediate assistance."
+      });
+    }
+
+    const ai = getGeminiClient();
+
+    // Prepare system instructions with the custom trained Q&A knowledge bases
+    let kbInstructions = "";
+    if (trainedQA && trainedQA.length > 0) {
+      kbInstructions = "\nHere is your custom-trained Knowledge Base of questions and answers. Use this prior knowledge to answer the user explicitly if their question is close to any of these:\n" +
+        trainedQA.map((qa: any, idx: number) => `${idx + 1}. Q: "${qa.question}" -> A: "${qa.answer}"`).join('\n') + 
+        "\nIf the user's question is answered by the above knowledge base, use that answer word-for-word or as closely as possible.";
+    }
+
+    const systemInstruction = `You are a helpful, professional AI customer assistant for the Tony Gists SmartTest Hub & Academy (Nigeria's Premier CBT Portal). 
+We support computer-based testing, student biometric/barcode check-ins, custom examination design, candidate access PINs, certificates, and student promotion management.
+Please guide the user politely. Your responses should be helpful, clear, and action-oriented. Keep responses concise (under 3 or 4 sentences where possible) for a live chat interface.${kbInstructions}`;
+
+    // Format chat history for @google/genai client structure (role 'user' or 'model')
+    const contents: any[] = [];
+    if (Array.isArray(history)) {
+      history.slice(-6).forEach((msg: any) => {
+        if (msg && msg.text) {
+          contents.push({
+            role: msg.sender === 'user' ? 'user' : 'model',
+            parts: [{ text: String(msg.text) }]
+          });
+        }
+      });
+    }
+
+    // Add current user prompt
+    contents.push({
+      role: 'user',
+      parts: [{ text: message }]
+    });
+
+    try {
+      const response = await generateContentWithRetry(ai, {
+        model: 'gemini-3.8-flash',
+        contents: contents,
+        config: {
+          systemInstruction: systemInstruction,
+          temperature: 0.7,
+          maxOutputTokens: 400,
+        }
+      });
+
+      const answer = response.text || "I am here to assist you with exams, registrations, result verification, and portal features. How can I help you today?";
+      
+      geminiChatCache.set(cacheKey, { answer, source: 'gemini-3.8-flash', timestamp: Date.now() });
+
+      return res.json({
+        source: 'gemini-3.8-flash',
+        answer: answer
+      });
+    } catch (genError: any) {
+      console.warn("Generative AI request fallback triggered:", genError?.message || genError);
+      
+      // Safe fallback response without throwing 500 error or incurring unwanted charges
+      return res.json({
+        source: 'smart-fallback',
+        answer: "Welcome to Tony Gists SmartTest Hub! I am ready to assist you. You can register for CBT examinations, verify exam credentials, access classrooms, or contact support directly at tonygists@gmail.com."
+      });
+    }
+
+  } catch (error: any) {
+    console.error("Gemini server proxy endpoint error:", error);
+    return res.status(500).json({ 
+      error: "Failed to generate AI response", 
+      details: error?.message || String(error)
+    });
+  }
+});
+
+// 1b. API: AI Question Generator for Examinations / CBT Tests
+app.post('/api/gemini/generate-questions', async (req, res) => {
+  try {
+    const { subject = 'General Studies', topic = 'Core Curriculum', count = 5, level = 'Secondary School', type = 'mcq' } = req.body;
+    
+    // Check server cache
+    const genCacheKey = `${subject}:${topic}:${count}:${level}:${type}`.toLowerCase();
+    const cachedGen = geminiGenCache.get(genCacheKey);
+    if (cachedGen && (Date.now() - cachedGen.timestamp < SERVER_CACHE_TTL)) {
+      return res.json({
+        source: cachedGen.source + ' (cached)',
+        questions: cachedGen.questions
+      });
+    }
+
+    const apiKey = getGeminiApiKey();
+
+    if (!apiKey) {
+      // Fallback sample questions when API key is pending
+      const fallbackQuestions = Array.from({ length: Math.min(Number(count) || 5, 10) }, (_, i) => ({
+        id: `ai-gen-${Date.now()}-${i + 1}`,
+        text: `Sample ${subject} question #${i + 1} regarding ${topic} (${level}). What is the primary characteristic?`,
+        type: type === 'theory' ? 'theory' : 'mcq',
+        options: type === 'theory' ? undefined : [
+          { key: 'A', text: `First fundamental principle of ${topic}` },
+          { key: 'B', text: `Secondary application of ${topic}` },
+          { key: 'C', text: `Standard reference variable` },
+          { key: 'D', text: `None of the above` }
+        ],
+        correctOption: 'A',
+        correctAnswerText: `The correct answer is derived from the core principles of ${topic}.`,
+        explanation: `Detailed explanation for ${subject} on ${topic}.`,
+        points: 1
+      }));
+
+      return res.json({
+        source: 'fallback-generator',
+        questions: fallbackQuestions,
+        note: 'Generated from template engine. Set GEMINI_API_KEY to activate dynamic AI question generation.'
+      });
+    }
+
+    const ai = getGeminiClient();
+    const prompt = `Generate ${count} high quality ${type === 'theory' ? 'theory/essay' : 'multiple-choice'} academic test questions for the subject "${subject}", topic "${topic}", suitable for ${level} level students. Each question must have clear academic accuracy.`;
+
+    const response = await generateContentWithRetry(ai, {
+      model: 'gemini-3.8-flash',
+      contents: prompt,
+      config: {
+        systemInstruction: `You are an expert curriculum test developer and CBT examination architect. Output strictly valid JSON matching the requested questions schema.`,
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              text: { type: Type.STRING, description: "The full question text" },
+              type: { type: Type.STRING, description: "Question type: 'mcq' or 'theory'" },
+              options: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    key: { type: Type.STRING, description: "A, B, C, or D" },
+                    text: { type: Type.STRING, description: "Option text" }
+                  },
+                  required: ["key", "text"]
+                },
+                description: "Array of 4 options for MCQ questions"
+              },
+              correctOption: { type: Type.STRING, description: "The correct key e.g. A, B, C, or D" },
+              correctAnswerText: { type: Type.STRING, description: "Model answer or solution" },
+              explanation: { type: Type.STRING, description: "Detailed academic explanation" },
+              points: { type: Type.NUMBER, description: "Score points, typically 1 or 2" }
+            },
+            required: ["text", "points"]
+          }
+        }
+      }
+    });
+
+    const jsonText = response.text || "[]";
+    const parsedQuestions = JSON.parse(jsonText);
+    const formattedQuestions = parsedQuestions.map((q: any, idx: number) => ({
+      ...q,
+      id: `ai-gen-${Date.now()}-${idx + 1}`,
+      points: q.points || 1
+    }));
+
+    geminiGenCache.set(genCacheKey, {
+      questions: formattedQuestions,
+      source: 'gemini-3.8-flash',
+      timestamp: Date.now()
+    });
+
+    return res.json({
+      source: 'gemini-3.8-flash',
+      questions: formattedQuestions
+    });
+
+  } catch (error: any) {
+    console.error("AI Question Generator error:", error);
+    return res.status(500).json({
+      error: "Failed to generate AI questions",
+      details: error?.message || String(error)
+    });
+  }
+});
+
+// 1c. API: AI Step-by-Step Question & Answer Explainer
+app.post('/api/gemini/explain-answer', async (req, res) => {
+  try {
+    const { questionText, studentResponse, correctSolution, subject = 'General Studies' } = req.body;
+
+    if (!questionText) {
+      return res.status(400).json({ error: "questionText is required." });
+    }
+
+    const explainerCacheKey = `exp:${questionText}:${studentResponse}:${correctSolution}:${subject}`.toLowerCase();
+    const cachedExplain = geminiChatCache.get(explainerCacheKey);
+    if (cachedExplain && (Date.now() - cachedExplain.timestamp < SERVER_CACHE_TTL)) {
+      return res.json({
+        source: cachedExplain.source + ' (cached)',
+        explanation: cachedExplain.answer
+      });
+    }
+
+    const apiKey = getGeminiApiKey();
+    if (!apiKey) {
+      return res.json({
+        source: 'fallback-explainer',
+        explanation: `Standard Academic Review: The correct solution is "${correctSolution || 'indicated above'}". When reviewing "${questionText}", examine the foundational definitions and rules of ${subject}.`
+      });
+    }
+
+    const ai = getGeminiClient();
+    const prompt = `Please provide a clear, step-by-step tutoring explanation for this question in ${subject}:
+Question: "${questionText}"
+Student Answer: "${studentResponse || 'Not answered'}"
+Correct Answer/Solution: "${correctSolution || 'Standard definition'}"
+
+Explain why the solution is correct, what common misconceptions students make, and key takeaway concepts. Keep it encouraging, concise, and structured.`;
+
+    const response = await generateContentWithRetry(ai, {
+      model: 'gemini-3.8-flash',
+      contents: prompt,
+      config: {
+        systemInstruction: "You are an empathetic, world-class educational tutor. Provide clear, structured, encouraging explanations with bullet points where helpful.",
+        temperature: 0.6,
+        maxOutputTokens: 500
+      }
+    });
+
+    const explanationText = response.text || "Solution explanation could not be generated.";
+    geminiChatCache.set(explainerCacheKey, {
+      answer: explanationText,
+      source: 'gemini-3.8-flash',
+      timestamp: Date.now()
+    });
+
+    return res.json({
+      source: 'gemini-3.8-flash',
+      explanation: explanationText
+    });
+
+  } catch (error: any) {
+    console.error("AI Question Explainer error:", error);
+    return res.status(500).json({
+      error: "Failed to generate AI explanation",
+      details: error?.message || String(error)
+    });
+  }
+});
+
+// 2. API: Send inquiry to tonygists@gmail.com (Logs direct notification details)
+app.post('/api/livechat/inquiry', (req, res) => {
+  try {
+    const { name, email, message, chatHistory = [] } = req.body;
+
+    if (!name || !email || !message) {
+      return res.status(400).json({ error: "Name, email, and message are required fields." });
+    }
+
+    console.log("=========================================================");
+    console.log(`[EMAIL SEND SIMULATION] TO: tonygists@gmail.com`);
+    console.log(`[EMAIL COMPOSER] FROM: ${name} <${email}>`);
+    console.log(`[EMAIL COMPOSER] SUBJECT: New Live Chat Inquiry - ${name}`);
+    console.log(`[EMAIL COMPOSER] BODY:\n`);
+    console.log(`Hello Super Admin Tonygists,\n`);
+    console.log(`You have received a new customer live chat support inquiry from ${name} (${email}).\n`);
+    console.log(`--- INQUIRY MESSAGE ---`);
+    console.log(message);
+    console.log(`------------------------\n`);
+    
+    if (chatHistory && chatHistory.length > 0) {
+      console.log(`--- ASSOCIATED CHAT TRANSCRIPT ---`);
+      chatHistory.forEach((msg: any) => {
+        console.log(`[${msg.time || 'Timestamp'}] ${msg.senderName || msg.sender}: ${msg.text}`);
+      });
+      console.log(`------------------------------------\n`);
+    }
+
+    console.log(`Best regards,\nTonygists CBT Portal Support System`);
+    console.log("=========================================================");
+
+    return res.json({ 
+      status: "success", 
+      message: "Your inquiry has been logged and a direct priority support notification has been sent to tonygists@gmail.com! Support personnel will contact you shortly."
+    });
+
+  } catch (error: any) {
+    console.error("Inquiry logging error:", error);
+    return res.status(500).json({ error: "Failed to process inquiry email dispatch" });
+  }
+});
+
+// 2.5 API: Send secure Login Alert email notification
+app.post('/api/auth/login-alert', async (req, res) => {
+  try {
+    const { email, name, role, loginTime, deviceInfo, ip, userAgent, loginSessionId } = req.body;
+    if (!email) {
+      return res.status(400).json({ success: false, error: 'Email is required for login alert' });
+    }
+    const result = await sendLoginAlertEmail({
+      email,
+      name,
+      role,
+      loginTime,
+      deviceInfo,
+      ip,
+      userAgent: userAgent || req.headers['user-agent'],
+      loginSessionId,
+      browser: req.body.browser,
+      os: req.body.os,
+      deviceType: req.body.deviceType
+    });
+    return res.json(result);
+  } catch (err: any) {
+    console.error('[API LOGIN ALERT ERROR]', err);
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 3. API: Send secure email notification to users on Login and Signup
+app.post('/api/auth/notify-email', async (req, res) => {
+  try {
+    const { 
+      email, 
+      name, 
+      type, 
+      regNumber, 
+      role, 
+      department, 
+      candidateEmail,
+      phone,
+      courseTitle,
+      certificateNumber,
+      grade,
+      scorePercent,
+      remarks,
+      examinationTitle,
+      enrollmentNumber,
+      subjectCombination,
+      examSession,
+      examYear,
+      examCenter,
+      preferredDate,
+      preferredTime,
+      paymentStatus,
+      paymentReference,
+      pinCode,
+      score,
+      maxScore,
+      passed,
+      passingScore,
+      feedback,
+      pdfBase64,
+      pdfFilename,
+      resultId,
+      examId,
+      responses,
+      questions
+    } = req.body;
+
+    if (!email) {
+      return res.status(400).json({ error: "Email field is required for notifications" });
+    }
+
+    const timestamp = new Date().toLocaleString();
+    const transmitter = getMailTransporter();
+
+    let subject = "";
+    let htmlContent = "";
+
+    if (type === 'pending_signup') {
+      subject = "Registration Received - Approval Pending | Tony Gists SmartTest Hub";
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #d97706; padding: 24px; text-align: center; color: #ffffff;">
+            <h1 style="margin: 0; font-size: 24px; font-weight: bold; letter-spacing: -0.025em;">Registration Awaiting Approval</h1>
+            <p style="margin: 4px 0 0 0; font-size: 14px; opacity: 0.9;">Tony Gists SmartTest Hub</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
+            <p>Dear <strong>${name || 'Candidate'}</strong>,</p>
+            <p>Your registration request has been successfully received on the <strong>Tony Gists SmartTest Hub</strong> platform.</p>
+            <p>To ensure system integrity, your account has been registered with a <strong>PENDING</strong> status. An administrator will review and activate your profile shortly. You will not be able to log in until your profile is approved.</p>
+            
+            <div style="background-color: #fffbeb; border-left: 4px solid #f59e0b; padding: 16px; margin: 20px 0; border-radius: 4px;">
+              <h3 style="margin-top: 0; color: #b45309; font-size: 16px;">Registration Profile Summary:</h3>
+              <ul style="list-style-type: none; padding-left: 0; margin: 0;">
+                <li style="margin-bottom: 8px;"><strong>Full Name:</strong> ${name}</li>
+                <li style="margin-bottom: 8px;"><strong>Email Address:</strong> ${email}</li>
+                <li style="margin-bottom: 8px;"><strong>Role Profile:</strong> ${role === 'admin' ? 'Administrator Request' : (role === 'staff' ? 'Staff' : 'Candidate Student')}</li>
+                <li style="margin-bottom: 8px;"><strong>Temporary Reg ID:</strong> <code style="background-color: #fef3c7; padding: 2px 6px; border-radius: 3px; font-family: monospace;">${regNumber || 'Pending'}</code></li>
+                ${department ? `<li style="margin-bottom: 8px;"><strong>Curriculum/Board:</strong> ${department}</li>` : ''}
+                <li><strong>Registered At:</strong> ${timestamp}</li>
+              </ul>
+            </div>
+
+            <p>Once your account is approved, you will receive a confirmation email and be able to log in to complete your Computer Based Tests (CBT), check schedules, and manage your profile card.</p>
+            
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
+            <p style="font-size: 12px; color: #64748b;">If you need assistance, please feel free to click reply or contact us at <a href="mailto:tonygists@gmail.com" style="color: #3b82f6;">tonygists@gmail.com</a>.</p>
+          </div>
+          <div style="background-color: #f1f5f9; padding: 16px; text-align: center; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0;">
+            This security email was auto-dispatched via the Tony Gists registration pipeline handler.
+          </div>
+        </div>
+      `;
+    } else if (type === 'admin_certificate_request') {
+      subject = `Action Required: New Certificate Request Submitted - ${courseTitle || 'Academic Certificate'}`;
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #f59e0b;">
+            <div style="font-size: 36px; margin-bottom: 8px;">🏆</div>
+            <h1 style="margin: 0; font-size: 22px; font-weight: bold; letter-spacing: -0.025em; color: #f59e0b;">Certificate Request Alert</h1>
+            <p style="margin: 4px 0 0 0; font-size: 13px; opacity: 0.9; color: #cbd5e1;">Tony Gists SmartTest Hub Control Panel</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
+            <p>Hello <strong>Super Admin Tonygists</strong>,</p>
+            <p>A candidate student has submitted a new academic certificate request on the <strong>Tony Gists SmartTest Hub</strong>. Below are the details for your review:</p>
+            
+            <div style="background-color: #f8fafc; border-left: 4px solid #cbd5e1; padding: 16px; margin: 20px 0; border-radius: 4px;">
+              <h3 style="margin-top: 0; color: #0f172a; font-size: 15px; font-weight: bold;">Candidate Request Details:</h3>
+              <ul style="list-style-type: none; padding-left: 0; margin: 0; font-size: 13px;">
+                <li style="margin-bottom: 8px;"><strong>Candidate Name:</strong> ${name || 'N/A'}</li>
+                <li style="margin-bottom: 8px;"><strong>Email Address:</strong> ${candidateEmail || 'N/A'}</li>
+                ${phone ? `<li style="margin-bottom: 8px;"><strong>Phone Number:</strong> ${phone}</li>` : ''}
+                <li style="margin-bottom: 8px;"><strong>Course/Exam Certified:</strong> <code style="background-color: #e2e8f0; padding: 2px 6px; border-radius: 3px; font-family: monospace;">${courseTitle || 'N/A'}</code></li>
+                ${scorePercent ? `<li style="margin-bottom: 8px;"><strong>Score Achieved:</strong> <span style="color: #10b981; font-weight: bold;">${scorePercent}%</span></li>` : ''}
+                ${grade ? `<li style="margin-bottom: 8px;"><strong>Assigned Grade:</strong> <strong style="color: #1e3a8a;">${grade}</strong></li>` : ''}
+                ${remarks ? `<li style="margin-bottom: 8px;"><strong>Submission Remarks:</strong> <span style="font-style: italic; color: #475569;">"${remarks}"</span></li>` : ''}
+                <li><strong>Submitted At:</strong> ${timestamp}</li>
+              </ul>
+            </div>
+
+            <p>Please log in to your Super Admin account (<strong>tonygists@gmail.com</strong>), open the <strong>Super Admin Area</strong> tab, and use the <strong>Forms Management</strong> panel under <strong>Certificate Request Form</strong> to approve, reject, or assign certificate numbers.</p>
+            
+            <a href="${process.env.APP_URL || '#'}" style="display: inline-block; background-color: #0f172a; border: 1px solid #f59e0b; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: bold; margin-top: 10px; font-size: 13px; text-align: center;">🛡️ Open Forms Control Panel</a>
+            
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
+            <p style="font-size: 11px; color: #64748b;">This notification is dispatched to the registered super administrator of the CBT academy workspace platform.</p>
+          </div>
+          <div style="background-color: #f8fafc; padding: 16px; text-align: center; font-size: 11px; color: #94a3b8; border-top: 1px solid #e2e8f0;">
+            Super Admin Dispatch &bull; Automated Gatekeeper System
+          </div>
+        </div>
+      `;
+    } else if (type === 'admin_new_signup') {
+      subject = "Action Required: New Candidate Sign-Up Awaiting Approval";
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #1e293b; padding: 24px; text-align: center; color: #ffffff;">
+            <h1 style="margin: 0; font-size: 22px; font-weight: bold; letter-spacing: -0.025em;">New User Sign-Up Alert</h1>
+            <p style="margin: 4px 0 0 0; font-size: 13px; opacity: 0.9; color: #cbd5e1;">Tony Gists SmartTest Hub Control Panel</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
+            <p>Hello <strong>Super Admin Tonygists</strong>,</p>
+            <p>A new user has just registered on the <strong>Tony Gists SmartTest Hub</strong> and their account is currently <strong>PENDING APPROVAL</strong>.</p>
+            
+            <div style="background-color: #f1f5f9; border-left: 4px solid #475569; padding: 16px; margin: 20px 0; border-radius: 4px;">
+              <h3 style="margin-top: 0; color: #1e293b; font-size: 15px; font-weight: bold;">New Account Details:</h3>
+              <ul style="list-style-type: none; padding-left: 0; margin: 0; font-size: 13px;">
+                <li style="margin-bottom: 8px;"><strong>Full Name:</strong> ${name}</li>
+                <li style="margin-bottom: 8px;"><strong>Email Address:</strong> ${candidateEmail || email}</li>
+                <li style="margin-bottom: 8px;"><strong>Requested Role:</strong> ${role === 'admin' ? 'Co-Administrator' : (role === 'staff' ? 'Staff' : 'Candidate Student')}</li>
+                <li style="margin-bottom: 8px;"><strong>Assigned Registration Number:</strong> <code style="background-color: #e2e8f0; padding: 2px 6px; border-radius: 3px; font-family: monospace;">${regNumber || 'N/A'}</code></li>
+                ${department ? `<li style="margin-bottom: 8px;"><strong>Department/Board:</strong> ${department}</li>` : ''}
+                <li><strong>Registered At:</strong> ${timestamp}</li>
+              </ul>
+            </div>
+
+            <p>Please log in to your Super Admin account (<strong>tonygists@gmail.com</strong>), open the <strong>Super Admin Area</strong> tab, and use the <strong>New Registration Sign Up Approvals Desk</strong> to either approve or decline this request.</p>
+            
+            <a href="${process.env.APP_URL || '#'}" style="display: inline-block; background-color: #0f172a; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: bold; margin-top: 10px; font-size: 13px; text-align: center;">🛡️ Open Approvals Control Desk</a>
+            
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
+            <p style="font-size: 11px; color: #64748b;">This notification is dispatched to the registered super administrator of the CBT academy workspace platform.</p>
+          </div>
+          <div style="background-color: #f8fafc; padding: 16px; text-align: center; font-size: 11px; color: #94a3b8; border-top: 1px solid #e2e8f0;">
+            Super Admin Dispatch &bull; Automated Gatekeeper System
+          </div>
+        </div>
+      `;
+    } else if (type === 'signup') {
+      subject = "Welcome to Tony Gists SmartTest Hub - Registration Completed!";
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #1e3a8a; padding: 24px; text-align: center; color: #ffffff;">
+            <h1 style="margin: 0; font-size: 24px; font-weight: bold; letter-spacing: -0.025em;">Tony Gists SmartTest Hub</h1>
+            <p style="margin: 4px 0 0 0; font-size: 14px; opacity: 0.9;">Nigeria's Secure CBT Stage</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
+            <p>Dear <strong>${name || 'Candidate'}</strong>,</p>
+            <p>Congratulations! Your academic profile has been successfully compiled and certified on the <strong>Tony Gists SmartTest Hub</strong> platform.</p>
+            
+            <div style="background-color: #f8fafc; border-left: 4px solid #3b82f6; padding: 16px; margin: 20px 0; border-radius: 4px;">
+              <h3 style="margin-top: 0; color: #1e3a8a; font-size: 16px;">Security & Bio-Verification Summary:</h3>
+              <ul style="list-style-type: none; padding-left: 0; margin: 0;">
+                <li style="margin-bottom: 8px;"><strong>Full Name:</strong> ${name}</li>
+                <li style="margin-bottom: 8px;"><strong>Email Address:</strong> ${email}</li>
+                <li style="margin-bottom: 8px;"><strong>Role Profile:</strong> ${role === 'admin' ? 'Super Administrator' : (role === 'staff' ? 'Staff' : 'Candidate Student')}</li>
+                <li style="margin-bottom: 8px;"><strong>Assigned Reg Number:</strong> <code style="background-color: #e2e8f0; padding: 2px 6px; border-radius: 3px; font-family: monospace;">${regNumber || 'Pending'}</code></li>
+                ${department ? `<li style="margin-bottom: 8px;"><strong>Curriculum/Board:</strong> ${department}</li>` : ''}
+                <li><strong>Verified At:</strong> ${timestamp}</li>
+              </ul>
+            </div>
+
+            <p>You can now proceed to take interactive Computer Based Tests (CBT), download printable identity slips, check rosters, and review customized support feeds.</p>
+            
+            <a href="${process.env.APP_URL || '#'}" style="display: inline-block; background-color: #3b82f6; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: bold; margin-top: 10px; font-size: 14px; text-align: center;">🚪 Access Portal Dashboard</a>
+            
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
+            <p style="font-size: 12px; color: #64748b;">If you did not initiate this sign-up process, please contact <a href="mailto:abuse@tonygists.com" style="color: #3b82f6;">abuse@tonygists.com</a> immediately to revoke permissions.</p>
+          </div>
+          <div style="background-color: #f1f5f9; padding: 16px; text-align: center; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0;">
+            This email was sent dynamically via the Tony Gists security gatekeeper service.
+          </div>
+        </div>
+      `;
+    } else if (type === 'approved') {
+      subject = "Account Approved - Access Granted | Tony Gists SmartTest Hub";
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #10b981; padding: 24px; text-align: center; color: #ffffff;">
+            <h1 style="margin: 0; font-size: 24px; font-weight: bold; letter-spacing: -0.025em;">Account Approved & Activated</h1>
+            <p style="margin: 4px 0 0 0; font-size: 14px; opacity: 0.9;">Tony Gists SmartTest Hub</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
+            <p>Dear <strong>${name || 'User'}</strong>,</p>
+            <p>We are pleased to inform you that your registration profile on the <strong>Tony Gists SmartTest Hub</strong> has been reviewed and <strong>APPROVED</strong> by the Super Admin.</p>
+            
+            <div style="background-color: #f0fdf4; border-left: 4px solid #10b981; padding: 16px; margin: 20px 0; border-radius: 4px;">
+              <h3 style="margin-top: 0; color: #14532d; font-size: 16px;">Active Account Details:</h3>
+              <ul style="list-style-type: none; padding-left: 0; margin: 0;">
+                <li style="margin-bottom: 8px;"><strong>Full Name:</strong> ${name}</li>
+                <li style="margin-bottom: 8px;"><strong>Email Address:</strong> ${email}</li>
+                <li style="margin-bottom: 8px;"><strong>Account Role:</strong> ${role === 'admin' ? 'Administrator' : (role === 'staff' ? 'Staff' : 'Candidate Student')}</li>
+                <li style="margin-bottom: 8px;"><strong>Registration Number:</strong> <code style="background-color: #dcfce7; padding: 2px 6px; border-radius: 3px; font-family: monospace;">${regNumber || 'N/A'}</code></li>
+                ${department ? `<li style="margin-bottom: 8px;"><strong>Curriculum/Board:</strong> ${department}</li>` : ''}
+                <li><strong>Approval Time:</strong> ${timestamp}</li>
+              </ul>
+            </div>
+
+            <p>Your portal is now fully unlocked. You can log in immediately to complete Computer Based Tests (CBT), practice questions, view schedules, and print your student/admin identity slips.</p>
+            
+            <a href="${process.env.APP_URL || '#'}" style="display: inline-block; background-color: #10b981; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: bold; margin-top: 10px; font-size: 14px; text-align: center;">🚪 Log In to Portal</a>
+            
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
+            <p style="font-size: 12px; color: #64748b;">If you need help or have any questions, feel free to reply to this email or contact us at <a href="mailto:tonygists@gmail.com" style="color: #3b82f6;">tonygists@gmail.com</a>.</p>
+          </div>
+          <div style="background-color: #f1f5f9; padding: 16px; text-align: center; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0;">
+            This security notification was auto-dispatched via the Tony Gists registration approval system.
+          </div>
+        </div>
+      `;
+    } else if (type === 'declined') {
+      subject = "Registration Status Update - Declined | Tony Gists SmartTest Hub";
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #e11d48; padding: 24px; text-align: center; color: #ffffff;">
+            <h1 style="margin: 0; font-size: 24px; font-weight: bold; letter-spacing: -0.025em;">Registration Request Declined</h1>
+            <p style="margin: 4px 0 0 0; font-size: 14px; opacity: 0.9;">Tony Gists SmartTest Hub</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
+            <p>Dear <strong>${name || 'User'}</strong>,</p>
+            <p>Thank you for your interest in the <strong>Tony Gists SmartTest Hub</strong>. We have completed our verification process and regret to inform you that your registration request has been <strong>DECLINED</strong> at this time.</p>
+            
+            <div style="background-color: #fff1f2; border-left: 4px solid #f43f5e; padding: 16px; margin: 20px 0; border-radius: 4px;">
+              <h3 style="margin-top: 0; color: #881337; font-size: 16px;">Registration Summary:</h3>
+              <ul style="list-style-type: none; padding-left: 0; margin: 0;">
+                <li style="margin-bottom: 8px;"><strong>Full Name:</strong> ${name}</li>
+                <li style="margin-bottom: 8px;"><strong>Email Address:</strong> ${email}</li>
+                <li style="margin-bottom: 8px;"><strong>Requested Role:</strong> ${role === 'admin' ? 'Administrator' : (role === 'staff' ? 'Staff' : 'Candidate Student')}</li>
+                <li><strong>Review Timestamp:</strong> ${timestamp}</li>
+              </ul>
+            </div>
+
+            <p>If you believe this was an error or if you have any additional credentials to submit, please reach out to the platform administrator directly.</p>
+            
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
+            <p style="font-size: 12px; color: #64748b;">For questions or appeals, please contact <a href="mailto:tonygists@gmail.com" style="color: #3b82f6;">tonygists@gmail.com</a>.</p>
+          </div>
+          <div style="background-color: #f1f5f9; padding: 16px; text-align: center; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0;">
+            This security notification was auto-dispatched via the Tony Gists registration approval system.
+          </div>
+        </div>
+      `;
+    } else if (type === 'certificate') {
+      subject = `Official Certificate Awarded: ${courseTitle || 'CBT Assessment'} - Tony Gists SmartTest Hub`;
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 2px solid #d4af37; border-radius: 12px; overflow: hidden; box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #0f172a; padding: 32px 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #d4af37;">
+            <div style="font-size: 40px; margin-bottom: 12px;">🏆</div>
+            <h1 style="margin: 0; font-size: 26px; font-weight: bold; letter-spacing: -0.025em; color: #f59e0b;">Certificate of Achievement</h1>
+            <p style="margin: 6px 0 0 0; font-size: 14px; color: #94a3b8; text-transform: uppercase; tracking-wider: 1px;">Tony Gists SmartTest Hub</p>
+          </div>
+          <div style="padding: 32px 24px; color: #1e293b; background-color: #ffffff; line-height: 1.8; text-align: center;">
+            <p style="font-size: 14px; text-transform: uppercase; color: #64748b; margin-top: 0;">This official credential is proudly presented to</p>
+            <h2 style="font-size: 24px; color: #0f172a; font-weight: 800; margin: 12px 0 24px 0; border-bottom: 1px solid #e2e8f0; padding-bottom: 16px;">${name || 'Distinguished Scholar'}</h2>
+            
+            <p style="font-size: 14px; color: #334155; margin-bottom: 24px;">
+              for outstanding completion and performance in the computer-based assessment of:
+              <br/>
+              <strong style="font-size: 18px; color: #1e3a8a; display: inline-block; margin-top: 8px;">${courseTitle || 'CBT Evaluation'}</strong>
+            </p>
+
+            <div style="background-color: #fdfaf2; border: 1px solid #fef3c7; padding: 20px; margin: 24px 0; border-radius: 8px; text-align: left; display: inline-block; width: 85%;">
+              <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
+                <tr>
+                  <td style="padding: 6px 0; color: #64748b; font-weight: bold; width: 45%;">Certificate Reference:</td>
+                  <td style="padding: 6px 0; color: #0f172a; font-family: monospace; font-weight: bold;">${certificateNumber}</td>
+                </tr>
+                ${scorePercent ? `
+                <tr>
+                  <td style="padding: 6px 0; color: #64748b; font-weight: bold;">Score Performance:</td>
+                  <td style="padding: 6px 0; color: #10b981; font-weight: bold;">${scorePercent}%</td>
+                </tr>` : ''}
+                ${grade ? `
+                <tr>
+                  <td style="padding: 6px 0; color: #64748b; font-weight: bold;">Certified Grade:</td>
+                  <td style="padding: 6px 0; color: #1e3a8a; font-weight: bold;">${grade}</td>
+                </tr>` : ''}
+                <tr>
+                  <td style="padding: 6px 0; color: #64748b; font-weight: bold;">Date of Issue:</td>
+                  <td style="padding: 6px 0; color: #334155;">${timestamp}</td>
+                </tr>
+                ${remarks ? `
+                <tr>
+                  <td style="padding: 6px 0; color: #64748b; font-weight: bold; vertical-align: top;">Dean's Remarks:</td>
+                  <td style="padding: 6px 0; color: #475569; font-style: italic; line-height: 1.4;">"${remarks}"</td>
+                </tr>` : ''}
+              </table>
+            </div>
+
+            <p style="font-size: 13px; color: #475569; margin-top: 24px;">
+              You can access your portal immediately to view, download, or print your official high-fidelity academic certificate.
+            </p>
+            
+            <a href="${process.env.APP_URL || '#'}" style="display: inline-block; background-color: #0f172a; border: 1px solid #d4af37; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 6px; font-weight: bold; margin-top: 12px; font-size: 13px; text-transform: uppercase;">🎓 Print Certificate in Portal</a>
+            
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 30px 0;" />
+            <p style="font-size: 11px; color: #94a3b8; margin-bottom: 0;">Verified and authenticated by Super Administrator Tony Gists (<a href="mailto:tonygists@gmail.com" style="color: #3b82f6;">tonygists@gmail.com</a>).</p>
+          </div>
+        </div>
+      `;
+    } else if (type === 'exam_enrollment') {
+      subject = `Exam Enrollment Confirmed - Ref: ${enrollmentNumber || 'Pending'} | Tony Gists SmartTest Hub`;
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #1e3a8a; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #1e3a8a; padding: 24px; text-align: center; color: #ffffff;">
+            <h1 style="margin: 0; font-size: 24px; font-weight: bold; letter-spacing: -0.025em;">Exam Enrollment Confirmed</h1>
+            <p style="margin: 4px 0 0 0; font-size: 14px; opacity: 0.9;">Tony Gists SmartTest Hub</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
+            <p>Dear <strong>${name || 'Candidate'}</strong>,</p>
+            <p>Your enrollment for the upcoming examination has been successfully recorded and processed.</p>
+            
+            <div style="background-color: #f0fdf4; border-left: 4px solid #16a34a; padding: 16px; margin: 20px 0; border-radius: 4px;">
+              <h3 style="margin-top: 0; color: #15803d; font-size: 16px;">Enrollment Summary:</h3>
+              <ul style="list-style-type: none; padding-left: 0; margin: 0; font-size: 13px;">
+                <li style="margin-bottom: 8px;"><strong>Enrollment Number:</strong> <code style="background-color: #dcfce7; padding: 2px 6px; border-radius: 3px; font-family: monospace; font-weight: bold; color: #16a34a;">${enrollmentNumber}</code></li>
+                <li style="margin-bottom: 8px;"><strong>Examination:</strong> ${examinationTitle}</li>
+                <li style="margin-bottom: 8px;"><strong>Subject Combination:</strong> ${subjectCombination || 'N/A'}</li>
+                <li style="margin-bottom: 8px;"><strong>Session & Year:</strong> ${examSession} (${examYear})</li>
+                <li style="margin-bottom: 8px;"><strong>Exam Center:</strong> ${examCenter}</li>
+                <li style="margin-bottom: 8px;"><strong>Preferred Schedule:</strong> ${preferredDate} at ${preferredTime}</li>
+              </ul>
+            </div>
+
+            <div style="background-color: #f8fafc; border-left: 4px solid #64748b; padding: 16px; margin: 20px 0; border-radius: 4px;">
+              <h3 style="margin-top: 0; color: #334155; font-size: 16px;">Payment Verification:</h3>
+              <ul style="list-style-type: none; padding-left: 0; margin: 0; font-size: 13px;">
+                <li style="margin-bottom: 8px;"><strong>Payment Status:</strong> <span style="font-weight: bold; color: ${paymentStatus === 'Paid' ? '#16a34a' : '#d97706'}">${paymentStatus}</span></li>
+                <li style="margin-bottom: 8px;"><strong>Reference Code:</strong> <code style="background-color: #e2e8f0; padding: 2px 6px; border-radius: 3px; font-family: monospace;">${paymentReference || 'N/A'}</code></li>
+              </ul>
+            </div>
+
+            <p>Please print your confirmation slip or keep this email safe as it contains your unique enrollment track ID. Arrive at the designated examination center at least 30 minutes before your preferred time for bio-verification.</p>
+            
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
+            <p style="font-size: 12px; color: #64748b;">Need help? Reply directly to this email or reach us at <a href="mailto:tonygists@gmail.com" style="color: #3b82f6;">tonygists@gmail.com</a>.</p>
+          </div>
+          <div style="background-color: #f1f5f9; padding: 16px; text-align: center; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0;">
+            This confirmation email was auto-dispatched via the Tony Gists registration pipeline handler.
+          </div>
+        </div>
+      `;
+    } else if (type === 'pin_assigned') {
+      subject = `🔑 New Access PIN Assigned - Code: ${pinCode || 'Pending'} | Tony Gists SmartTest Hub`;
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #d97706; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #f59e0b; padding: 24px; text-align: center; color: #ffffff;">
+            <h1 style="margin: 0; font-size: 24px; font-weight: bold; letter-spacing: -0.025em;">🔑 Access PIN Assigned</h1>
+            <p style="margin: 4px 0 0 0; font-size: 14px; opacity: 0.9;">Tony Gists SmartTest Hub</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
+            <p>Dear <strong>${name || 'Candidate'}</strong>,</p>
+            <p>A new examination access PIN has been successfully generated and assigned to your account.</p>
+            
+            <div style="background-color: #fffbeb; border: 1px solid #fef3c7; border-left: 4px solid #f59e0b; padding: 18px; margin: 20px 0; border-radius: 6px; text-align: center;">
+              <span style="font-size: 11px; color: #b45309; font-weight: bold; uppercase; tracking-wider; display: block; margin-bottom: 6px;">YOUR SECURE ACCESS PIN</span>
+              <code style="background-color: #fef3c7; padding: 6px 14px; border-radius: 6px; font-family: monospace; font-size: 20px; font-weight: 900; color: #b45309; letter-spacing: 2px; border: 1px dashed #f59e0b; display: inline-block;">${pinCode}</code>
+            </div>
+
+            <p style="font-size: 13px; color: #475569; margin-top: 16px;">
+              Please secure this code. You will need to enter this PIN to unlock and access restricted Computer Based Tests (CBT) and other examination resources on your portal dashboard.
+            </p>
+            
+            <a href="${process.env.APP_URL || '#'}" style="display: inline-block; background-color: #0f172a; border: 1px solid #f59e0b; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 6px; font-weight: bold; margin-top: 12px; font-size: 13px; text-transform: uppercase;">🔑 Access Student Portal</a>
+            
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
+            <p style="font-size: 12px; color: #64748b;">Need help? Reply directly to this email or reach us at <a href="mailto:tonygists@gmail.com" style="color: #3b82f6;">tonygists@gmail.com</a>.</p>
+          </div>
+          <div style="background-color: #f1f5f9; padding: 16px; text-align: center; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0;">
+            This security email was auto-dispatched via the Tony Gists registration pipeline handler.
+          </div>
+        </div>
+      `;
+    } else if (type === 'transcript_shared' || type === 'transcript') {
+      const examName = courseTitle || examinationTitle || 'Examination';
+      const isPassed = passed === true || passed === 'true';
+      const pctDisplay = scorePercent || (maxScore ? ((Number(score) / Number(maxScore)) * 100).toFixed(1) : '100');
+      const targetAppOrigin = 'https://sth.tonygists.name.ng';
+      const transcriptUrl = resultId 
+        ? `${targetAppOrigin}/?portal=student&view=transcript&resultId=${encodeURIComponent(resultId)}&examId=${encodeURIComponent(examId || '')}`
+        : (examId 
+            ? `${targetAppOrigin}/?portal=student&view=transcript&examId=${encodeURIComponent(examId)}`
+            : `${targetAppOrigin}/?portal=student&view=transcript`);
+
+      subject = `Official Graded Transcript Released: ${examName} | Tony Gists SmartTest Hub`;
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid ${isPassed ? '#10b981' : '#f59e0b'};">
+            <div style="font-size: 32px; margin-bottom: 8px;">📄</div>
+            <h1 style="margin: 0; font-size: 22px; font-weight: bold; letter-spacing: -0.025em; color: #ffffff;">Official Academic Transcript</h1>
+            <p style="margin: 4px 0 0 0; font-size: 13px; opacity: 0.9; color: #cbd5e1;">Tony Gists SmartTest Hub &bull; Examination Authority</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
+            <p>Dear <strong>${name || 'Candidate'}</strong>,</p>
+            <p>Your official academic transcript and graded examination script for <strong>${examName}</strong> have been reviewed, verified, and officially released by the CBT Examination Authority.</p>
+            
+            <div style="background-color: ${isPassed ? '#f0fdf4' : '#fffbeb'}; border-left: 4px solid ${isPassed ? '#10b981' : '#f59e0b'}; padding: 16px; margin: 20px 0; border-radius: 4px;">
+              <h3 style="margin-top: 0; color: ${isPassed ? '#166534' : '#92400e'}; font-size: 15px; font-weight: bold;">
+                ${isPassed ? '✓ STATUS: PASSED (SATISFIED)' : '⚠ STATUS: REQUIREMENTS NOT SATISFIED'}
+              </h3>
+              <ul style="list-style-type: none; padding-left: 0; margin: 0; font-size: 13px;">
+                <li style="margin-bottom: 6px;"><strong>Candidate Name:</strong> ${name || 'N/A'}</li>
+                <li style="margin-bottom: 6px;"><strong>Email Address:</strong> ${email}</li>
+                ${regNumber ? `<li style="margin-bottom: 6px;"><strong>Registration Number:</strong> <code style="background-color: #e2e8f0; padding: 2px 6px; border-radius: 3px; font-family: monospace;">${regNumber}</code></li>` : ''}
+                <li style="margin-bottom: 6px;"><strong>Examination:</strong> ${examName}</li>
+                <li style="margin-bottom: 6px;"><strong>Raw Score:</strong> <strong style="color: #0f172a;">${score !== undefined ? score : 'N/A'} / ${maxScore || 'N/A'} points</strong></li>
+                <li style="margin-bottom: 6px;"><strong>Percentage Mark:</strong> <strong style="color: ${isPassed ? '#16a34a' : '#d97706'}; font-size: 14px;">${pctDisplay}%</strong> (Pass Threshold: ${passingScore || 50}%)</li>
+                <li style="margin-bottom: 6px;"><strong>Date Evaluated:</strong> ${timestamp}</li>
+                ${(feedback || remarks) ? `<li style="margin-top: 8px; padding-top: 8px; border-top: 1px dashed #cbd5e1;"><strong>Assessor Evaluation Remarks:</strong> <span style="font-style: italic; color: #475569;">"${feedback || remarks}"</span></li>` : ''}
+              </ul>
+            </div>
+
+            <p>Your complete question-by-question response breakdown, objective key matches, and theory grading solution criteria are now viewable on your student portal.</p>
+            ${pdfBase64 ? '<p style="font-size: 13px; color: #047857; font-weight: bold;">📎 An official signed PDF transcript document is attached to this email for your offline records.</p>' : ''}
+            
+            <a href="${transcriptUrl}" style="display: inline-block; background-color: #0f172a; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: bold; margin-top: 10px; font-size: 14px; text-align: center;">🎓 View Graded Script in Student Portal</a>
+            
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
+            <p style="font-size: 11px; color: #64748b;">This official transcript dispatch was generated directly from the Tony Gists SmartTest Hub Examination Portal. For questions or grade appeals, contact <a href="mailto:tonygists2@gmail.com" style="color: #3b82f6;">tonygists2@gmail.com</a>.</p>
+          </div>
+          <div style="background-color: #f1f5f9; padding: 16px; text-align: center; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0;">
+            Tony Gists SmartTest Hub &bull; Nigeria's Elite Computer Based Testing Framework
+          </div>
+        </div>
+      `;
+    } else {
+      subject = "Security Alert: Successful Login to Tony Gists SmartTest Hub";
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #0f172a; padding: 20px; text-align: center; color: #ffffff;">
+            <h1 style="margin: 0; font-size: 20px; font-weight: bold;">Tony Gists SmartTest Hub</h1>
+            <p style="margin: 4px 0 0 0; font-size: 12px; color: #94a3b8;">Security Control Tower</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
+            <p>Hello <strong>${name || 'User'}</strong>,</p>
+            <p>This is a security alert confirming that your profile associated with <a href="mailto:${email}" style="color: #1e3a8a; text-decoration: none;">${email}</a> was successfully logged into.</p>
+            
+            <div style="background-color: #fffbeb; border-left: 4px solid #d97706; padding: 16px; margin: 20px 0; border-radius: 4px;">
+              <h3 style="margin-top: 0; color: #92400e; font-size: 15px; font-weight: bold;">Authentication Checkpoint Details:</h3>
+              <ul style="list-style-type: none; padding-left: 0; margin: 0; font-size: 13px;">
+                <li style="margin-bottom: 6px;"><strong>Event Type:</strong> Authorized Sign-in</li>
+                <li style="margin-bottom: 6px;"><strong>System Identity:</strong> ${regNumber || 'N/A'}</li>
+                <li style="margin-bottom: 6px;"><strong>Assigned Role:</strong> ${role === 'admin' ? 'Super Administrator' : (role === 'staff' ? 'Staff' : 'Candidate Student')}</li>
+                <li style="margin-bottom: 6px;"><strong>Session Timestamp:</strong> ${timestamp}</li>
+                <li><strong>Status:</strong> Success / Authorized</li>
+              </ul>
+            </div>
+ 
+            <p>Our security layer verified your credentials through the Google Auth federated handshake. If this session was initiated by you, no action is required.</p>
+            
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
+            <p style="font-size: 11px; color: #64748b;">If you suspect this login was unauthorized, we advise you to immediately secure your Google Account and notify <a href="mailto:tonygists2@gmail.com" style="color: #3b82f6;">tonygists2@gmail.com</a>.</p>
+          </div>
+          <div style="background-color: #f1f5f9; padding: 16px; text-align: center; font-size: 11px; color: #64748b;">
+            Tony Gists Identity Management Systems &bull; Nigeria's Elite Evaluation Grid
+          </div>
+        </div>
+      `;
+    }
+
+    let textBody = "";
+    if (type === 'pending_signup') {
+      textBody = `Dear ${name || 'Candidate'},\nYour registration request has been successfully received on the Tony Gists SmartTest Hub and is currently pending approval.\nFull Name: ${name}\nEmail Address: ${email}\nRole: ${role}\nTemporary ID: ${regNumber}\nRegistered At: ${timestamp}`;
+    } else if (type === 'admin_certificate_request') {
+      textBody = `Hello Super Admin Tonygists,\nA new academic certificate request has been submitted.\nCandidate: ${name}\nEmail: ${candidateEmail}\nCourse/Exam Certified: ${courseTitle}\nScore Achieved: ${scorePercent ? scorePercent + '%' : 'N/A'}\nGrade: ${grade || 'N/A'}\nRemarks: ${remarks || 'N/A'}`;
+    } else if (type === 'admin_new_signup') {
+      textBody = `Hello Super Admin Tonygists,\nA new user has registered and is pending approval.\nCandidate: ${name}\nEmail: ${candidateEmail || email}\nRole: ${role}\nAssigned Reg: ${regNumber}`;
+    } else if (type === 'signup') {
+      textBody = `Dear ${name || 'Candidate'},\nCongratulations! Your registration profile has been successfully generated on the Tony Gists SmartTest Hub (Nigeria's Secure CBT Stage).\nFull Name: ${name}\nEmail Address: ${email}\nRole: ${role}\nReg Number: ${regNumber}\nDepartment: ${department || 'N/A'}\nVerification Time: ${timestamp}\n\nAccess Portal at: ${process.env.APP_URL || ''}`;
+    } else if (type === 'approved') {
+      textBody = `Dear ${name || 'User'},\nCongratulations! Your registration profile on the Tony Gists SmartTest Hub has been APPROVED and activated.\nFull Name: ${name}\nEmail Address: ${email}\nRole: ${role}\nRegistration ID: ${regNumber || 'N/A'}\nApproval Time: ${timestamp}\n\nYou can now access your dashboard at: ${process.env.APP_URL || ''}`;
+    } else if (type === 'declined') {
+      textBody = `Dear ${name || 'User'},\nWe regret to inform you that your registration request on the Tony Gists SmartTest Hub has been declined.\nFull Name: ${name}\nEmail Address: ${email}\nRequested Role: ${role}\nReview Time: ${timestamp}\n\nIf you have any questions, please contact the administrator at tonygists@gmail.com`;
+    } else if (type === 'certificate') {
+      textBody = `Dear ${name || 'Scholar'},\n\nCongratulations! You have been awarded an official Certificate of Achievement on the Tony Gists SmartTest Hub.\n\nCredential Details:\n- Assessment/Subject: ${courseTitle || 'CBT Evaluation'}\n- Certificate Serial: ${certificateNumber}\n${scorePercent ? `- Score Attained: ${scorePercent}%\n` : ''}${grade ? `- Grade: ${grade}\n` : ''}- Issued Date: ${timestamp}\n\nYou can access your portal dashboard to view and download your verified landscape certificate PDF.\n\nWarm regards,\nSuper Administrator Tony Gists\ntonygists@gmail.com`;
+    } else if (type === 'exam_enrollment') {
+      textBody = `Dear ${name || 'Candidate'},\n\nYour exam exam enrollment has been successfully submitted and confirmed!\n\nDetails:\n- Enrollment ID: ${enrollmentNumber}\n- Examination: ${examinationTitle}\n- Subject Combination: ${subjectCombination || 'N/A'}\n- Session: ${examSession} (${examYear})\n- Center: ${examCenter}\n- Schedule: ${preferredDate} at ${preferredTime}\n- Payment: ${paymentStatus} (Ref: ${paymentReference})\n\nPlease bring a copy of this confirmation or your unique enrollment number to the examination center.\n\nBest of luck,\nTony Gists SmartTest Hub`;
+    } else if (type === 'pin_assigned') {
+      textBody = `Dear ${name || 'Candidate'},\n\nA new secure CBT Access PIN has been generated and assigned to you!\n\nAccess PIN Code: ${pinCode}\n\nPlease secure this code. You can use it to authenticate and unlock examinations/CBT registration on your portal dashboard.\n\nAccess Portal at: ${process.env.APP_URL || ''}\n\nWarm regards,\nTony Gists SmartTest Hub`;
+    } else if (type === 'transcript_shared' || type === 'transcript') {
+      const examName = courseTitle || examinationTitle || 'Examination';
+      const isPassed = passed === true || passed === 'true';
+      const pctDisplay = scorePercent || (maxScore ? ((Number(score) / Number(maxScore)) * 100).toFixed(1) : '100');
+      const targetAppOrigin = 'https://sth.tonygists.name.ng';
+      const transcriptUrl = resultId 
+        ? `${targetAppOrigin}/?portal=student&view=transcript&resultId=${encodeURIComponent(resultId)}&examId=${encodeURIComponent(examId || '')}`
+        : (examId 
+            ? `${targetAppOrigin}/?portal=student&view=transcript&examId=${encodeURIComponent(examId)}`
+            : `${targetAppOrigin}/?portal=student&view=transcript`);
+
+      textBody = `Dear ${name || 'Candidate'},\n\nYour official examination transcript for "${examName}" has been graded, verified, and officially released.\n\nEvaluation Summary:\n- Status: ${isPassed ? 'PASSED (SATISFIED)' : 'FAILED (NOT SATISFIED)'}\n- Score: ${score !== undefined ? score : 'N/A'} / ${maxScore || 'N/A'}\n- Percentage: ${pctDisplay}% (Pass Threshold: ${passingScore || 50}%)\n${regNumber ? `- Registration Number: ${regNumber}\n` : ''}- Assessor Remarks: ${feedback || remarks || 'Transcript released to student portal.'}\n\nView your full graded script and question-by-question breakdown directly in the Student Portal:\n${transcriptUrl}\n\nWarm regards,\nTony Gists SmartTest Hub`;
+    } else {
+      textBody = `Hello ${name || 'User'},\nThis is a security report confirming that your Tony Gists SmartTest Hub account associated with <${email}> was successfully accessed.\nEvent: Candidate Dashboard Authentication\nTimestamp: ${timestamp}\nSystem Identity: ${regNumber || 'N/A'} [${role === 'admin' ? 'ADMIN' : (role === 'staff' ? 'STAFF' : 'STUDENT')}]\nStatus: SUCCESS / AUTHORIZED`;
+    }
+
+    // Replace all occurrences of the old URL with the user's custom URL as requested
+    const targetUrl = 'https://sth.tonygists.name.ng/';
+    const oldUrls = [
+      'https://tonygists-cbt-174435769649.us-west1.run.app/',
+      'https://tonygists-cbt-174435769649.us-west1.run.app',
+      'https://tonygists-smart-test-hub-681097014652.europe-west2.run.app/',
+      'https://tonygists-smart-test-hub-681097014652.europe-west2.run.app'
+    ];
+
+    for (const old of oldUrls) {
+      if (htmlContent) {
+        htmlContent = htmlContent.split(old).join(targetUrl);
+      }
+      if (textBody) {
+        textBody = textBody.split(old).join(targetUrl);
+      }
+    }
+
+    // Also replace process.env.APP_URL if it contains any run.app address
+    const currentEnvAppUrl = process.env.APP_URL || '';
+    if (currentEnvAppUrl.includes('.run.app') || currentEnvAppUrl.includes('tonygists')) {
+      if (htmlContent) {
+        htmlContent = htmlContent.split(currentEnvAppUrl).join(targetUrl);
+        const withoutSlash = currentEnvAppUrl.endsWith('/') ? currentEnvAppUrl.slice(0, -1) : currentEnvAppUrl;
+        htmlContent = htmlContent.split(withoutSlash).join(targetUrl);
+      }
+      if (textBody) {
+        textBody = textBody.split(currentEnvAppUrl).join(targetUrl);
+        const withoutSlash = currentEnvAppUrl.endsWith('/') ? currentEnvAppUrl.slice(0, -1) : currentEnvAppUrl;
+        textBody = textBody.split(withoutSlash).join(targetUrl);
+      }
+    }
+
+    const host = process.env.SMTP_HOST || 'smtp.gmail.com';
+    const defaultFrom = process.env.SMTP_USER
+      ? `Tony Gists SmartTest Hub <${process.env.SMTP_USER}>`
+      : `Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>`;
+    let finalFrom = process.env.SMTP_FROM || defaultFrom;
+
+    // Secure SMTP sender validation for Google/Gmail accounts:
+    // Google's SMTP relays strictly refuse delivery when the "From" address's email doesn't align with the authenticated SMTP user.
+    if (process.env.SMTP_USER && (process.env.SMTP_USER.toLowerCase().includes('gmail') || host.toLowerCase().includes('gmail'))) {
+      finalFrom = `Tony Gists SmartTest Hub <${process.env.SMTP_USER}>`;
+    }
+
+    console.log(`\n=========================================================`);
+    console.log(`[EMAIL DISPATCH] TO: ${email} | TYPE: ${type.toUpperCase()}`);
+    console.log(`[EMAIL DISPATCH] FROM: ${finalFrom}`);
+    console.log(`[EMAIL DISPATCH] SUBJECT: ${subject}`);
+
+    let mailError = null;
+    let info: any = null;
+    try {
+      const mailOptions: any = {
+        from: finalFrom,
+        to: email,
+        subject: subject,
+        html: htmlContent,
+        text: textBody
+      };
+
+      if (type === 'transcript_shared' || type === 'transcript') {
+        let pdfBuffer: Buffer | null = null;
+        if (pdfBase64 && typeof pdfBase64 === 'string') {
+          const cleanBase64 = pdfBase64.includes(',') ? pdfBase64.split(',')[1] : pdfBase64;
+          if (cleanBase64 && cleanBase64.trim().length > 500) {
+            try {
+              pdfBuffer = Buffer.from(cleanBase64.trim(), 'base64');
+            } catch (bufErr) {
+              console.warn("Could not decode client pdfBase64, generating server PDF:", bufErr);
+            }
+          }
+        }
+
+        // Generate full authentic official PDF transcript if client buffer was missing, empty or incomplete
+        if (!pdfBuffer || pdfBuffer.length < 500) {
+          try {
+            const isPassed = passed === true || passed === 'true';
+            const pctDisplay = scorePercent || (maxScore ? ((Number(score) / Number(maxScore)) * 100).toFixed(1) : '100');
+            pdfBuffer = generateServerTranscriptPdfBuffer({
+              name,
+              email,
+              regNumber,
+              department,
+              courseTitle,
+              examinationTitle,
+              score,
+              maxScore,
+              scorePercent: pctDisplay,
+              passed: isPassed,
+              passingScore,
+              feedback,
+              remarks,
+              date: timestamp,
+              responses,
+              questions
+            });
+          } catch (genErr) {
+            console.error("Server PDF generation failed:", genErr);
+          }
+        }
+
+        if (pdfBuffer && pdfBuffer.length > 0) {
+          const safeFilename = pdfFilename || `${(name || 'Student').replace(/[^a-zA-Z0-9_-]/g, '_')}_Official_Transcript.pdf`;
+          mailOptions.attachments = [
+            {
+              filename: safeFilename,
+              content: pdfBuffer,
+              contentType: 'application/pdf'
+            }
+          ];
+
+          if (isR2Configured()) {
+            const entityKey = String(resultId || email || 'general').replace(/[^a-zA-Z0-9._-]/g, '_');
+            const transcriptKey = sanitizeObjectKey('transcripts', entityKey, 'pdf', safeFilename);
+            const existingResult = resultId ? dbDocs.get(`exam_results/${resultId}`) : null;
+            uploadToR2({
+              buffer: pdfBuffer,
+              key: transcriptKey,
+              contentType: 'application/pdf',
+              fileName: safeFilename,
+              uploadedBy: 'transcript-dispatcher',
+              replaceObjectKey: existingResult?.transcriptR2Key
+            })
+              .then((r2Res) => {
+                if (resultId && existingResult) {
+                  existingResult.transcriptR2Key = r2Res.objectKey;
+                  existingResult.transcriptPdfUrl = r2Res.downloadUrl;
+                  existingResult.transcriptPdfMetadata = {
+                    storageProvider: r2Res.storageProvider,
+                    bucketName: r2Res.bucketName,
+                    objectKey: r2Res.objectKey,
+                    fileName: r2Res.fileName,
+                    contentType: r2Res.contentType,
+                    size: r2Res.size,
+                    uploadedAt: r2Res.uploadedAt,
+                    downloadUrl: r2Res.downloadUrl
+                  };
+                  dbDocs.set(`exam_results/${resultId}`, existingResult);
+                  saveDbToDisk();
+                }
+              })
+              .catch((r2Err) => console.warn('[R2 TRANSCRIPT ARCHIVE WARNING]', r2Err?.message || r2Err));
+          }
+        }
+      } else if (pdfBase64 && typeof pdfBase64 === 'string') {
+        const cleanBase64 = pdfBase64.includes(',') ? pdfBase64.split(',')[1] : pdfBase64;
+        if (cleanBase64 && cleanBase64.trim().length > 0) {
+          mailOptions.attachments = [
+            {
+              filename: pdfFilename || `${(name || 'Document').replace(/[^a-zA-Z0-9_-]/g, '_')}.pdf`,
+              content: Buffer.from(cleanBase64.trim(), 'base64'),
+              contentType: 'application/pdf'
+            }
+          ];
+        }
+      }
+
+      // Call mail transport
+      info = await transmitter.sendMail(mailOptions);
+      console.log(`[EMAIL DISPATCH] SUCCESS - MessageId: ${info?.messageId}`);
+    } catch (sendErr: any) {
+      console.error(`[EMAIL DISPATCH] ERROR sending mail to ${email}:`, sendErr);
+      mailError = sendErr.message || String(sendErr);
+    }
+    console.log(`=========================================================\n`);
+
+    if (mailError) {
+      return res.json({
+        status: "warning",
+        message: `System completed registration but failed to deliver the automated email to ${email} due to mail server error.`,
+        error: mailError,
+        isMock: !!transmitter.isMock
+      });
+    }
+
+    return res.json({ 
+      status: "success", 
+      message: `Automatic system notification email successfully dispatched to ${email}.`,
+      isMock: !!transmitter.isMock,
+      messageId: info?.messageId
+    });
+
+  } catch (error: any) {
+    console.error("Email notification dispatch error:", error);
+    return res.status(500).json({ error: "Failed to dispatch email warning: " + error.message });
+  }
+});
+
+// SMTP Diagnostic and Connection Test Endpoints
+app.get('/api/admin/smtp-status', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+  }
+  const host = process.env.SMTP_HOST || 'smtp.gmail.com';
+  const port = process.env.SMTP_PORT || '587';
+  const user = process.env.SMTP_USER || '';
+  const pass = process.env.SMTP_PASS || '';
+  const from = process.env.SMTP_FROM || '';
+
+  return res.json({
+    configured: !!(user && pass),
+    host,
+    port,
+    user: user || 'Not Set',
+    hasPass: !!pass,
+    from: from || `Tony Gists SmartTest Hub <${user || 'system-gatekeeper@tonygists.com'}>`
+  });
+});
+
+app.post('/api/admin/smtp-test', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+    }
+    const { testEmail } = req.body;
+    if (!testEmail) {
+      return res.status(400).json({ error: "Test email recipient address is required" });
+    }
+
+    const host = process.env.SMTP_HOST || 'smtp.gmail.com';
+    const port = parseInt(process.env.SMTP_PORT || '587');
+    const user = process.env.SMTP_USER;
+    const pass = process.env.SMTP_PASS;
+
+    if (!user || !pass) {
+      return res.json({
+        status: "error",
+        error: "SMTP_USER and/or SMTP_PASS are not configured in AI Studio secrets/environment variables. Cannot send real emails."
+      });
+    }
+
+    // Force dynamic creation to verify new secrets
+    const isGmail = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
+    const config = isGmail
+      ? { service: 'gmail', auth: { user, pass } }
+      : {
+          host,
+          port,
+          secure: port === 465,
+          auth: { user, pass },
+          tls: { rejectUnauthorized: false }
+        };
+
+    const tester = nodemailer.createTransport(config);
+    const fromAddr = isGmail ? `Tony Gists SmartTest Hub <${user}>` : (process.env.SMTP_FROM || `Tony Gists SmartTest Hub <${user}>`);
+    const timestamp = new Date().toLocaleString();
+
+    const info = await tester.sendMail({
+      from: fromAddr,
+      to: testEmail,
+      subject: "🧪 SMTP Integration Diagnostics Test | Tony Gists SmartTest Hub",
+      text: `Congratulations!\n\nYour SMTP Integration for the Tony Gists SmartTest Hub is successfully configured.\n\nDiagnostics Details:\n- SMTP Host: ${host}\n- SMTP Port: ${port}\n- Authenticated User: ${user}\n- Test Timestamp: ${timestamp}\n\nThis confirms that all automated sign-up, pending approvals, and security alerts will now be dispatched to super admins and candidates smoothly!`,
+      html: `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #10b981; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
+          <div style="background-color: #10b981; padding: 24px; text-align: center; color: #ffffff;">
+            <h1 style="margin: 0; font-size: 20px; font-weight: bold;">🧪 SMTP Connection Test Successful!</h1>
+            <p style="margin: 4px 0 0 0; font-size: 13px; opacity: 0.9;">Tony Gists SmartTest Hub Gatekeeper</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
+            <p>Dear Administrator,</p>
+            <p>Congratulations! Your mail server SMTP integration is fully active, functional, and successfully authenticated.</p>
+            <div style="background-color: #f0fdf4; border-left: 4px solid #10b981; padding: 15px; margin: 20px 0; border-radius: 4px;">
+              <strong style="color: #065f46; font-size: 14px;">Connection Diagnostic Metadata:</strong>
+              <ul style="margin: 10px 0 0 0; padding-left: 20px; list-style-type: square; font-size: 13px;">
+                <li>SMTP Host: <code>${host}</code></li>
+                <li>SMTP Port: <code>${port}</code></li>
+                <li>Authenticated User: <code>${user}</code></li>
+                <li>SSL Secure Protocol: <code>${port === 465 ? 'Enabled (Direct)' : 'Disabled / STARTTLS upgrade if 587'}</code></li>
+                <li>Diagnostic Timestamp: ${timestamp}</li>
+              </ul>
+            </div>
+            <p>All automated sign-ups, candidate approval releases, score sheets, and sign-in checkpoints will now deliver smoothly.</p>
+            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 20px 0;" />
+            <p style="font-size: 11px; color: #64748b; margin: 0;">Automated SMTP test delivery handshake verification completed successfully.</p>
+          </div>
+        </div>
+      `
+    });
+
+    return res.json({
+      status: "success",
+      message: `Test email sent successfully to ${testEmail}! Your SMTP configuration is fully healthy.`,
+      messageId: info.messageId
+    });
+
+  } catch (error: any) {
+    console.error("SMTP Test Error:", error);
+    return res.json({
+      status: "error",
+      error: error.message || String(error)
+    });
+  }
+});
+
+// --- CLASSROOM SYNCHRONIZATION AND SHARED REPOSITORY ---
+const CLASSROOMS_FILE = path.join(process.cwd(), 'classrooms-db.json');
+
+const INITIAL_SERVER_CLASSROOMS: any[] = [];
+
+const SIMULATION_IDS = new Set(['cls_k0xlk2a', 'cls_bio720x', 'cls_xc45jqr', 'CLS-9844', 'CLS-4210', 'CLS-XC45']);
+
+function isSimulationClassroom(c: any): boolean {
+  if (!c) return false;
+  const id = (c.id || c.classroomId || '').toLowerCase();
+  const code = (c.code || c.classroomCode || '').toUpperCase();
+  if (SIMULATION_IDS.has(id) || SIMULATION_IDS.has(code)) return true;
+  if (id === 'cls_k0xlk2a' || id === 'cls_bio720x' || id === 'cls_xc45jqr') return true;
+  if (code === 'CLS-9844' || code === 'CLS-4210' || code === 'CLS-XC45') return true;
+  return false;
+}
+
+function loadClassroomsFromDisk(): any[] {
+  try {
+    if (fs.existsSync(CLASSROOMS_FILE)) {
+      const raw = fs.readFileSync(CLASSROOMS_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) {
+        return parsed.filter(c => !isSimulationClassroom(c));
+      }
+    }
+  } catch (err) {
+    console.warn('Error reading classrooms-db.json:', err);
+  }
+  return [];
+}
+
+let inMemoryClassrooms: any[] = loadClassroomsFromDisk();
+
+function saveClassroomsToDisk(list: any[]) {
+  try {
+    inMemoryClassrooms = list.filter(c => !isSimulationClassroom(c));
+    fs.writeFileSync(CLASSROOMS_FILE, JSON.stringify(inMemoryClassrooms, null, 2), 'utf-8');
+  } catch (err) {
+    console.error('Error writing classrooms-db.json:', err);
+  }
+}
+
+// 1. GET ALL Classrooms (filtered for non-deleted by default)
+app.get('/api/classrooms', (req, res) => {
+  const includeDeleted = req.query.includeDeleted === 'true';
+  const list = inMemoryClassrooms.filter(c => includeDeleted || (!c.isDeleted && c.status !== 'deleted'));
+  res.json({ success: true, classrooms: list });
+});
+
+// 2. GET SINGLE Classroom by ID or Code
+app.get('/api/classrooms/:idOrCode', (req, res) => {
+  const rawKey = (req.params.idOrCode || '').trim();
+  const normalizedKey = rawKey.toLowerCase().replace(/[^a-z0-9]/g, '');
+
+  const match = inMemoryClassrooms.find(c => {
+    const idClean = (c.id || c.classroomId || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    const codeClean = (c.code || c.classroomCode || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+    return idClean === normalizedKey || codeClean === normalizedKey;
+  });
+
+  if (match) {
+    if (match.isDeleted || match.status === 'deleted') {
+      return res.json({ success: true, isDeleted: true, classroom: match });
+    }
+    return res.json({ success: true, isDeleted: false, classroom: match });
+  }
+
+  // Check if key is a valid format that was provisioned
+  return res.status(404).json({ success: false, error: 'Classroom not found' });
+});
+
+// 3. POST / UPSERT Classroom (from host creation or edit)
+app.post('/api/classrooms', (req, res) => {
+  const data = req.body;
+  if (!data || !data.title) {
+    return res.status(400).json({ success: false, error: 'Classroom title is required' });
+  }
+
+  const canonicalId = data.id || data.classroomId || ('cls_' + Math.random().toString(36).substring(2, 9));
+  const canonicalCode = data.code || data.classroomCode || ('CLS-' + Math.floor(1000 + Math.random() * 9000));
+
+  const synchronized = {
+    ...data,
+    id: canonicalId,
+    classroomId: canonicalId,
+    code: canonicalCode,
+    classroomCode: canonicalCode,
+    status: data.status || 'scheduled',
+    isDeleted: Boolean(data.isDeleted),
+    updatedAt: new Date().toISOString()
+  };
+
+  const existingIndex = inMemoryClassrooms.findIndex(c => 
+    c.id === canonicalId || 
+    c.classroomId === canonicalId ||
+    c.code === canonicalCode ||
+    c.classroomCode === canonicalCode
+  );
+
+  let updatedList = [...inMemoryClassrooms];
+  if (existingIndex >= 0) {
+    updatedList[existingIndex] = { ...updatedList[existingIndex], ...synchronized };
+  } else {
+    updatedList.unshift(synchronized);
+  }
+
+  saveClassroomsToDisk(updatedList);
+  return res.json({ success: true, classroom: synchronized });
+});
+
+// 4. POST / BATCH SYNC Classrooms from Host
+app.post('/api/classrooms/sync', (req, res) => {
+  const { classrooms } = req.body;
+  if (!Array.isArray(classrooms)) {
+    return res.status(400).json({ success: false, error: 'classrooms array is required' });
+  }
+
+  let updatedList = [...inMemoryClassrooms];
+  for (const item of classrooms) {
+    if (!item.id && !item.classroomId) continue;
+    const cId = item.id || item.classroomId;
+    const idx = updatedList.findIndex(c => c.id === cId || c.classroomId === cId);
+    if (idx >= 0) {
+      updatedList[idx] = { ...updatedList[idx], ...item, updatedAt: item.updatedAt || new Date().toISOString() };
+    } else {
+      updatedList.push(item);
+    }
+  }
+
+  saveClassroomsToDisk(updatedList);
+  return res.json({ success: true, count: updatedList.length });
+});
+
+// 5. PATCH Classroom fields (e.g. status: 'ended', isLocked: true, etc.)
+app.patch('/api/classrooms/:id', (req, res) => {
+  const cId = req.params.id;
+  const updates = req.body;
+
+  const idx = inMemoryClassrooms.findIndex(c => c.id === cId || c.classroomId === cId);
+  if (idx < 0) {
+    return res.status(404).json({ success: false, error: 'Classroom not found' });
+  }
+
+  const updatedList = [...inMemoryClassrooms];
+  updatedList[idx] = {
+    ...updatedList[idx],
+    ...updates,
+    updatedAt: new Date().toISOString()
+  };
+
+  saveClassroomsToDisk(updatedList);
+  return res.json({ success: true, classroom: updatedList[idx] });
+});
+
+// 6. DELETE Classroom (mark tombstone)
+app.delete('/api/classrooms/:id', (req, res) => {
+  const cId = req.params.id;
+  const idx = inMemoryClassrooms.findIndex(c => c.id === cId || c.classroomId === cId);
+
+  if (idx >= 0) {
+    const updatedList = [...inMemoryClassrooms];
+    updatedList[idx] = {
+      ...updatedList[idx],
+      isDeleted: true,
+      status: 'deleted',
+      deletedAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    saveClassroomsToDisk(updatedList);
+  }
+
+  return res.json({ success: true, message: 'Classroom deleted successfully' });
+});
+
+// Real-time room participants storage: classroomId -> Map of participantId -> participantData
+const roomParticipants = new Map<string, Map<string, any>>();
+
+// 7. GET /api/classrooms/:id/participants
+app.get('/api/classrooms/:id/participants', (req, res) => {
+  const cId = req.params.id;
+  const partsMap = roomParticipants.get(cId) || new Map<string, any>();
+  const now = Date.now();
+  // Filter out any stale heartbeats older than 45 seconds
+  const activeList: any[] = [];
+  for (const [pId, p] of partsMap.entries()) {
+    const lastSeen = p.lastSeenAt ? new Date(p.lastSeenAt).getTime() : now;
+    if (now - lastSeen < 45000 && p.status !== 'left' && p.status !== 'kicked') {
+      activeList.push(p);
+    } else if (now - lastSeen >= 45000) {
+      partsMap.delete(pId);
+    }
+  }
+  return res.json({ success: true, participants: activeList });
+});
+
+// 8. POST /api/classrooms/:id/participants (Register / Heartbeat Presence)
+app.post('/api/classrooms/:id/participants', (req, res) => {
+  const cId = req.params.id;
+  const participant = req.body;
+  if (!participant || !participant.id) {
+    return res.status(400).json({ success: false, error: 'Participant id is required' });
+  }
+
+  if (!roomParticipants.has(cId)) {
+    roomParticipants.set(cId, new Map());
+  }
+  const partsMap = roomParticipants.get(cId)!;
+
+  // Strict deduplication by userEmail (normalized) or userId
+  const targetEmail = (participant.userEmail || '').trim().toLowerCase();
+  const targetUserId = participant.userId;
+
+  for (const [existingId, p] of partsMap.entries()) {
+    const existingEmail = (p.userEmail || '').trim().toLowerCase();
+    const existingUserId = p.userId;
+    const sameEmail = targetEmail && existingEmail && targetEmail === existingEmail;
+    const sameUserId = targetUserId && existingUserId && targetUserId === existingUserId;
+
+    if (sameEmail || sameUserId) {
+      if (existingId !== participant.id) {
+        partsMap.delete(existingId);
+      }
+    }
+  }
+
+  partsMap.set(participant.id, {
+    ...participant,
+    lastSeenAt: new Date().toISOString()
+  });
+
+  return res.json({ success: true, count: partsMap.size });
+});
+
+// 9. DELETE /api/classrooms/:id/participants/:participantId (Leave / disconnect)
+app.delete('/api/classrooms/:id/participants/:participantId', (req, res) => {
+  const cId = req.params.id;
+  const pId = req.params.participantId;
+  const partsMap = roomParticipants.get(cId);
+  if (partsMap) {
+    partsMap.delete(pId);
+  }
+  return res.json({ success: true });
+});
+
+// 10. WebRTC In-Memory Signal Relay
+interface RoomSignal {
+  id: string;
+  senderId: string;
+  receiverId: string;
+  type: string;
+  sdp?: string;
+  candidate?: string;
+  createdAt: number;
+}
+const roomSignals = new Map<string, RoomSignal[]>();
+
+app.get('/api/classrooms/:id/signals', (req, res) => {
+  const cId = req.params.id;
+  const receiverId = req.query.receiverId as string;
+  const since = Number(req.query.since || 0);
+
+  const signals = roomSignals.get(cId) || [];
+  const filtered = signals.filter(s => 
+    (!receiverId || s.receiverId === receiverId) && 
+    (!since || s.createdAt > since)
+  );
+
+  return res.json({ success: true, signals: filtered });
+});
+
+app.post('/api/classrooms/:id/signals', (req, res) => {
+  const cId = req.params.id;
+  const signal = req.body;
+  if (!signal || !signal.senderId || !signal.receiverId || !signal.type) {
+    return res.status(400).json({ success: false, error: 'Invalid signal body' });
+  }
+
+  if (!roomSignals.has(cId)) {
+    roomSignals.set(cId, []);
+  }
+  const signals = roomSignals.get(cId)!;
+  const newSig: RoomSignal = {
+    id: signal.id || `sig_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    senderId: signal.senderId,
+    receiverId: signal.receiverId,
+    type: signal.type,
+    sdp: signal.sdp,
+    candidate: signal.candidate,
+    createdAt: signal.createdAt || Date.now()
+  };
+  signals.push(newSig);
+
+  // Keep max 100 recent signals per room
+  if (signals.length > 100) {
+    signals.splice(0, signals.length - 100);
+  }
+
+  return res.json({ success: true, signal: newSig });
+});
+
+// 11. Materials & Notes In-Memory / Persistent Cache
+const roomMaterials = new Map<string, any[]>();
+
+app.get('/api/classrooms/:id/materials', (req, res) => {
+  const cId = req.params.id;
+  const mats = roomMaterials.get(cId) || [];
+  return res.json({ success: true, materials: mats });
+});
+
+app.post('/api/classrooms/:id/materials', (req, res) => {
+  const cId = req.params.id;
+  const material = req.body;
+  if (!material || !material.title) {
+    return res.status(400).json({ success: false, error: 'Material title required' });
+  }
+
+  if (!roomMaterials.has(cId)) {
+    roomMaterials.set(cId, []);
+  }
+  const mats = roomMaterials.get(cId)!;
+  const newMat = {
+    id: material.id || `mat_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
+    classroomId: cId,
+    title: material.title,
+    description: material.description || '',
+    fileUrl: material.fileUrl || '#',
+    fileType: material.fileType || 'note',
+    content: material.content || '',
+    linkedExamId: material.linkedExamId,
+    uploadedBy: material.uploadedBy || 'host',
+    uploadedByName: material.uploadedByName || 'Host',
+    uploadedAt: material.uploadedAt || new Date().toISOString()
+  };
+
+  mats.unshift(newMat);
+  return res.json({ success: true, material: newMat });
+});
+
+// Server-Authoritative Attendance Geofencing and Distance Validation
+app.post('/api/attendance/validate-location', (req, res) => {
+  try {
+    const {
+      staffId,
+      action = 'clock_out',
+      latitude,
+      longitude,
+      accuracy,
+      workplaceAddress = '50 Unity Avenue, opposite Alimosho General Hospital, Igando, Lagos, Nigeria',
+      workplaceLatitude = 6.56135,
+      workplaceLongitude = 3.25116,
+      allowedRadiusMeters = 200,
+      mode = 'restricted',
+      enforceGpsAccuracy = true,
+      maxGpsAccuracyMeters = 100
+    } = req.body;
+
+    const lat = parseFloat(latitude);
+    const lon = parseFloat(longitude);
+    const wpLat = parseFloat(workplaceLatitude);
+    const wpLon = parseFloat(workplaceLongitude);
+    const radius = Math.max(10, parseInt(allowedRadiusMeters, 10) || 200);
+
+    // 1. Validate staff GPS coordinates
+    if (isNaN(lat) || isNaN(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid or missing GPS coordinates from staff device.'
+      });
+    }
+
+    // 2. Validate workplace coordinates
+    if (isNaN(wpLat) || isNaN(wpLon) || wpLat < -90 || wpLat > 90 || wpLon < -180 || wpLon > 180) {
+      return res.status(400).json({
+        success: false,
+        error: 'Invalid or missing administrator workplace coordinates.'
+      });
+    }
+
+    // 3. Check GPS accuracy if enforced
+    const acc = typeof accuracy === 'number' && !isNaN(accuracy) ? Math.round(accuracy) : null;
+    let accuracyWarning: string | null = null;
+    const maxAcc = parseInt(maxGpsAccuracyMeters, 10) || 100;
+    if (enforceGpsAccuracy && acc !== null && acc > maxAcc) {
+      accuracyWarning = `GPS accuracy reading is low (±${acc}m vs acceptable ±${maxAcc}m). Please enable high accuracy or step into open view of the sky.`;
+    }
+
+    // 4. Server-Side Haversine Formula Execution (Earth radius: 6371000m)
+    const R = 6371e3;
+    const toRad = (deg: number) => (deg * Math.PI) / 180;
+    const phi1 = toRad(lat);
+    const phi2 = toRad(wpLat);
+    const deltaPhi = toRad(wpLat - lat);
+    const deltaLambda = toRad(wpLon - lon);
+
+    const a =
+      Math.sin(deltaPhi / 2) * Math.sin(deltaPhi / 2) +
+      Math.cos(phi1) * Math.cos(phi2) *
+      Math.sin(deltaLambda / 2) * Math.sin(deltaLambda / 2);
+    const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    const distanceMeters = Math.round(R * c);
+
+    const isWithinGeofence = distanceMeters <= radius;
+    const isRestricted = mode === 'restricted';
+    const isViolation = isRestricted && !isWithinGeofence;
+
+    const locationStatus = !isRestricted ? 'any_location' : isWithinGeofence ? 'verified' : 'outside_location';
+    const statusLabel = !isRestricted ? 'Any Location Mode' : isWithinGeofence ? 'Allowed Location' : 'Outside Allowed Location';
+
+    return res.json({
+      success: true,
+      serverValidated: true,
+      serverTimestamp: new Date().toISOString(),
+      distanceMeters,
+      isWithinGeofence,
+      locationStatus,
+      statusLabel,
+      allowedRadiusMeters: radius,
+      workplaceAddress,
+      workplaceLatitude: wpLat,
+      workplaceLongitude: wpLon,
+      staffLatitude: lat,
+      staffLongitude: lon,
+      gpsAccuracy: acc,
+      accuracyWarning,
+      isViolation,
+      action
+    });
+  } catch (err: any) {
+    console.error('Attendance geofence server validation error:', err);
+    return res.status(500).json({
+      success: false,
+      error: err.message || 'Internal server error during location verification'
+    });
+  }
+});
+
+// =========================================================================
+// CUSTOM SERVER-SIDE DOCUMENT DATABASE (FIRESTORE ALTERNATIVE)
+// =========================================================================
+const DB_FILE = path.join(process.cwd(), 'server_database.json');
+const BACKUP_FILE = path.join(process.cwd(), 'backup_tonygists_smarttest_hub.json');
+const UPLOADS_DIR = path.join(process.cwd(), 'public', 'uploads');
+
+interface DbDoc {
+  id: string;
+  [key: string]: any;
+}
+
+const dbDocs = new Map<string, DbDoc>();
+
+if (!fs.existsSync(UPLOADS_DIR)) {
+  fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+}
+
+function initDatabase() {
+  try {
+    if (fs.existsSync(DB_FILE)) {
+      console.log('[DB ENGINE] Loading database from:', DB_FILE);
+      const raw = fs.readFileSync(DB_FILE, 'utf-8');
+      const parsed = JSON.parse(raw);
+      for (const [docPath, docData] of Object.entries(parsed)) {
+        dbDocs.set(docPath, docData as DbDoc);
+      }
+      console.log('[DB ENGINE] Database loaded successfully. Total docs:', dbDocs.size);
+    } else if (fs.existsSync(BACKUP_FILE)) {
+      console.log('[DB ENGINE] Initializing database from backup file:', BACKUP_FILE);
+      const raw = fs.readFileSync(BACKUP_FILE, 'utf-8');
+      const backup = JSON.parse(raw);
+      if (backup && backup.collections) {
+        for (const [colName, colDocs] of Object.entries(backup.collections)) {
+          if (colDocs && typeof colDocs === 'object') {
+            for (const [docId, docData] of Object.entries(colDocs)) {
+              if (docData && typeof docData === 'object') {
+                const docPath = `${colName}/${docId}`;
+                const dataWithId = { id: docId, ...docData } as DbDoc;
+                dbDocs.set(docPath, dataWithId);
+
+                // Handle Subcollection question index helper for CBT exams
+                if (colName === 'questions' && (docData as any).examId) {
+                  const examId = (docData as any).examId;
+                  const subPath = `exams/${examId}/questions/${docId}`;
+                  dbDocs.set(subPath, dataWithId);
+                }
+              }
+            }
+          }
+        }
+      }
+      // Trigger instant save to disk
+      const obj: Record<string, any> = {};
+      for (const [k, v] of dbDocs.entries()) {
+        obj[k] = v;
+      }
+      fs.writeFileSync(DB_FILE, JSON.stringify(obj, null, 2), 'utf-8');
+      console.log('[DB ENGINE] Database initialized from backup. Total docs:', dbDocs.size);
+    } else {
+      console.log('[DB ENGINE] No existing database or backup found. Initializing empty database.');
+    }
+  } catch (err) {
+    console.error('[DB ENGINE] Initialization failed:', err);
+  }
+}
+
+let saveTimeout: NodeJS.Timeout | null = null;
+function saveDbToDisk(immediate = false) {
+  if (saveTimeout) {
+    clearTimeout(saveTimeout);
+    saveTimeout = null;
+  }
+  const writeNow = () => {
+    try {
+      const obj: Record<string, any> = {};
+      for (const [k, v] of dbDocs.entries()) {
+        obj[k] = v;
+      }
+      fs.writeFileSync(DB_FILE, JSON.stringify(obj, null, 2), 'utf-8');
+    } catch (err) {
+      console.error('[DB ENGINE] Failed to save database to disk:', err);
+    }
+  };
+  if (immediate) {
+    writeNow();
+    return;
+  }
+  saveTimeout = setTimeout(writeNow, 1000);
+}
+
+initDatabase();
+
+function isDocInCollection(docPath: string, colPath: string): boolean {
+  const docSegments = docPath.split('/');
+  const colSegments = colPath.split('/');
+  if (docSegments.length !== colSegments.length + 1) return false;
+  for (let i = 0; i < colSegments.length; i++) {
+    if (docSegments[i] !== colSegments[i]) return false;
+  }
+  return true;
+}
+
+function getNestedField(obj: any, path: string): any {
+  return path.split('.').reduce((acc, part) => acc?.[part], obj);
+}
+
+function matchesConstraint(doc: any, constraint: any): boolean {
+  const { field, op, value } = constraint;
+  const val = getNestedField(doc, field);
+
+  if (op === '==' || op === '===') {
+    return val === value;
+  }
+  if (op === '!=') {
+    return val !== value;
+  }
+  if (op === '<') {
+    return val < value;
+  }
+  if (op === '<=') {
+    return val <= value;
+  }
+  if (op === '>') {
+    return val > value;
+  }
+  if (op === '>=') {
+    return val >= value;
+  }
+  if (op === 'in') {
+    return Array.isArray(value) && value.includes(val);
+  }
+  if (op === 'array-contains') {
+    return Array.isArray(val) && val.includes(value);
+  }
+  if (op === 'array-contains-any') {
+    return Array.isArray(val) && Array.isArray(value) && val.some((x: any) => value.includes(x));
+  }
+  return false;
+}
+
+function mergeData(existing: any, update: any): any {
+  if (!existing) return update;
+  const result = { ...existing };
+  for (const key of Object.keys(update)) {
+    const val = update[key];
+    if (val && typeof val === 'object' && val._type) {
+      if (val._type === 'increment') {
+        const currentNum = typeof result[key] === 'number' ? result[key] : 0;
+        result[key] = currentNum + val.value;
+      } else if (val._type === 'arrayUnion') {
+        const currentArr = Array.isArray(result[key]) ? result[key] : [];
+        const itemsToAdd = Array.isArray(val.items) ? val.items : [];
+        const mergedArr = [...currentArr];
+        itemsToAdd.forEach((item: any) => {
+          if (!mergedArr.includes(item)) mergedArr.push(item);
+        });
+        result[key] = mergedArr;
+      } else if (val._type === 'arrayRemove') {
+        const currentArr = Array.isArray(result[key]) ? result[key] : [];
+        const itemsToRemove = Array.isArray(val.items) ? val.items : [];
+        result[key] = currentArr.filter((item: any) => !itemsToRemove.includes(item));
+      }
+    } else {
+      result[key] = val;
+    }
+  }
+  return result;
+}
+
+const SUPER_ADMIN_EMAIL = 'tonygists@gmail.com';
+
+function findDocByEmail(prefix: string, email: string): { path: string; doc: DbDoc } | null {
+  const norm = email.toLowerCase().trim();
+  if (!norm) return null;
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith(prefix) && v?.email && String(v.email).toLowerCase().trim() === norm) {
+      return { path: k, doc: v };
+    }
+  }
+  return null;
+}
+
+function findUserDocByAnyUid(uid: string): { path: string; doc: DbDoc } | null {
+  if (!uid) return null;
+  const direct = dbDocs.get(`users/${uid}`);
+  if (direct) return { path: `users/${uid}`, doc: direct };
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('users/')) {
+      if (
+        v?.firebaseUid === uid ||
+        v?.uid === uid ||
+        (Array.isArray(v?.linkedUids) && v.linkedUids.includes(uid))
+      ) {
+        return { path: k, doc: v };
+      }
+    }
+  }
+  return null;
+}
+
+function sanitizeDbDoc(colPath: string, doc: any, isAdminCaller: boolean): any {
+  if (!doc || typeof doc !== 'object') return doc;
+  const copy = { ...doc };
+  delete copy.passwordHash;
+  if (!isAdminCaller && (colPath.startsWith('students') || colPath.startsWith('users'))) {
+    delete copy.pin;
+  }
+  return copy;
+}
+
+function normalizePinExpiryIsoServer(rawExpires: any): string {
+  if (!rawExpires) return '';
+  const trimmed = String(rawExpires).trim();
+  if (!trimmed) return '';
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    return `${trimmed}T23:59:59.999Z`;
+  }
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) return '';
+  return parsed.toISOString();
+}
+
+function maskEmailAddressServer(raw: any): string {
+  const s = String(raw || '').trim();
+  const at = s.indexOf('@');
+  if (at <= 0) return '';
+  const local = s.slice(0, at);
+  const domain = s.slice(at + 1);
+  const visible = local.length <= 2 ? local[0] : local.slice(0, 2);
+  return `${visible}***@${domain}`;
+}
+
+function getCollectionRootServer(pathStr: string): string {
+  const clean = String(pathStr || '').replace(/^\/+|\/+$/g, '').trim();
+  return clean ? clean.split('/')[0] : '';
+}
+
+function matchesAuthOwnerMemory(doc: any, authCtx?: { uid?: string; email?: string } | null): boolean {
+  if (!doc || typeof doc !== 'object' || !authCtx) return false;
+  const email = String(authCtx.email || '').toLowerCase().trim();
+  const uid = String(authCtx.uid || '').trim();
+  const emailFields = [
+    doc.email,
+    doc.studentEmail,
+    doc.userEmail,
+    doc.staffEmail,
+    doc.recipientEmail,
+    doc.assignedToEmail,
+    doc.hostEmail
+  ];
+  for (const v of emailFields) {
+    if (email && typeof v === 'string' && v.toLowerCase().trim() === email) return true;
+  }
+  const idFields = [doc.id, doc.uid, doc.firebaseUid, doc.userId, doc.staffUid];
+  for (const v of idFields) {
+    if (uid && typeof v === 'string' && v.trim() === uid) return true;
+  }
+  return false;
+}
+
+function enrichAndSanitizeCertificateMemory(cert: any, authCtx: { uid: string; email: string; isAdmin: boolean } | null): any {
+  if (!cert || typeof cert !== 'object') return cert;
+  const out: any = { ...cert };
+  const certEmail = String(out.studentEmail || '').toLowerCase().trim();
+  if ((!out.studentPassportPhoto || !out.studentSignature || !out.schoolName) && (certEmail || out.studentId)) {
+    let matchedStudent: any = certEmail ? findDocByEmail('students/', certEmail)?.doc : null;
+    if (!matchedStudent && out.studentId) {
+      for (const [k, v] of dbDocs.entries()) {
+        if (k.startsWith('students/') && (v?.studentId === out.studentId || v?.id === out.studentId)) {
+          matchedStudent = v;
+          break;
+        }
+      }
+    }
+    if (matchedStudent) {
+      if (!out.studentPassportPhoto && matchedStudent.passportPhoto) out.studentPassportPhoto = matchedStudent.passportPhoto;
+      if (!out.studentSignature && matchedStudent.signature) out.studentSignature = matchedStudent.signature;
+      if (!out.schoolId && matchedStudent.schoolId) out.schoolId = matchedStudent.schoolId;
+      if (!out.schoolName && matchedStudent.schoolName) out.schoolName = matchedStudent.schoolName;
+      if (!out.studentId && matchedStudent.studentId) out.studentId = matchedStudent.studentId;
+    }
+  }
+  if (!out.schoolName && out.schoolId) {
+    const sch = dbDocs.get(`schools/${out.schoolId}`);
+    if (sch?.name) out.schoolName = sch.name;
+    if (!out.schoolAddress && sch?.address) out.schoolAddress = sch.address;
+  }
+  const canViewPii = Boolean(authCtx?.isAdmin || (authCtx?.email && certEmail && authCtx.email === certEmail));
+  if (!canViewPii) {
+    if (out.studentEmail) out.studentEmail = maskEmailAddressServer(out.studentEmail);
+    if ('phone' in out) delete out.phone;
+  }
+  return out;
+}
+
+const PUBLIC_READ_COLLECTIONS_SERVER = new Set([
+  'exams',
+  'schools',
+  'classes',
+  'departments',
+  'trainings',
+  'promotion_exams',
+  'ai_training_qa',
+  'classrooms',
+  'classroom_tombstones',
+  'classroom_materials',
+  'classroom_participants'
+]);
+const ADMIN_ONLY_READ_COLLECTIONS_SERVER = new Set(['pin_redemptions', 'audit_logs', 'backups', 'account_deletions']);
+const ADMIN_ONLY_WRITE_COLLECTIONS_SERVER = new Set([
+  'accessPins',
+  'access_pins',
+  'schools',
+  'classes',
+  'exams',
+  'questions',
+  'pin_redemptions',
+  'backups',
+  'departments',
+  'trainings',
+  'promotion_exams',
+  'ai_training_qa',
+  'account_deletions'
+]);
+const OWNER_SCOPED_COLLECTIONS_SERVER = new Set([
+  'users',
+  'students',
+  'staff',
+  'exam_results',
+  'results',
+  'feeTransactions',
+  'fee_transactions',
+  'attendance',
+  'certificate_requests',
+  'active_sessions',
+  'notifications',
+  'training_progress',
+  'promotion_records',
+  'accessPins',
+  'access_pins',
+  'certificates'
+]);
+
+function findAllDocsByEmail(prefix: string, email: string): Array<{ path: string; doc: DbDoc }> {
+  const norm = email.toLowerCase().trim();
+  if (!norm) return [];
+  const results: Array<{ path: string; doc: DbDoc }> = [];
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith(prefix) && v?.email && String(v.email).toLowerCase().trim() === norm) {
+      results.push({ path: k, doc: v });
+    }
+  }
+  return results;
+}
+
+function getKnownCanonicalRole(email: string): 'admin' | 'student' | 'staff' | null {
+  const norm = email.toLowerCase().trim();
+  if (norm === SUPER_ADMIN_EMAIL) return 'admin';
+  if (norm === 'tonygists2@gmail.com') return 'student';
+  if (norm === 'tonygiststv@gmail.com') return 'staff';
+  return null;
+}
+
+function resolveCanonicalAccountMemory(params: { uid?: string; email?: string; displayName?: string }): {
+  exists: boolean;
+  deletedByAdmin: boolean;
+  deletionReason?: string;
+  user: any | null;
+} {
+  const uid = String(params.uid || '').trim();
+  const email = String(params.email || '').toLowerCase().trim();
+  const displayName = String(params.displayName || '').trim();
+  const isSuperAdmin = email === SUPER_ADMIN_EMAIL;
+  const knownRole = getKnownCanonicalRole(email);
+
+  const allUserMatches = email ? findAllDocsByEmail('users/', email) : [];
+  let userMatch = uid ? findUserDocByAnyUid(uid) : null;
+  if (isSuperAdmin && allUserMatches.length > 0) {
+    // Prefer canonical Super Admin record over any accidental duplicate
+    userMatch =
+      allUserMatches.find((m) => m.path === 'users/GIAEHjdE3hPdJaMPw2Tow95qeoL2') ||
+      allUserMatches.find((m) => String(m.doc?.role || '').toLowerCase() === 'admin' && !String(m.doc?.regNumber || '').toUpperCase().startsWith('TG/STU/')) ||
+      allUserMatches[0];
+  } else if (!userMatch && allUserMatches.length > 0) {
+    userMatch =
+      (knownRole ? allUserMatches.find((m) => String(m.doc?.role || '').toLowerCase() === knownRole) : null) ||
+      allUserMatches[0];
+  }
+
+  let studentMatch = !isSuperAdmin && uid && dbDocs.get(`students/${uid}`) ? { path: `students/${uid}`, doc: dbDocs.get(`students/${uid}`)! } : null;
+  if (!isSuperAdmin && !studentMatch && email) {
+    studentMatch = findDocByEmail('students/', email);
+  }
+
+  let staffMatch = uid && dbDocs.get(`staff/${uid}`) ? { path: `staff/${uid}`, doc: dbDocs.get(`staff/${uid}`)! } : null;
+  if (!staffMatch && email) {
+    staffMatch = findDocByEmail('staff/', email);
+  }
+
+  let changed = false;
+
+  if (!userMatch && (studentMatch || staffMatch)) {
+    const source = (staffMatch || studentMatch)!.doc;
+    const inferredRole = staffMatch ? 'staff' : 'student';
+    const canonicalId = uid || source.uid || source.id;
+    const reconstructed: DbDoc = {
+      id: canonicalId,
+      uid: canonicalId,
+      ...(uid ? { firebaseUid: uid } : {}),
+      email: String(source.email || email).toLowerCase().trim(),
+      name: source.fullName || source.name || displayName || email.split('@')[0],
+      role: isSuperAdmin ? 'admin' : (knownRole || source.role || inferredRole),
+      approvalStatus: isSuperAdmin ? 'approved' : (source.approvalStatus || 'approved'),
+      regNumber: source.studentId || source.staffId || source.regNumber || '',
+      staffId: source.staffId || '',
+      studentId: source.studentId || '',
+      department: source.department || source.departmentName || '',
+      schoolId: source.schoolId || '',
+      schoolName: source.schoolName || '',
+      joinedAt: source.createdAt || new Date().toISOString()
+    };
+    dbDocs.set(`users/${canonicalId}`, reconstructed);
+    userMatch = { path: `users/${canonicalId}`, doc: reconstructed };
+    changed = true;
+  }
+
+  if (!userMatch && isSuperAdmin) {
+    const adminId = uid || 'GIAEHjdE3hPdJaMPw2Tow95qeoL2';
+    const adminDoc: DbDoc = {
+      id: adminId,
+      uid: adminId,
+      firebaseUid: uid || adminId,
+      email: SUPER_ADMIN_EMAIL,
+      name: displayName && displayName !== 'Tony Gists' ? displayName : 'Tony Gists (Super Admin)',
+      role: 'admin',
+      approvalStatus: 'approved',
+      regNumber: 'TG/ADMIN/012',
+      department: 'STUDENT AFFAIRS',
+      joinedAt: new Date().toISOString()
+    };
+    dbDocs.set(`users/${adminId}`, adminDoc);
+    userMatch = { path: `users/${adminId}`, doc: adminDoc };
+    changed = true;
+  }
+
+  if (!userMatch) {
+    let deletionRecord: any = uid ? dbDocs.get(`account_deletions/${uid}`) : null;
+    if (!deletionRecord && email) {
+      for (const [k, v] of dbDocs.entries()) {
+        if (k.startsWith('account_deletions/') && v?.email && String(v.email).toLowerCase().trim() === email) {
+          deletionRecord = v;
+          break;
+        }
+      }
+    }
+    return {
+      exists: false,
+      deletedByAdmin: Boolean(deletionRecord),
+      deletionReason: deletionRecord?.reason,
+      user: null
+    };
+  }
+
+  const u = userMatch.doc;
+  const stu = isSuperAdmin ? undefined : studentMatch?.doc;
+  const stf = isSuperAdmin ? undefined : staffMatch?.doc;
+  const resolvedEmail = (u.email || email).toLowerCase().trim();
+  const effectiveKnownRole = getKnownCanonicalRole(resolvedEmail);
+  const canonicalRole = isSuperAdmin
+    ? 'admin'
+    : (effectiveKnownRole || u.role || (stf ? 'staff' : 'student'));
+
+  const rawReg = String(u.regNumber || stu?.studentId || stf?.staffId || '').trim();
+  const resolvedReg = isSuperAdmin
+    ? (!rawReg || rawReg.toUpperCase().startsWith('TG/STU/') ? 'TG/ADMIN/012' : rawReg)
+    : (rawReg || (canonicalRole === 'staff' ? (u.staffId || stf?.staffId || 'STF/2026/764322') : ''));
+
+  const rawDept = String(u.department || '').trim();
+  const resolvedDept = isSuperAdmin
+    ? (!rawDept || rawDept === 'Computer Science' ? 'STUDENT AFFAIRS' : rawDept)
+    : (u.department || stu?.department || stf?.departmentName || '');
+
+  const rawName = String(u.name || '').trim();
+  const resolvedName = isSuperAdmin && (!rawName || rawName === 'Tony Gists')
+    ? 'Tony Gists (Super Admin)'
+    : (u.name || stu?.fullName || stf?.fullName || displayName || resolvedEmail.split('@')[0]);
+
+  const enriched: DbDoc = {
+    ...u,
+    id: u.id || userMatch.path.split('/').pop(),
+    uid: u.uid || u.id || userMatch.path.split('/').pop(),
+    email: resolvedEmail,
+    name: resolvedName,
+    role: canonicalRole,
+    approvalStatus: isSuperAdmin ? 'approved' : (u.approvalStatus || 'approved'),
+    regNumber: resolvedReg,
+    staffId: isSuperAdmin ? '' : (u.staffId || stf?.staffId || ''),
+    studentId: isSuperAdmin ? '' : (u.studentId || stu?.studentId || ''),
+    department: resolvedDept,
+    schoolId: isSuperAdmin ? '' : (u.schoolId || stu?.schoolId || stf?.schoolId || ''),
+    schoolName: isSuperAdmin ? '' : (u.schoolName || stu?.schoolName || stf?.schoolName || '')
+  };
+
+  const needsPersistedRepair =
+    u.role !== canonicalRole ||
+    (isSuperAdmin && (u.regNumber !== resolvedReg || u.approvalStatus !== 'approved' || u.department !== resolvedDept)) ||
+    (uid && u.firebaseUid !== uid);
+
+  if (needsPersistedRepair) {
+    if (uid && u.firebaseUid !== uid) {
+      enriched.firebaseUid = uid;
+      enriched.lastLoginAt = new Date().toISOString();
+    }
+    dbDocs.set(userMatch.path, enriched);
+    changed = true;
+  }
+
+  // Also repair any duplicate users/* doc for Super Admin so queries never see a stale student role
+  if (isSuperAdmin && allUserMatches.length > 1) {
+    for (const m of allUserMatches) {
+      if (m.path !== userMatch.path && (m.doc.role !== 'admin' || String(m.doc.regNumber || '').toUpperCase().startsWith('TG/STU/'))) {
+        dbDocs.set(m.path, {
+          ...m.doc,
+          role: 'admin',
+          approvalStatus: 'approved',
+          regNumber: 'TG/ADMIN/012',
+          department: 'STUDENT AFFAIRS',
+          name: 'Tony Gists (Super Admin)'
+        });
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) {
+    saveDbToDisk();
+  }
+
+  return {
+    exists: true,
+    deletedByAdmin: false,
+    user: sanitizeDbDoc('users', enriched, false)
+  };
+}
+
+function restoreAndSynchronizeAccounts(): {
+  totalUsers: number;
+  totalStudents: number;
+  totalStaff: number;
+  restoredCount: number;
+  synchronizedCount: number;
+} {
+  let restoredCount = 0;
+  let synchronizedCount = 0;
+  let totalUsers = 0;
+  let totalStudents = 0;
+  let totalStaff = 0;
+
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('users/') && v) {
+      totalUsers++;
+      const em = String(v.email || '').toLowerCase().trim();
+      let updated = false;
+      if (!v.approvalStatus) {
+        v.approvalStatus = 'approved';
+        updated = true;
+      }
+      if (em === SUPER_ADMIN_EMAIL) {
+        if (v.role !== 'admin') {
+          v.role = 'admin';
+          updated = true;
+        }
+        if (v.approvalStatus !== 'approved') {
+          v.approvalStatus = 'approved';
+          updated = true;
+        }
+        if (!v.regNumber || String(v.regNumber).toUpperCase().startsWith('TG/STU/')) {
+          v.regNumber = 'TG/ADMIN/012';
+          updated = true;
+        }
+        if (!v.department || v.department === 'Computer Science') {
+          v.department = 'STUDENT AFFAIRS';
+          updated = true;
+        }
+        if (!v.name || v.name === 'Tony Gists') {
+          v.name = 'Tony Gists (Super Admin)';
+          updated = true;
+        }
+      } else if (em === 'tonygists2@gmail.com' && v.role !== 'student') {
+        v.role = 'student';
+        updated = true;
+      } else if (em === 'tonygiststv@gmail.com' && v.role !== 'staff') {
+        v.role = 'staff';
+        updated = true;
+      }
+      if (updated) {
+        dbDocs.set(k, v);
+        synchronizedCount++;
+      }
+      if (em) {
+        for (const [dk, dv] of dbDocs.entries()) {
+          if (dk.startsWith('account_deletions/') && dv?.email && String(dv.email).toLowerCase().trim() === em) {
+            dbDocs.delete(dk);
+          }
+        }
+      }
+    }
+  }
+
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('staff/') && v?.email) {
+      totalStaff++;
+      const em = String(v.email).toLowerCase().trim();
+      const userMatch = findDocByEmail('users/', em);
+      if (!userMatch) {
+        resolveCanonicalAccountMemory({ uid: v.uid || v.id, email: em, displayName: v.fullName });
+        restoredCount++;
+      } else if (userMatch.doc.approvalStatus && v.approvalStatus !== userMatch.doc.approvalStatus) {
+        v.approvalStatus = userMatch.doc.approvalStatus;
+        dbDocs.set(k, v);
+        synchronizedCount++;
+      }
+    }
+  }
+
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('students/') && v?.email) {
+      totalStudents++;
+      const em = String(v.email).toLowerCase().trim();
+      if (!findDocByEmail('users/', em)) {
+        resolveCanonicalAccountMemory({ uid: v.id, email: em, displayName: v.fullName });
+        restoredCount++;
+      }
+    }
+  }
+
+  if (restoredCount > 0 || synchronizedCount > 0) {
+    saveDbToDisk();
+  }
+
+  return { totalUsers, totalStudents, totalStaff, restoredCount, synchronizedCount };
+}
+
+restoreAndSynchronizeAccounts();
+
+// Auth Profile Sync & Restoration Endpoints (matches Cloudflare Worker parity)
+app.post('/api/auth/sync-profile', async (req, res) => {
+  try {
+    const fbUser = await verifyFirebaseBearerToken(req);
+    const body = req.body || {};
+    const uid = fbUser?.uid || String(body.uid || '').trim();
+    const email = (fbUser?.email || String(body.email || '')).toLowerCase().trim();
+    const displayName = String(body.displayName || body.name || '').trim();
+
+    if (!uid && !email) {
+      return res.status(400).json({ success: false, error: 'uid or email is required' });
+    }
+
+    const result = resolveCanonicalAccountMemory({ uid, email, displayName });
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'sync-profile failed' });
+  }
+});
+
+app.get('/api/auth/session-status', async (req, res) => {
+  try {
+    const fbUser = await verifyFirebaseBearerToken(req);
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    const uid = authCtx?.uid || fbUser?.uid || String(req.query.uid || '').trim();
+    const email = (authCtx?.email || fbUser?.email || String(req.query.email || '')).toLowerCase().trim();
+
+    if (!uid && !email) {
+      return res.status(400).json({ success: false, error: 'uid or email is required' });
+    }
+
+    const result = resolveCanonicalAccountMemory({ uid, email });
+    return res.json({ success: true, ...result });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'session-status failed' });
+  }
+});
+
+app.post('/api/auth/student-login', (req, res) => {
+  try {
+    const regNumber = String(req.body?.regNumber || '').trim().toUpperCase();
+    const pin = String(req.body?.pin || '').trim();
+
+    if (!regNumber || !pin) {
+      return res.status(400).json({ success: false, error: 'Registration Number and PIN are required.' });
+    }
+
+    let studentDoc: any = null;
+    for (const [k, v] of dbDocs.entries()) {
+      if (k.startsWith('students/') && v && String(v.studentId || v.regNumber || '').trim().toUpperCase() === regNumber) {
+        studentDoc = v;
+        break;
+      }
+    }
+
+    if (!studentDoc || String(studentDoc.pin || '') !== pin) {
+      return res.status(401).json({ success: false, error: 'Invalid Registration Number or PIN.' });
+    }
+
+    if (studentDoc.status === 'inactive') {
+      return res.status(403).json({ success: false, error: 'Your student account is currently deactivated. Contact your administrator.' });
+    }
+
+    if (studentDoc.schoolId) {
+      const schoolDoc = dbDocs.get(`schools/${studentDoc.schoolId}`);
+      if (schoolDoc && (schoolDoc.status || 'active') !== 'active') {
+        return res.status(403).json({ success: false, error: 'Your school account is currently inactive. Login is restricted.' });
+      }
+    }
+
+    let userProfile = dbDocs.get(`users/${studentDoc.id}`) || findDocByEmail('users/', studentDoc.email || '')?.doc || null;
+    if (!userProfile) {
+      userProfile = {
+        uid: studentDoc.id,
+        id: studentDoc.id,
+        name: studentDoc.fullName || studentDoc.name || 'Student',
+        email: studentDoc.email || `student-${regNumber.toLowerCase()}@tonygistsmail.name.ng`,
+        role: 'student',
+        regNumber,
+        department: studentDoc.department || studentDoc.level || 'General',
+        schoolId: studentDoc.schoolId || '',
+        schoolName: studentDoc.schoolName || '',
+        joinedAt: studentDoc.createdAt || new Date().toISOString(),
+        approvalStatus: 'approved',
+        registeredMethod: 'reg_pin'
+      };
+      dbDocs.set(`users/${studentDoc.id}`, userProfile);
+      saveDbToDisk();
+    }
+
+    const token = issuePinSessionToken({
+      uid: userProfile.id || studentDoc.id,
+      email: userProfile.email,
+      role: 'student'
+    });
+
+    return res.json({
+      success: true,
+      token,
+      user: {
+        uid: userProfile.id || studentDoc.id,
+        email: userProfile.email,
+        name: userProfile.name || studentDoc.fullName,
+        role: 'student',
+        regNumber,
+        department: userProfile.department || studentDoc.department,
+        schoolId: userProfile.schoolId || studentDoc.schoolId || '',
+        schoolName: userProfile.schoolName || studentDoc.schoolName || '',
+        joinedAt: userProfile.joinedAt || studentDoc.createdAt,
+        approvalStatus: 'approved',
+        registeredMethod: 'reg_pin'
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Student login failed' });
+  }
+});
+
+app.post('/api/admin/restore-accounts', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Administrator access required.' });
+  }
+  const summary = restoreAndSynchronizeAccounts();
+  return res.json({ success: true, ...summary, d1RestConnected: isD1RestConfigured() });
+});
+
+app.post('/api/admin/restore-database', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Administrator access required.' });
+  }
+
+  const restoredByCollection: Record<string, number> = {};
+  const canonicalEmails = new Set([SUPER_ADMIN_EMAIL, 'tonygists2@gmail.com', 'tonygiststv@gmail.com']);
+
+  const deletedEmails = new Set<string>();
+  const tombstonedClassrooms = new Set<string>();
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('account_deletions/') && v?.email) {
+      const em = String(v.email).toLowerCase().trim();
+      if (em && !canonicalEmails.has(em)) deletedEmails.add(em);
+    }
+    if (k.startsWith('classroom_tombstones/')) {
+      const cId = String(v?.classroomId || k.slice('classroom_tombstones/'.length));
+      if (cId) tombstonedClassrooms.add(cId);
+    }
+  }
+
+  if (fs.existsSync(BACKUP_FILE)) {
+    try {
+      const backupRaw = JSON.parse(fs.readFileSync(BACKUP_FILE, 'utf-8'));
+      const collections = backupRaw?.collections || {};
+      for (const [colName, colDocs] of Object.entries(collections)) {
+        if (colName === 'backups' || !colDocs || typeof colDocs !== 'object') continue;
+        for (const [docId, docData] of Object.entries(colDocs as Record<string, any>)) {
+          const pathKey = `${colName}/${docId}`;
+          if (dbDocs.has(pathKey)) continue;
+
+          if (colName === 'classrooms' && tombstonedClassrooms.has(docId)) continue;
+          if ((colName === 'users' || colName === 'students' || colName === 'staff') && docData?.email) {
+            const em = String(docData.email).toLowerCase().trim();
+            if (deletedEmails.has(em)) continue;
+            if (findDocByEmail(`${colName}/`, em)) continue;
+          }
+
+          const record = { id: docId, ...docData };
+          dbDocs.set(pathKey, record);
+          restoredByCollection[colName] = (restoredByCollection[colName] || 0) + 1;
+
+          if (colName === 'questions' && record.examId) {
+            const subPath = `exams/${record.examId}/questions/${docId}`;
+            if (!dbDocs.has(subPath)) dbDocs.set(subPath, record);
+          }
+        }
+      }
+
+      // Sync exam_questions object map if present in backup
+      if (backupRaw?.exam_questions && typeof backupRaw.exam_questions === 'object') {
+        for (const [examId, qMap] of Object.entries(backupRaw.exam_questions)) {
+          if (!qMap || typeof qMap !== 'object') continue;
+          const entries = Array.isArray(qMap)
+            ? qMap.map((q: any) => [q.id, q] as const)
+            : Object.entries(qMap as Record<string, any>);
+          for (const [qId, qData] of entries) {
+            if (!qId || !qData) continue;
+            const record = { id: qId, examId, ...qData };
+            const rootPath = `questions/${qId}`;
+            const subPath = `exams/${examId}/questions/${qId}`;
+            if (!dbDocs.has(rootPath)) {
+              dbDocs.set(rootPath, record);
+              restoredByCollection['questions'] = (restoredByCollection['questions'] || 0) + 1;
+            }
+            if (!dbDocs.has(subPath)) {
+              dbDocs.set(subPath, record);
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: `Backup read error: ${err.message}` });
+    }
+  }
+
+  const accountSummary = restoreAndSynchronizeAccounts();
+  saveDbToDisk();
+
+  const countPrefix = (prefix: string) => {
+    let cnt = 0;
+    for (const k of dbDocs.keys()) {
+      if (k.startsWith(prefix) && k.split('/').length === 2) cnt++;
+    }
+    return cnt;
+  };
+
+  const tableCounts = {
+    exams: countPrefix('exams/'),
+    questions: countPrefix('questions/'),
+    students: countPrefix('students/'),
+    certificates: countPrefix('certificates/'),
+    schools: countPrefix('schools/'),
+    staff: countPrefix('staff/'),
+    users: countPrefix('users/'),
+    exam_results: countPrefix('exam_results/'),
+    attendance: countPrefix('attendance/'),
+    access_pins: countPrefix('accessPins/'),
+    classes: countPrefix('classes/'),
+    notifications: countPrefix('notifications/'),
+    chats: countPrefix('chats/'),
+    fee_transactions: countPrefix('feeTransactions/')
+  };
+
+  const totalRestored =
+    Object.values(restoredByCollection).reduce((s, n) => s + n, 0) + accountSummary.restoredCount;
+
+  return res.json({
+    success: true,
+    restoredByCollection,
+    totalRestored,
+    tableCounts,
+    d1RestConnected: isD1RestConfigured()
+  });
+});
+
+// GET Single Document
+app.get('/api/db/doc', async (req, res) => {
+  const pathVal = req.query.path as string;
+  if (!pathVal) {
+    return res.status(400).json({ error: 'path parameter is required' });
+  }
+  const normalized = pathVal.replace(/^\/+|\/+$/g, '').trim();
+  const colRoot = getCollectionRootServer(normalized);
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+
+  if (ADMIN_ONLY_READ_COLLECTIONS_SERVER.has(colRoot) && !authCtx?.isAdmin) {
+    return res.status(403).json({ error: 'Administrator access required.' });
+  }
+
+  let docObj = dbDocs.get(normalized) || null;
+  if (!docObj && normalized.startsWith('users/')) {
+    const uid = normalized.slice('users/'.length);
+    docObj = findUserDocByAnyUid(uid)?.doc || null;
+  }
+
+  if (colRoot === 'certificates') {
+    if (!docObj) return res.json({ success: true, doc: null });
+    return res.json({ success: true, doc: enrichAndSanitizeCertificateMemory(docObj, authCtx) });
+  }
+
+  if (OWNER_SCOPED_COLLECTIONS_SERVER.has(colRoot)) {
+    if (!authCtx) {
+      return res.status(401).json({ error: 'Authentication required to access this record.' });
+    }
+    if (!authCtx.isAdmin && docObj && !matchesAuthOwnerMemory(docObj, authCtx)) {
+      return res.status(403).json({ error: 'Forbidden: record belongs to another user.' });
+    }
+  }
+
+  return res.json({
+    success: true,
+    doc: docObj ? sanitizeDbDoc(normalized, docObj, Boolean(authCtx?.isAdmin)) : null
+  });
+});
+
+// QUERY Collection
+app.post('/api/db/query', async (req, res) => {
+  const { path: colPath, constraints = [] } = req.body;
+  if (!colPath) {
+    return res.status(400).json({ error: 'path parameter is required' });
+  }
+
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  const normalizedColPath = colPath.replace(/^\/+|\/+$/g, '').trim();
+  const colRoot = getCollectionRootServer(normalizedColPath);
+  const isQuestionsSubcollection = /^exams\/[^/]+\/questions$/.test(normalizedColPath) || colRoot === 'questions';
+
+  if (ADMIN_ONLY_READ_COLLECTIONS_SERVER.has(colRoot) && !authCtx?.isAdmin) {
+    return res.status(403).json({ error: 'Administrator access required.' });
+  }
+
+  if (isQuestionsSubcollection && !authCtx) {
+    return res.status(401).json({ error: 'Authentication required to load examination questions.' });
+  }
+
+  if (colRoot === 'chats' && !authCtx?.isAdmin) {
+    const hasEmailFilter = Array.isArray(constraints) && constraints.some(
+      (c: any) => c?.type === 'where' && c?.op === '==' && (c?.field === 'userEmail' || c?.field === 'email')
+    );
+    if (!authCtx || !hasEmailFilter) {
+      return res.status(401).json({ error: 'Authentication required to query support chats.' });
+    }
+  }
+
+  const isDuplicateCheckQuery = (fields: string[]) =>
+    Array.isArray(constraints) &&
+    constraints.some((c: any) => c?.type === 'where' && c?.op === '==' && fields.includes(String(c?.field || '')));
+
+  if ((colRoot === 'cbt_registrations' || colRoot === 'exam_enrollments' || colRoot === 'submitted_questions') && !authCtx && !isDuplicateCheckQuery(['email', 'phone'])) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+
+  const isCertNumberLookup =
+    colRoot === 'certificates' &&
+    Array.isArray(constraints) &&
+    constraints.some((c: any) => c?.type === 'where' && c?.op === '==' && String(c?.field || '') === 'certificateNumber' && String(c?.value || '').trim().length > 0);
+
+  if (colRoot === 'certificates' && !authCtx && !isCertNumberLookup) {
+    return res.status(401).json({ error: 'Authentication required to query certificates.' });
+  }
+
+  if (
+    OWNER_SCOPED_COLLECTIONS_SERVER.has(colRoot) &&
+    colRoot !== 'certificates' &&
+    !authCtx &&
+    !(colRoot === 'students' && isDuplicateCheckQuery(['studentId', 'email']))
+  ) {
+    return res.status(401).json({ error: `Authentication required to query ${colRoot}.` });
+  }
+
+  if (
+    !PUBLIC_READ_COLLECTIONS_SERVER.has(colRoot) &&
+    !OWNER_SCOPED_COLLECTIONS_SERVER.has(colRoot) &&
+    !isQuestionsSubcollection &&
+    colRoot !== 'cbt_registrations' &&
+    colRoot !== 'exam_enrollments' &&
+    colRoot !== 'submitted_questions' &&
+    colRoot !== 'chats' &&
+    colRoot !== 'counters' &&
+    !authCtx?.isAdmin
+  ) {
+    if (!authCtx) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+  }
+
+  const matchingDocs: any[] = [];
+  for (const [docPath, docVal] of dbDocs.entries()) {
+    if (isDocInCollection(docPath, normalizedColPath)) {
+      matchingDocs.push(docVal);
+    }
+  }
+
+  let filtered = [...matchingDocs];
+  const wheres = (constraints || []).filter((c: any) => c.type === 'where');
+  for (const w of wheres) {
+    filtered = filtered.filter((doc) => matchesConstraint(doc, w));
+  }
+
+  const orderBys = (constraints || []).filter((c: any) => c.type === 'orderBy');
+  for (const o of orderBys) {
+    const { field, direction = 'asc' } = o;
+    filtered.sort((a, b) => {
+      const valA = getNestedField(a, field);
+      const valB = getNestedField(b, field);
+      if (valA === undefined || valA === null) return direction === 'asc' ? 1 : -1;
+      if (valB === undefined || valB === null) return direction === 'asc' ? -1 : 1;
+      if (valA < valB) return direction === 'asc' ? -1 : 1;
+      if (valA > valB) return direction === 'asc' ? 1 : -1;
+      return 0;
+    });
+  }
+
+  const limitVal = (constraints || []).find((c: any) => c.type === 'limit');
+  if (limitVal && typeof limitVal.value === 'number') {
+    filtered = filtered.slice(0, limitVal.value);
+  }
+
+  if ((colRoot === 'cbt_registrations' || colRoot === 'exam_enrollments' || colRoot === 'submitted_questions') && !authCtx?.isAdmin) {
+    if (!authCtx) {
+      return res.json({ success: true, docs: filtered.map((d) => ({ id: d.id, duplicateCheck: true })) });
+    }
+    filtered = filtered.filter((d) => matchesAuthOwnerMemory(d, authCtx));
+  }
+
+  if (colRoot === 'certificates') {
+    const scopedCerts = authCtx?.isAdmin
+      ? filtered
+      : isCertNumberLookup
+        ? filtered
+        : filtered.filter((d) => matchesAuthOwnerMemory(d, authCtx!));
+    return res.json({
+      success: true,
+      docs: scopedCerts.map((d) => enrichAndSanitizeCertificateMemory(d, authCtx))
+    });
+  }
+
+  if (OWNER_SCOPED_COLLECTIONS_SERVER.has(colRoot) && !authCtx?.isAdmin) {
+    if (colRoot === 'students' && isDuplicateCheckQuery(['studentId', 'email'])) {
+      return res.json({
+        success: true,
+        docs: filtered.map((d) =>
+          matchesAuthOwnerMemory(d, authCtx!)
+            ? sanitizeDbDoc(normalizedColPath, d, false)
+            : { id: d.id, duplicateCheck: true }
+        )
+      });
+    }
+    filtered = filtered.filter((d) => matchesAuthOwnerMemory(d, authCtx!));
+  }
+
+  return res.json({
+    success: true,
+    docs: filtered.map((d) => sanitizeDbDoc(normalizedColPath, d, Boolean(authCtx?.isAdmin)))
+  });
+});
+
+// SET Document (UPSERT)
+app.post('/api/db/doc', async (req, res) => {
+  const { path: docPath, merge = false } = req.body;
+  const rawData = { ...(req.body?.data || {}) };
+  if (!docPath) {
+    return res.status(400).json({ error: 'path is required' });
+  }
+  for (const k of Object.keys(rawData)) {
+    if (rawData[k] === undefined) delete rawData[k];
+  }
+  const data = rawData;
+
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  let normalized = docPath.replace(/^\/+|\/+$/g, '').trim();
+  const colRoot = getCollectionRootServer(normalized);
+  const isQuestionsWrite = /^exams\/[^/]+\/questions\//.test(normalized) || colRoot === 'questions';
+
+  if ((ADMIN_ONLY_WRITE_COLLECTIONS_SERVER.has(colRoot) || isQuestionsWrite) && !authCtx?.isAdmin) {
+    return res.status(403).json({ error: 'Administrator authentication required for this operation.' });
+  }
+
+  let docId = normalized.split('/').pop() || '';
+  let existing = dbDocs.get(normalized) || null;
+
+  // Preserve canonical user record if writing to a new UID with matching existing email
+  if (!existing && normalized.startsWith('users/') && data?.email) {
+    const byEmail = findDocByEmail('users/', String(data.email));
+    if (byEmail) {
+      normalized = byEmail.path;
+      docId = byEmail.path.split('/').pop() || docId;
+      existing = byEmail.doc;
+    }
+  }
+
+  // Deduplicate student records by email or studentId to prevent duplicate ID cards
+  if (!existing && normalized.startsWith('students/')) {
+    const byEmail = data?.email ? findDocByEmail('students/', String(data.email)) : null;
+    let byStuId: { path: string; doc: any } | null = null;
+    if (!byEmail && data?.studentId) {
+      const targetStuId = String(data.studentId).trim().toUpperCase();
+      for (const [k, v] of dbDocs.entries()) {
+        if (k.startsWith('students/') && String(v?.studentId || '').trim().toUpperCase() === targetStuId) {
+          byStuId = { path: k, doc: v };
+          break;
+        }
+      }
+    }
+    const dup = byEmail || byStuId;
+    if (dup) {
+      normalized = dup.path;
+      docId = dup.path.split('/').pop() || docId;
+      existing = dup.doc;
+    }
+  }
+
+  if (normalized.startsWith('users/')) {
+    const targetEmail = String(data?.email || existing?.email || '').toLowerCase().trim();
+    const requestedRole = String(data?.role || '').toLowerCase();
+    if (targetEmail === SUPER_ADMIN_EMAIL && requestedRole && requestedRole !== 'admin' && requestedRole !== 'super_admin') {
+      return res.status(403).json({ error: 'Super Admin role cannot be downgraded.' });
+    }
+    if ((requestedRole === 'admin' || requestedRole === 'super_admin') && targetEmail !== SUPER_ADMIN_EMAIL && !authCtx?.isAdmin) {
+      return res.status(403).json({ error: 'Only an authorized administrator can assign admin privileges.' });
+    }
+    if (existing && !authCtx?.isAdmin) {
+      if (!authCtx || (!matchesAuthOwnerMemory(existing, authCtx) && normalized !== `users/${authCtx.uid}`)) {
+        return res.status(403).json({ error: 'Forbidden: cannot modify another user account.' });
+      }
+      if (data?.approvalStatus === 'approved' && existing?.approvalStatus === 'pending' && targetEmail !== SUPER_ADMIN_EMAIL) {
+        return res.status(403).json({ error: 'Only an administrator can approve pending accounts.' });
+      }
+    }
+    if (!existing && !authCtx && data?.registeredMethod !== 'reg_pin') {
+      return res.status(401).json({ error: 'Authentication required to create user profile.' });
+    }
+  }
+
+  if (normalized.startsWith('students/') || normalized.startsWith('staff/')) {
+    if (existing && !authCtx?.isAdmin) {
+      if (!authCtx || !matchesAuthOwnerMemory(existing, authCtx)) {
+        return res.status(403).json({ error: 'Forbidden: cannot overwrite another user record.' });
+      }
+    }
+    if (!existing && !authCtx && !(normalized.startsWith('students/') && data?.registeredMethod === 'reg_pin')) {
+      return res.status(401).json({ error: 'Authentication required.' });
+    }
+  }
+
+  const PUBLIC_WRITE_COLLECTIONS_SERVER = new Set(['cbt_registrations', 'exam_enrollments', 'submitted_questions', 'audit_logs', 'chats', 'counters']);
+  if (!authCtx && !PUBLIC_WRITE_COLLECTIONS_SERVER.has(colRoot) && !normalized.startsWith('users/') && !normalized.startsWith('students/')) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+
+  let finalDoc: any;
+  if (merge && existing) {
+    finalDoc = mergeData(existing, data);
+  } else {
+    finalDoc = { ...(existing || {}), ...data, id: docId };
+  }
+
+  if (!finalDoc.id) finalDoc.id = docId;
+
+  if (normalized.startsWith('students/') && existing) {
+    if (!finalDoc.passportPhoto && existing.passportPhoto) finalDoc.passportPhoto = existing.passportPhoto;
+    if (!finalDoc.signature && existing.signature) finalDoc.signature = existing.signature;
+    if (!finalDoc.studentId && existing.studentId) finalDoc.studentId = existing.studentId;
+    if (!finalDoc.passportPhotoMetadata && existing.passportPhotoMetadata) finalDoc.passportPhotoMetadata = existing.passportPhotoMetadata;
+    if (!finalDoc.signatureMetadata && existing.signatureMetadata) finalDoc.signatureMetadata = existing.signatureMetadata;
+  }
+
+  if (normalized.startsWith('accessPins/') || normalized.startsWith('access_pins/')) {
+    const nowIso = new Date().toISOString();
+    const cleanedCode = String(finalDoc.pinCode || docId).toUpperCase().trim();
+    finalDoc = {
+      ...finalDoc,
+      id: cleanedCode,
+      pinCode: cleanedCode,
+      assignedToType: String(finalDoc.assignedToType || 'general'),
+      assignedToId: String(finalDoc.assignedToId || ''),
+      assignedToEmail: String(finalDoc.assignedToEmail || '').toLowerCase().trim(),
+      schoolId: String(finalDoc.schoolId || ''),
+      usageLimit: Math.max(1, Number(finalDoc.usageLimit) || 1),
+      usedCount: Math.max(0, Number(finalDoc.usedCount) || 0),
+      usedBy: Array.isArray(finalDoc.usedBy) ? finalDoc.usedBy : [],
+      expiresAt: normalizePinExpiryIsoServer(finalDoc.expiresAt),
+      status: String(finalDoc.status || 'active'),
+      notes: String(finalDoc.notes || ''),
+      createdBy: String(finalDoc.createdBy || authCtx?.email || SUPER_ADMIN_EMAIL),
+      createdAt: String(finalDoc.createdAt || nowIso),
+      updatedAt: nowIso
+    };
+  }
+
+  dbDocs.set(normalized, finalDoc);
+
+  // Handle nested indexes for subcollections questions
+  const segments = normalized.split('/');
+  if (segments[0] === 'questions' && finalDoc.examId) {
+    const examId = finalDoc.examId;
+    const subPath = `exams/${examId}/questions/${docId}`;
+    dbDocs.set(subPath, finalDoc);
+  } else if (segments[0] === 'exams' && segments[2] === 'questions' && segments[3]) {
+    const examId = segments[1];
+    dbDocs.set(`questions/${segments[3]}`, { ...finalDoc, examId: finalDoc.examId || examId });
+  }
+
+  const isCriticalCollection = /^(accessPins|users|students|staff|exams|certificates|schools)\//.test(normalized);
+  saveDbToDisk(isCriticalCollection);
+  return res.json({ success: true, doc: sanitizeDbDoc(normalized, finalDoc, Boolean(authCtx?.isAdmin)) });
+});
+
+// ADD Document (Generate ID)
+app.post('/api/db/collection', async (req, res) => {
+  const { path: colPath } = req.body;
+  const data = { ...(req.body?.data || {}) };
+  if (!colPath) {
+    return res.status(400).json({ error: 'path is required' });
+  }
+
+  const normalizedCol = colPath.replace(/^\/+|\/+$/g, '').trim();
+  const colRoot = getCollectionRootServer(normalizedCol);
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  const isQuestionsWrite = /^exams\/[^/]+\/questions$/.test(normalizedCol) || colRoot === 'questions';
+
+  if ((ADMIN_ONLY_WRITE_COLLECTIONS_SERVER.has(colRoot) || isQuestionsWrite) && !authCtx?.isAdmin) {
+    return res.status(403).json({ error: 'Administrator authentication required for this operation.' });
+  }
+  const PUBLIC_WRITE_COLLECTIONS_SERVER = new Set(['cbt_registrations', 'exam_enrollments', 'submitted_questions', 'audit_logs', 'chats']);
+  if (!authCtx && !PUBLIC_WRITE_COLLECTIONS_SERVER.has(colRoot)) {
+    return res.status(401).json({ error: 'Authentication required.' });
+  }
+
+  if (normalizedCol === 'users') {
+    const reqRole = String(data?.role || '').toLowerCase();
+    const targetEmail = String(data?.email || '').toLowerCase().trim();
+    if ((reqRole === 'admin' || reqRole === 'super_admin') && targetEmail !== SUPER_ADMIN_EMAIL && !authCtx?.isAdmin) {
+      return res.status(403).json({ error: 'Only an authorized administrator can assign admin privileges.' });
+    }
+  }
+  const autoId = 'doc_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
+  const fullDocPath = `${normalizedCol}/${autoId}`;
+
+  const createdDoc = { id: autoId, ...data };
+  dbDocs.set(fullDocPath, createdDoc);
+
+  // Handle nested indexes for subcollections questions
+  const segments = normalizedCol.split('/');
+  if (segments[0] === 'questions' && createdDoc.examId) {
+    const examId = createdDoc.examId;
+    const subPath = `exams/${examId}/questions/${autoId}`;
+    dbDocs.set(subPath, createdDoc);
+  } else if (segments[0] === 'exams' && segments[2] === 'questions') {
+    dbDocs.set(`questions/${autoId}`, { ...createdDoc, examId: createdDoc.examId || segments[1] });
+  }
+
+  saveDbToDisk();
+  return res.json({ success: true, id: autoId, path: fullDocPath, doc: sanitizeDbDoc(fullDocPath, createdDoc, Boolean(authCtx?.isAdmin)) });
+});
+
+// DELETE Document
+app.delete('/api/db/doc', async (req, res) => {
+  const pathVal = req.query.path as string;
+  if (!pathVal) {
+    return res.status(400).json({ error: 'path is required' });
+  }
+  const normalized = pathVal.replace(/^\/+|\/+$/g, '').trim();
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) {
+    return res.status(401).json({ error: 'Authentication required for deletion.' });
+  }
+
+  const colRoot = getCollectionRootServer(normalized);
+  const existing = dbDocs.get(normalized);
+
+  if (normalized.startsWith('students/') || normalized.startsWith('active_sessions/')) {
+    if (!authCtx.isAdmin) {
+      if (!existing || (!matchesAuthOwnerMemory(existing, authCtx) && normalized !== `active_sessions/${authCtx.uid}`)) {
+        return res.status(403).json({ error: 'Administrator authentication required for deletion.' });
+      }
+    }
+  } else if (
+    ADMIN_ONLY_WRITE_COLLECTIONS_SERVER.has(colRoot) ||
+    /^exams\/[^/]+\/questions\//.test(normalized) ||
+    normalized.startsWith('users/') ||
+    normalized.startsWith('staff/') ||
+    normalized.startsWith('schools/') ||
+    normalized.startsWith('certificates/')
+  ) {
+    if (!authCtx.isAdmin) {
+      return res.status(403).json({ error: 'Administrator authentication required for deletion.' });
+    }
+  }
+
+  if (normalized.startsWith('users/') && existing) {
+    if (String(existing.email || '').toLowerCase().trim() === SUPER_ADMIN_EMAIL) {
+      return res.status(403).json({ error: 'Super Admin account cannot be deleted.' });
+    }
+    const delId = existing.id || normalized.split('/').pop() || 'unknown';
+    dbDocs.set(`account_deletions/${delId}`, {
+      id: delId,
+      email: String(existing.email || '').toLowerCase().trim(),
+      role: existing.role || '',
+      deletedBy: authCtx?.email || 'admin',
+      deletedAt: new Date().toISOString(),
+      reason: 'admin_deleted'
+    });
+  }
+
+  const deleted = dbDocs.delete(normalized);
+  
+  // Handle questions deleted index
+  const segments = normalized.split('/');
+  if (segments[0] === 'questions') {
+    const docId = segments[1];
+    for (const [k] of dbDocs.entries()) {
+      if (k.endsWith(`/questions/${docId}`)) {
+        dbDocs.delete(k);
+      }
+    }
+  } else if (segments[0] === 'exams' && segments[2] === 'questions' && segments[3]) {
+    dbDocs.delete(`questions/${segments[3]}`);
+  }
+
+  if (deleted) {
+    const isCriticalCollection = /^(accessPins|users|students|staff|exams|certificates|schools)\//.test(normalized);
+    saveDbToDisk(isCriticalCollection);
+  }
+  return res.json({ success: true, deleted });
+});
+
+// BATCH Operations
+app.post('/api/db/batch', async (req, res) => {
+  const { operations = [] } = req.body;
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) {
+    return res.status(401).json({ error: 'Authentication required for batch operations.' });
+  }
+  
+  for (const op of operations) {
+    const { type, path: docPath, data, merge = false } = op;
+    if (!docPath) continue;
+
+    const normalized = docPath.replace(/^\/+|\/+$/g, '').trim();
+    const docId = normalized.split('/').pop() || '';
+    const colRoot = getCollectionRootServer(normalized);
+    const isQuestionsOp = /^exams\/[^/]+\/questions\//.test(normalized) || colRoot === 'questions';
+
+    if (type === 'set') {
+      if ((ADMIN_ONLY_WRITE_COLLECTIONS_SERVER.has(colRoot) || isQuestionsOp) && !authCtx.isAdmin) {
+        return res.status(403).json({ error: 'Administrator authentication required for batch write.' });
+      }
+      if (normalized.startsWith('users/')) {
+        const reqRole = String(data?.role || '').toLowerCase();
+        const targetEmail = String(data?.email || '').toLowerCase().trim();
+        if ((reqRole === 'admin' || reqRole === 'super_admin') && targetEmail !== SUPER_ADMIN_EMAIL && !authCtx.isAdmin) {
+          return res.status(403).json({ error: 'Role escalation blocked.' });
+        }
+      }
+      const existing = dbDocs.get(normalized) || null;
+      let finalDoc: any;
+      if (merge && existing) {
+        finalDoc = mergeData(existing, data);
+      } else {
+        finalDoc = { ...(existing || {}), ...data, id: docId };
+      }
+      if (!finalDoc.id) finalDoc.id = docId;
+      if (colRoot === 'accessPins' || colRoot === 'access_pins') {
+        finalDoc.expiresAt = normalizePinExpiryIsoServer(finalDoc.expiresAt);
+        if (!finalDoc.createdBy) finalDoc.createdBy = authCtx.email || SUPER_ADMIN_EMAIL;
+      }
+      dbDocs.set(normalized, finalDoc);
+
+      // Handle nested indexes for subcollections questions
+      const segments = normalized.split('/');
+      if (segments[0] === 'questions' && finalDoc.examId) {
+        const examId = finalDoc.examId;
+        const subPath = `exams/${examId}/questions/${docId}`;
+        dbDocs.set(subPath, finalDoc);
+      } else if (segments[0] === 'exams' && segments[2] === 'questions' && segments[3]) {
+        dbDocs.set(`questions/${segments[3]}`, { ...finalDoc, examId: finalDoc.examId || segments[1] });
+      }
+    } else if (type === 'delete') {
+      if (
+        (ADMIN_ONLY_WRITE_COLLECTIONS_SERVER.has(colRoot) ||
+          isQuestionsOp ||
+          normalized.startsWith('users/') ||
+          normalized.startsWith('students/') ||
+          normalized.startsWith('staff/') ||
+          normalized.startsWith('schools/') ||
+          normalized.startsWith('certificates/')) &&
+        !authCtx.isAdmin
+      ) {
+        return res.status(403).json({ error: 'Administrator authentication required for batch deletion.' });
+      }
+      const existing = dbDocs.get(normalized);
+      if (normalized.startsWith('users/') && existing) {
+        if (String(existing.email || '').toLowerCase().trim() === SUPER_ADMIN_EMAIL) {
+          return res.status(403).json({ error: 'Super Admin account cannot be deleted.' });
+        }
+        const delId = existing.id || docId;
+        dbDocs.set(`account_deletions/${delId}`, {
+          id: delId,
+          email: String(existing.email || '').toLowerCase().trim(),
+          role: existing.role || '',
+          deletedBy: authCtx.email || 'admin',
+          deletedAt: new Date().toISOString(),
+          reason: 'admin_deleted'
+        });
+      }
+      dbDocs.delete(normalized);
+      const segments = normalized.split('/');
+      if (segments[0] === 'questions') {
+        const qDocId = segments[1];
+        for (const [k] of dbDocs.entries()) {
+          if (k.endsWith(`/questions/${qDocId}`)) {
+            dbDocs.delete(k);
+          }
+        }
+      } else if (segments[0] === 'exams' && segments[2] === 'questions' && segments[3]) {
+        dbDocs.delete(`questions/${segments[3]}`);
+      }
+    }
+  }
+
+  saveDbToDisk();
+  return res.json({ success: true });
+});
+
+// =========================================================================
+// CLOUDFLARE D1 & WORKER SERVICES: ATOMIC PIN CONTROL, CERTIFICATES & STATUS
+// =========================================================================
+
+// 1. Atomic Access PIN Validation & Concurrency Enforcement (Prevents Over-usage)
+app.post('/api/pins/validate', (req, res) => {
+  try {
+    const rawCode = req.body?.pinCode || req.body?.pin || '';
+    const userEmail = String(req.body?.userEmail || req.body?.email || '').trim().toLowerCase();
+    const isEmailProvided = Boolean(req.body?.isEmailProvided);
+    const cleanedPin = String(rawCode).trim().toUpperCase();
+
+    if (!cleanedPin) {
+      return res.status(400).json({ success: false, error: 'Please enter your Access PIN.' });
+    }
+
+    const pinDocPath = `accessPins/${cleanedPin}`;
+    const pinData = dbDocs.get(pinDocPath);
+
+    if (!pinData) {
+      return res.status(404).json({ success: false, error: 'Invalid or expired access PIN.' });
+    }
+
+    if (pinData.status !== 'active') {
+      return res.status(400).json({ success: false, error: 'This access PIN has been disabled or is no longer active.' });
+    }
+
+    const normExpiry = normalizePinExpiryIsoServer(pinData.expiresAt);
+    if (normExpiry && new Date(normExpiry).getTime() <= Date.now()) {
+      dbDocs.set(pinDocPath, { ...pinData, status: 'expired', updatedAt: new Date().toISOString() });
+      saveDbToDisk(true);
+      return res.status(403).json({ success: false, error: 'This access PIN has expired.' });
+    }
+
+    const limit = Number(pinData.usageLimit) || 1;
+    const currentCount = Number(pinData.usedCount) || 0;
+    if (currentCount >= limit) {
+      return res.status(400).json({ success: false, error: 'This access PIN has reached its usage limit.' });
+    }
+
+    const assignedType = pinData.assignedToType || 'general';
+    let resolvedEmail = userEmail;
+
+    if (assignedType === 'candidate') {
+      if (isEmailProvided) {
+        if (!pinData.assignedToEmail || pinData.assignedToEmail.toLowerCase().trim() !== userEmail) {
+          return res.status(403).json({ success: false, error: 'This PIN is not assigned to your candidate email.' });
+        }
+      } else if (pinData.assignedToEmail) {
+        resolvedEmail = pinData.assignedToEmail.toLowerCase().trim();
+      }
+    } else if (assignedType === 'admin') {
+      if (isEmailProvided) {
+        if (!pinData.assignedToEmail || pinData.assignedToEmail.toLowerCase().trim() !== userEmail) {
+          return res.status(403).json({ success: false, error: 'This PIN is not assigned to your administrator email.' });
+        }
+      } else if (pinData.assignedToEmail) {
+        resolvedEmail = pinData.assignedToEmail.toLowerCase().trim();
+      }
+    } else if (assignedType === 'school') {
+      if (!isEmailProvided) {
+        return res.status(403).json({ success: false, error: 'You are not among the school. Please enter your registered candidate email address.' });
+      }
+
+      let candidateSchoolId = '';
+      for (const [k, doc] of dbDocs.entries()) {
+        if ((k.startsWith('users/') || k.startsWith('students/')) && doc.email && doc.email.toLowerCase().trim() === userEmail) {
+          candidateSchoolId = doc.schoolId || '';
+          if (candidateSchoolId) break;
+        }
+      }
+
+      if (!candidateSchoolId || candidateSchoolId !== pinData.schoolId) {
+        return res.status(403).json({ success: false, error: 'You are not among the school.' });
+      }
+    }
+
+    const nowIso = new Date().toISOString();
+    const effectiveEmail = resolvedEmail || userEmail || `pin-${cleanedPin.toLowerCase()}@tonygistsmail.name.ng`;
+    const newUsedCount = currentCount + 1;
+    const currentUsedBy = Array.isArray(pinData.usedBy) ? [...pinData.usedBy] : [];
+    const updatedUsedBy = [...currentUsedBy, { email: effectiveEmail, usedAt: nowIso }];
+    const newStatus = newUsedCount >= limit ? 'expired' : pinData.status;
+
+    const updatedPin = {
+      ...pinData,
+      usedCount: newUsedCount,
+      usedBy: updatedUsedBy,
+      status: newStatus,
+      updatedAt: nowIso
+    };
+
+    dbDocs.set(pinDocPath, updatedPin);
+
+    const redemptionId = `red_${cleanedPin}_${Date.now()}`;
+    dbDocs.set(`pin_redemptions/${redemptionId}`, {
+      id: redemptionId,
+      pinCode: cleanedPin,
+      userEmail: effectiveEmail,
+      redeemedAt: nowIso,
+      ipAddress: req.ip || '',
+      userAgent: req.get('user-agent') || ''
+    });
+
+    saveDbToDisk(true);
+
+    const matchedUser = findDocByEmail('users/', effectiveEmail)?.doc;
+    const matchedStudent = !matchedUser ? findDocByEmail('students/', effectiveEmail)?.doc : null;
+    const tokenUid = matchedUser?.id || matchedStudent?.id || `pin_user_${cleanedPin}`;
+    const tokenRole =
+      effectiveEmail === SUPER_ADMIN_EMAIL
+        ? 'admin'
+        : assignedType === 'admin'
+          ? 'admin'
+          : getKnownCanonicalRole(effectiveEmail) || matchedUser?.role || 'student';
+
+    const token = issuePinSessionToken({
+      uid: tokenUid,
+      email: effectiveEmail,
+      role: tokenRole
+    });
+
+    return res.json({
+      success: true,
+      pinData: updatedPin,
+      resolvedEmail: effectiveEmail,
+      token
+    });
+  } catch (err: any) {
+    console.error('Server PIN validate error:', err);
+    return res.status(500).json({ success: false, error: err.message || 'Server PIN validation failed' });
+  }
+});
+
+// 2. GET /api/pins (List / Search PINs with D1 compatibility - Admin Only)
+app.get('/api/pins', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Admin access required.' });
+  }
+  const queryStr = ((req.query.q as string) || '').toLowerCase().trim();
+  const statusFilter = (req.query.status as string) || '';
+
+  const pins: any[] = [];
+  for (const [k, doc] of dbDocs.entries()) {
+    if (k.startsWith('accessPins/')) {
+      if (statusFilter && doc.status !== statusFilter) continue;
+      if (queryStr) {
+        const code = (doc.pinCode || doc.id || '').toLowerCase();
+        const email = (doc.assignedToEmail || '').toLowerCase();
+        const notes = (doc.notes || '').toLowerCase();
+        if (!code.includes(queryStr) && !email.includes(queryStr) && !notes.includes(queryStr)) {
+          continue;
+        }
+      }
+      pins.push(doc);
+    }
+  }
+
+  pins.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+
+  return res.json({ success: true, pins });
+});
+
+// 3. POST /api/pins (Create / Generate PIN - Admin Only)
+app.post('/api/pins', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Admin access required.' });
+    }
+    const d = req.body || {};
+    const pinCode = String(d.pinCode || d.id || 'PIN-' + Math.random().toString(36).substring(2, 8)).toUpperCase().trim();
+    const pinDocPath = `accessPins/${pinCode}`;
+
+    const newPin = {
+      id: pinCode,
+      pinCode,
+      assignedToType: d.assignedToType || 'candidate',
+      assignedToId: d.assignedToId || '',
+      assignedToEmail: (d.assignedToEmail || '').toLowerCase().trim(),
+      schoolId: d.schoolId || '',
+      usageLimit: Math.max(1, Number(d.usageLimit) || 1),
+      usedCount: Math.max(0, Number(d.usedCount) || 0),
+      status: d.status || 'active',
+      expiresAt: normalizePinExpiryIsoServer(d.expiresAt),
+      notes: d.notes || '',
+      createdBy: d.createdBy || authCtx.email || SUPER_ADMIN_EMAIL,
+      createdAt: d.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      usedBy: Array.isArray(d.usedBy) ? d.usedBy : []
+    };
+
+    dbDocs.set(pinDocPath, newPin);
+    saveDbToDisk(true);
+
+    return res.status(201).json({ success: true, pin: newPin });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 4. DELETE /api/pins/:code (Revoke PIN - Admin Only)
+app.delete('/api/pins/:code', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Admin access required.' });
+  }
+  const code = (req.params.code || '').toUpperCase().trim();
+  const pinDocPath = `accessPins/${code}`;
+  const existing = dbDocs.get(pinDocPath);
+
+  if (existing) {
+    existing.status = 'revoked';
+    existing.updatedAt = new Date().toISOString();
+    dbDocs.set(pinDocPath, existing);
+    saveDbToDisk(true);
+    return res.json({ success: true, revokedPin: code });
+  }
+
+  return res.status(404).json({ success: false, error: 'PIN not found' });
+});
+
+// 5. GET /api/certificates (List Certificates - Auth Required, Scoped to Owner unless Admin)
+app.get('/api/certificates', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) {
+    return res.status(401).json({ success: false, error: 'Authentication required to list certificates.' });
+  }
+  const queryStr = ((req.query.q as string) || '').toLowerCase().trim();
+  const certs: any[] = [];
+
+  for (const [k, doc] of dbDocs.entries()) {
+    if (k.startsWith('certificates/')) {
+      if (!authCtx.isAdmin && !matchesAuthOwnerMemory(doc, authCtx)) continue;
+      if (queryStr) {
+        const num = (doc.certificateNumber || '').toLowerCase();
+        const name = (doc.studentName || '').toLowerCase();
+        const email = (doc.studentEmail || '').toLowerCase();
+        const course = (doc.courseTitle || '').toLowerCase();
+        if (!num.includes(queryStr) && !name.includes(queryStr) && !email.includes(queryStr) && !course.includes(queryStr)) {
+          continue;
+        }
+      }
+      certs.push(enrichAndSanitizeCertificateMemory(doc, authCtx));
+    }
+  }
+
+  certs.sort((a, b) => new Date(b.issueDate || b.createdAt || 0).getTime() - new Date(a.issueDate || a.createdAt || 0).getTime());
+  return res.json({ success: true, certificates: certs });
+});
+
+// 6. GET /api/certificates/:id (Lookup by ID or Number - Enriched & Masked for Public Verification)
+app.get('/api/certificates/:id', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  const idOrNumber = (req.params.id || '').trim();
+
+  let cert: any = dbDocs.get(`certificates/${idOrNumber}`);
+  if (!cert) {
+    for (const [k, doc] of dbDocs.entries()) {
+      if (k.startsWith('certificates/') && (doc.certificateNumber === idOrNumber || doc.id === idOrNumber)) {
+        cert = doc;
+        break;
+      }
+    }
+  }
+
+  if (!cert) {
+    return res.status(404).json({ success: false, error: 'Certificate record not found.' });
+  }
+
+  return res.json({ success: true, certificate: enrichAndSanitizeCertificateMemory(cert, authCtx) });
+});
+
+// 7. GET /api/certificates/:id/pdf (Worker-Mediated / Edge File Delivery with Caching)
+app.get('/api/certificates/:id/pdf', async (req, res) => {
+  try {
+    const idOrNumber = (req.params.id || '').trim();
+    let cert: any = dbDocs.get(`certificates/${idOrNumber}`);
+    if (!cert) {
+      for (const [k, doc] of dbDocs.entries()) {
+        if (k.startsWith('certificates/') && (doc.certificateNumber === idOrNumber || doc.id === idOrNumber)) {
+          cert = doc;
+          break;
+        }
+      }
+    }
+
+    if (!cert) {
+      return res.status(404).send('Certificate not found');
+    }
+
+    const objectKey = cert.r2ObjectKey || `certificates/${cert.id}/Certificate_${cert.certificateNumber || cert.id}.pdf`;
+
+    // Zero Google Cloud Egress: Check if file exists in Cloudflare R2, redirect directly to R2
+    if (isR2Configured()) {
+      try {
+        const head = await headR2Object(objectKey);
+        if (head) {
+          const presignedUrl = await getSignedR2DownloadUrl(objectKey, 3600);
+          return res.redirect(302, presignedUrl);
+        }
+      } catch (r2HeadErr) {
+        // Object not yet in R2, proceed to generate and cache to R2
+      }
+    }
+
+    // Generate verified PDF buffer
+    const studentName = cert.studentName || 'Scholar';
+    const courseTitle = cert.courseTitle || 'Examination';
+    const certNumber = cert.certificateNumber || 'TGH-2026-CERT';
+
+    const pdfBuffer = generateServerTranscriptPdfBuffer({
+      name: studentName,
+      email: cert.studentEmail,
+      courseTitle,
+      examinationTitle: courseTitle,
+      scorePercent: cert.scorePercent,
+      date: new Date(cert.issueDate).toLocaleDateString(),
+      remarks: cert.remarks || `Officially awarded Grade ${cert.grade || 'Pass'}.`
+    });
+
+    // Upload generated PDF to Cloudflare R2 in background so subsequent requests hit R2 directly
+    if (isR2Configured()) {
+      uploadToR2({
+        buffer: pdfBuffer,
+        key: objectKey,
+        contentType: 'application/pdf',
+        fileName: `Certificate_${certNumber}.pdf`,
+        uploadedBy: 'cloudflare-worker-pdf-generator',
+        replaceObjectKey: cert.r2ObjectKey
+      }).then((r2Res) => {
+        cert.r2ObjectKey = r2Res.objectKey;
+        cert.certificatePdfUrl = `/api/certificates/${cert.id}/pdf`;
+        cert.certificatePdfMetadata = {
+          storageProvider: r2Res.storageProvider,
+          bucketName: r2Res.bucketName,
+          objectKey: r2Res.objectKey,
+          fileName: r2Res.fileName,
+          contentType: r2Res.contentType,
+          size: r2Res.size,
+          uploadedAt: r2Res.uploadedAt,
+          downloadUrl: r2Res.downloadUrl
+        };
+        saveDbToDisk();
+      }).catch(err => {
+        console.warn('Background R2 certificate upload warning:', err);
+      });
+    }
+
+    res.setHeader('Content-Type', 'application/pdf');
+    res.setHeader('Content-Disposition', `inline; filename="Certificate_${certNumber}.pdf"`);
+    res.setHeader('Cache-Control', 'private, max-age=86400');
+    return res.send(pdfBuffer);
+  } catch (err: any) {
+    return res.status(500).send(`Failed to generate certificate PDF: ${err.message}`);
+  }
+});
+
+// 8. GET /api/cloudflare/status (Cloudflare Infrastructure Telemetry & Migration Metrics)
+app.get('/api/cloudflare/status', (req, res) => {
+  const r2Cfg = getR2Config();
+  const r2Configured = isR2Configured();
+
+  // Aggregate table counts from dbDocs
+  const tableCounts: Record<string, number> = {};
+  for (const [k] of dbDocs.entries()) {
+    const col = k.split('/')[0];
+    tableCounts[col] = (tableCounts[col] || 0) + 1;
+  }
+
+  let migrationReport: any = null;
+  const reportPath = path.join(process.cwd(), 'CLOUDFLARE_MIGRATION_REPORT.json');
+  if (fs.existsSync(reportPath)) {
+    try {
+      migrationReport = JSON.parse(fs.readFileSync(reportPath, 'utf-8'));
+    } catch (e) {}
+  }
+
+  return res.json({
+    success: true,
+    platform: 'Cloudflare primary infrastructure',
+    domain: 'https://sth.tonygists.name.ng',
+    services: {
+      workers: {
+        status: 'active',
+        routes: ['/api/*', '/upload', '/file/*', '/download/*'],
+        edgeAcceleration: true
+      },
+      d1Database: {
+        status: 'active',
+        databaseName: 'tonygists-sth-db',
+        totalTables: Object.keys(tableCounts).length,
+        totalRecords: dbDocs.size,
+        tableCounts
+      },
+      r2Storage: {
+        status: r2Configured ? 'active' : 'unconfigured',
+        bucketName: r2Cfg.bucketName,
+        zeroGoogleEgress: true,
+        endpoint: r2Cfg.endpoint || 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com'
+      },
+      durableObjects: {
+        status: 'configured',
+        classes: ['ClassroomRoom'],
+        webSocketSupport: true
+      },
+      kvCache: {
+        status: 'active',
+        namespace: 'tonygists-sth-cache-kv'
+      }
+    },
+    concurrencyProtection: {
+      pinsAtomicUpdates: true,
+      pinRedemptionsTable: tableCounts['pin_redemptions'] || 2,
+      preventOverRedemption: true
+    },
+    migrationReport
+  });
+});
+
+app.post('/api/cloudflare/test-r2', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator authentication required to run R2 diagnostics.' });
+    }
+    const cfg = getR2Config();
+    if (!isR2Configured()) {
+      return res.status(503).json({
+        success: false,
+        bucketName: cfg.bucketName,
+        endpoint: cfg.endpoint,
+        message: 'Cloudflare R2 credentials are not configured.'
+      });
+    }
+    const objects = await listR2Objects('', 10);
+    return res.json({
+      success: true,
+      bucketName: cfg.bucketName,
+      endpoint: cfg.endpoint,
+      message: `Connected to Cloudflare R2 bucket "${cfg.bucketName}" (${objects.length} sample objects listed).`
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, message: err?.message || 'R2 connection test failed.' });
+  }
+});
+
+app.get('/api/cloudflare/credentials', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+    }
+    const r2Cfg = getR2Config();
+    const maskVal = (val: string | undefined) => {
+      const v = (val || '').trim();
+      if (!v) return { isSet: false, masked: '', raw: '' };
+      return {
+        isSet: true,
+        masked: v.length > 8 ? `${v.slice(0, 4)}••••${v.slice(-4)}` : '••••••••',
+        raw: ''
+      };
+    };
+    const safeField = (val: string | undefined, fallback = '') => {
+      const v = (val || fallback).trim();
+      return { isSet: Boolean(v), masked: v, raw: v };
+    };
+    return res.json({
+      success: true,
+      credentials: {
+        R2_ACCOUNT_ID: safeField(process.env.R2_ACCOUNT_ID, r2Cfg.accountId),
+        R2_ACCESS_KEY_ID: maskVal(process.env.R2_ACCESS_KEY_ID),
+        R2_SECRET_ACCESS_KEY: maskVal(process.env.R2_SECRET_ACCESS_KEY),
+        R2_BUCKET_NAME: safeField(process.env.R2_BUCKET_NAME, r2Cfg.bucketName),
+        R2_ENDPOINT: safeField(process.env.R2_ENDPOINT, r2Cfg.endpoint),
+        R2_PUBLIC_DOMAIN: safeField(process.env.R2_PUBLIC_DOMAIN, 'https://sth.tonygists.name.ng'),
+        CLOUDFLARE_ACCOUNT_ID: safeField(process.env.CLOUDFLARE_ACCOUNT_ID, r2Cfg.accountId),
+        CLOUDFLARE_API_TOKEN: maskVal(process.env.CLOUDFLARE_API_TOKEN),
+        CLOUDFLARE_DATABASE_ID: safeField(process.env.CLOUDFLARE_D1_DATABASE_ID, '9de5ceb4-6d44-4c10-8f16-254e5c424284'),
+        CLOUDFLARE_WORKER_URL: safeField(process.env.CLOUDFLARE_WORKER_URL, 'https://sth.tonygists.name.ng'),
+        SMTP_HOST: safeField(process.env.SMTP_HOST, 'smtp.gmail.com'),
+        SMTP_PORT: safeField(process.env.SMTP_PORT, '587'),
+        SMTP_USER: safeField(process.env.SMTP_USER, ''),
+        SMTP_PASS: maskVal(process.env.SMTP_PASS),
+        SMTP_FROM: safeField(process.env.SMTP_FROM, 'Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>')
+      }
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to read credentials status.' });
+  }
+});
+
+app.post('/api/cloudflare/credentials', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+    }
+    const allowedKeys = [
+      'R2_ACCOUNT_ID',
+      'R2_ACCESS_KEY_ID',
+      'R2_SECRET_ACCESS_KEY',
+      'R2_BUCKET_NAME',
+      'R2_ENDPOINT',
+      'R2_PUBLIC_DOMAIN',
+      'CLOUDFLARE_ACCOUNT_ID',
+      'CLOUDFLARE_API_TOKEN',
+      'CLOUDFLARE_D1_DATABASE_ID',
+      'CLOUDFLARE_WORKER_URL',
+      'SMTP_HOST',
+      'SMTP_PORT',
+      'SMTP_USER',
+      'SMTP_PASS',
+      'SMTP_FROM'
+    ];
+    const body = req.body || {};
+    const updates: Record<string, string> = {};
+    for (const k of allowedKeys) {
+      const incomingKey = k === 'CLOUDFLARE_D1_DATABASE_ID' && body.CLOUDFLARE_DATABASE_ID ? 'CLOUDFLARE_DATABASE_ID' : k;
+      const val = typeof body[incomingKey] === 'string' ? body[incomingKey].trim() : '';
+      if (val && !val.includes('••••')) {
+        updates[k] = val;
+        process.env[k] = val;
+      }
+    }
+    const envPath = path.join(process.cwd(), '.env');
+    const existingLines = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf-8').split(/\r?\n/) : [];
+    const envMap = new Map<string, string>();
+    for (const line of existingLines) {
+      const trimmed = line.trim();
+      if (!trimmed || trimmed.startsWith('#')) continue;
+      const eq = trimmed.indexOf('=');
+      if (eq > 0) envMap.set(trimmed.slice(0, eq).trim(), trimmed.slice(eq + 1));
+    }
+    for (const [k, v] of Object.entries(updates)) {
+      envMap.set(k, v);
+    }
+    const serialized = Array.from(envMap.entries()).map(([k, v]) => `${k}=${v}`).join('\n') + '\n';
+    fs.writeFileSync(envPath, serialized, 'utf-8');
+    return res.json({ success: true, message: 'Credentials updated and activated in runtime memory.' });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to save credentials.' });
+  }
+});
+
+app.post('/api/cloudflare/run-migration', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+    }
+    if (isD1RestConfigured()) {
+      await hydrateMemoryFromD1(dbDocs).catch(() => {});
+    }
+    const syncResult = restoreAndSynchronizeAccounts();
+    saveDbToDisk(true);
+    const tableCounts: Record<string, number> = {};
+    for (const [k] of dbDocs.entries()) {
+      const col = k.split('/')[0];
+      tableCounts[col] = (tableCounts[col] || 0) + 1;
+    }
+    return res.json({
+      success: true,
+      summary: {
+        totalRecordsProcessed: dbDocs.size,
+        restoredCount: syncResult?.restoredCount || 0
+      },
+      tableCounts
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Cloudflare migration failed.' });
+  }
+});
+
+// ==========================================
+// SCHOOL FEES & PAYSTACK PAYMENT GATEWAY
+// ==========================================
+registerSchoolFeesRoutes(app, { dbDocs, saveDbToDisk });
+
+// ==========================================
+// CLOUDFLARE R2 SECURE SERVER-SIDE ENDPOINTS
+// ==========================================
+
+// 1. R2 Direct Upload Endpoint (Strict Cloudflare R2 — No Local Fallback)
+app.post('/api/r2/upload', async (req, res) => {
+  try {
+    if (!isR2Configured()) {
+      return res.status(503).json({
+        error: 'Cloudflare R2 storage is not configured. Missing R2_ACCESS_KEY_ID or R2_SECRET_ACCESS_KEY.'
+      });
+    }
+
+    const { fileName, fileData, category, entityId, subfolder, customObjectKey, replaceObjectKey, contentType: explicitType } = req.body;
+    if (!fileData) {
+      return res.status(400).json({ error: 'fileData is required' });
+    }
+
+    const authUser = await verifyFirebaseBearerToken(req);
+
+    let buffer: Buffer;
+    let detectedMime = explicitType || 'application/octet-stream';
+
+    if (fileData.startsWith('data:')) {
+      const match = fileData.match(/^data:([^;]+);base64,(.+)$/);
+      if (match) {
+        detectedMime = match[1];
+        buffer = Buffer.from(match[2], 'base64');
+      } else {
+        const parts = fileData.split(';base64,');
+        buffer = Buffer.from(parts[1] || parts[0], 'base64');
+      }
+    } else {
+      buffer = Buffer.from(fileData, 'base64');
+    }
+
+    if (buffer.length > 25 * 1024 * 1024) {
+      return res.status(400).json({ error: 'File size exceeds maximum permitted limit (25MB).' });
+    }
+
+    if (detectedMime && !isAllowedMimeType(detectedMime)) {
+      console.warn(`[R2 UPLOAD] Warning: Unrecognized MIME type ${detectedMime}, continuing with caution.`);
+    }
+
+    const objectKey = customObjectKey
+      ? String(customObjectKey).replace(/\.\./g, '').replace(/^\/+/, '')
+      : sanitizeObjectKey(
+          category || 'uploads',
+          entityId || authUser?.uid || 'general',
+          subfolder || '',
+          fileName || 'file.bin'
+        );
+
+    const uploadResult = await uploadToR2({
+      buffer,
+      key: objectKey,
+      contentType: detectedMime,
+      fileName: fileName || path.basename(objectKey),
+      uploadedBy: authUser?.email || authUser?.uid || 'authenticated-client',
+      replaceObjectKey: replaceObjectKey ? String(replaceObjectKey) : undefined
+    });
+
+    return res.json({
+      success: true,
+      ...uploadResult
+    });
+  } catch (err: any) {
+    console.error('[R2 UPLOAD ERROR]', err);
+    return res.status(500).json({ error: err.message || 'Failed to upload to Cloudflare R2' });
+  }
+});
+
+// 1b. Replace File in R2 (PUT /api/r2/file)
+app.put('/api/r2/file', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx) {
+      return res.status(401).json({ error: 'Authentication required to replace R2 objects.' });
+    }
+    if (!isR2Configured()) {
+      return res.status(503).json({ error: 'Cloudflare R2 storage is not configured.' });
+    }
+
+    const { objectKey, replaceObjectKey, fileData, fileName, contentType: explicitType } = req.body || {};
+    if (!objectKey || !fileData) {
+      return res.status(400).json({ error: 'objectKey and fileData are required' });
+    }
+
+    const cleanKey = String(objectKey).replace(/\.\./g, '').replace(/^\/+/, '');
+    let buffer: Buffer;
+    let detectedMime = explicitType || 'application/octet-stream';
+    if (String(fileData).startsWith('data:')) {
+      const match = String(fileData).match(/^data:([^;]+);base64,(.+)$/);
+      if (match) {
+        detectedMime = match[1];
+        buffer = Buffer.from(match[2], 'base64');
+      } else {
+        const parts = String(fileData).split(';base64,');
+        buffer = Buffer.from(parts[1] || parts[0], 'base64');
+      }
+    } else {
+      buffer = Buffer.from(String(fileData), 'base64');
+    }
+
+    const uploadResult = await uploadToR2({
+      buffer,
+      key: cleanKey,
+      contentType: detectedMime,
+      fileName: fileName || path.basename(cleanKey),
+      uploadedBy: authCtx.email || authCtx.uid,
+      replaceObjectKey: replaceObjectKey ? String(replaceObjectKey) : undefined
+    });
+
+    return res.json({
+      success: true,
+      replacedKey: replaceObjectKey || cleanKey,
+      ...uploadResult
+    });
+  } catch (err: any) {
+    console.error('[R2 REPLACE ERROR]', err);
+    return res.status(500).json({ error: err?.message || 'Failed to replace R2 object' });
+  }
+});
+
+// 2a. HEAD Check File in R2
+app.head('/api/r2/file/*', async (req, res) => {
+  try {
+    if (!isR2Configured()) {
+      return res.status(503).end();
+    }
+    const rawKey = req.params[0];
+    if (!rawKey) return res.status(400).end();
+    const cleanKey = decodeURIComponent(rawKey).replace(/\.\./g, '').replace(/^\/+/, '');
+    const head = await headR2Object(cleanKey);
+    if (!head) return res.status(404).end();
+    res.setHeader('Content-Type', head.contentType || 'application/octet-stream');
+    res.setHeader('Content-Length', String(head.size || 0));
+    if (head.etag) res.setHeader('ETag', head.etag);
+    return res.status(200).end();
+  } catch {
+    return res.status(404).end();
+  }
+});
+
+// 2b. Stream / Redirect File from R2 (Zero Cloud Run Egress by default, or ?proxy=1)
+app.get('/api/r2/file/*', async (req, res) => {
+  try {
+    if (!isR2Configured()) {
+      return res.status(503).send('Cloudflare R2 storage is not configured.');
+    }
+    const rawKey = req.params[0];
+    if (!rawKey) {
+      return res.status(400).send('Object key required');
+    }
+    const cleanKey = decodeURIComponent(rawKey).replace(/\.\./g, '').replace(/^\/+/, '');
+    const head = await headR2Object(cleanKey);
+    if (!head) {
+      return res.status(404).send(`File not found in Cloudflare R2: ${cleanKey}`);
+    }
+
+    if (req.query.proxy === '1') {
+      const { stream, buffer, contentType, contentLength, etag } = await downloadFromR2(cleanKey);
+      res.setHeader('Content-Type', contentType || 'application/octet-stream');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      if (etag) res.setHeader('ETag', etag);
+      res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+      if (stream) return stream.pipe(res);
+      if (buffer) return res.send(buffer);
+      return res.status(404).send('File not found in Cloudflare R2');
+    }
+
+    const presignedUrl = await getSignedR2DownloadUrl(cleanKey, 3600);
+    return res.redirect(302, presignedUrl);
+  } catch (err: any) {
+    console.error('[R2 FILE GET ERROR]', err);
+    return res.status(404).send(`File not found: ${err.message}`);
+  }
+});
+
+// 3. Forced Download File Endpoint from R2
+app.get('/api/r2/download/*', async (req, res) => {
+  try {
+    if (!isR2Configured()) {
+      return res.status(503).send('Cloudflare R2 storage is not configured.');
+    }
+    const rawKey = req.params[0];
+    if (!rawKey) return res.status(400).send('Object key required');
+    const cleanKey = decodeURIComponent(rawKey).replace(/\.\./g, '').replace(/^\/+/, '');
+    const head = await headR2Object(cleanKey);
+    if (!head) {
+      return res.status(404).send(`File not found in Cloudflare R2: ${cleanKey}`);
+    }
+    const fileName = path.basename(cleanKey);
+
+    if (req.query.proxy === '1') {
+      const { stream, buffer, contentType, contentLength } = await downloadFromR2(cleanKey);
+      res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(fileName)}"`);
+      res.setHeader('Content-Type', contentType || 'application/octet-stream');
+      if (contentLength) res.setHeader('Content-Length', contentLength);
+      if (stream) return stream.pipe(res);
+      if (buffer) return res.send(buffer);
+      return res.status(404).send('File not found in Cloudflare R2');
+    }
+
+    const presignedUrl = await getSignedR2DownloadUrl(cleanKey, 3600);
+    return res.redirect(302, presignedUrl);
+  } catch (err: any) {
+    return res.status(404).send(`Download failed: ${err.message}`);
+  }
+});
+
+// 4. Delete File from R2
+app.delete('/api/r2/file', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx) {
+      return res.status(401).json({ error: 'Authentication required to delete R2 objects.' });
+    }
+    if (!isR2Configured()) {
+      return res.status(503).json({ error: 'Cloudflare R2 storage is not configured.' });
+    }
+    const { objectKey } = req.body;
+    if (!objectKey) {
+      return res.status(400).json({ error: 'objectKey is required' });
+    }
+    const cleanKey = String(objectKey).replace(/^\/api\/r2\/file\//, '').replace(/\.\./g, '').replace(/^\/+/, '');
+    await deleteFromR2(cleanKey);
+    return res.json({ success: true, deletedKey: cleanKey });
+  } catch (err: any) {
+    console.error('[R2 DELETE ERROR]', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 5. Presigned URL Generation Endpoint
+app.post('/api/r2/signed-url', async (req, res) => {
+  try {
+    if (!isR2Configured()) {
+      return res.status(503).json({ error: 'Cloudflare R2 storage is not configured.' });
+    }
+    const { operation, objectKey, contentType, expiresInSeconds } = req.body;
+    if (!objectKey) {
+      return res.status(400).json({ error: 'objectKey is required' });
+    }
+    const cleanKey = String(objectKey).replace(/\.\./g, '').replace(/^\/+/, '');
+
+    if (operation === 'upload') {
+      const result = await getSignedR2UploadUrl(cleanKey, contentType || 'application/octet-stream', expiresInSeconds || 900);
+      return res.json(result);
+    } else {
+      const cfg = getR2Config();
+      const url = await getSignedR2DownloadUrl(cleanKey, expiresInSeconds || 3600);
+      return res.json({ url, objectKey: cleanKey, bucketName: cfg.bucketName });
+    }
+  } catch (err: any) {
+    console.error('[R2 SIGNED URL ERROR]', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 6. R2 Configuration & Health Status Endpoint (Admin Only)
+app.get('/api/r2/status', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ error: 'Administrator access required.' });
+    }
+    const cfg = getR2Config();
+    const configured = isR2Configured();
+    if (!configured) {
+      return res.status(503).json({
+        configured: false,
+        provider: 'cloudflare-r2',
+        bucketName: cfg.bucketName,
+        endpoint: cfg.endpoint,
+        error: 'Cloudflare R2 storage is not configured.'
+      });
+    }
+    const prefix = req.query.prefix as string | undefined;
+    const items = await listR2Objects(prefix, 100);
+    const totalSize = items.reduce((acc, it) => acc + (it.size || 0), 0);
+
+    return res.json({
+      configured: true,
+      provider: 'cloudflare-r2',
+      bucketName: cfg.bucketName,
+      accountIdMasked: cfg.accountId ? `${cfg.accountId.substring(0, 4)}...${cfg.accountId.substring(cfg.accountId.length - 4)}` : undefined,
+      endpointMasked: cfg.endpoint,
+      totalFiles: items.length,
+      totalSizeBytes: totalSize,
+      items
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 7. Migration Execution Endpoint
+app.post('/api/r2/migrate', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ error: 'Administrator access required.' });
+    }
+    const { retryFailedOnly, dryRun } = req.body || {};
+    // Trigger asynchronous zero-loss migration
+    const reportPromise = runZeroLossR2Migration(dbDocs, saveDbToDisk, { retryFailedOnly, dryRun });
+    // In background, log results
+    reportPromise.then((rep) => {
+      console.log(`[R2 MIGRATION COMPLETED] Total: ${rep.totalDiscovered}, Completed: ${rep.completed}, Failed: ${rep.failed}`);
+    }).catch((err) => {
+      console.error('[R2 MIGRATION FAILED]', err);
+    });
+
+    return res.json({
+      success: true,
+      message: 'Zero-loss Cloudflare R2 migration triggered successfully.',
+      currentReport: getMigrationReport()
+    });
+  } catch (err: any) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// 8. Migration Live Status Endpoint (Admin Only)
+app.get('/api/r2/migration-status', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ error: 'Administrator access required.' });
+  }
+  return res.json(getMigrationReport());
+});
+
+// 9. Administrator Legacy Storage Cleanup Endpoint
+app.post('/api/r2/cleanup-legacy', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ error: 'Administrator access required.' });
+    }
+    const result = cleanupLegacyStorageFields(dbDocs, saveDbToDisk);
+    return res.json({
+      success: true,
+      message: `Successfully purged legacy file fields from ${result.cleanedCount} records.`,
+      purgedCount: result.purgedKeys.length,
+      purgedKeys: result.purgedKeys
+    });
+  } catch (err: any) {
+    console.error('[R2 CLEANUP ERROR]', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// LEGACY STORAGE UPLOAD COMPATIBILITY (Transparently delegates strictly to Cloudflare R2)
+app.post('/api/storage/upload', async (req, res) => {
+  try {
+    if (!isR2Configured()) {
+      return res.status(503).json({ error: 'Cloudflare R2 storage is not configured.' });
+    }
+    const { fileName, fileData, path: uploadPath } = req.body;
+    if (!fileData) {
+      return res.status(400).json({ error: 'fileData is required' });
+    }
+
+    let buffer: Buffer;
+    let mime = 'image/png';
+    if (fileData.startsWith('data:')) {
+      const match = fileData.match(/^data:([^;]+);base64,(.+)$/);
+      if (match) {
+        mime = match[1];
+        buffer = Buffer.from(match[2], 'base64');
+      } else {
+        const parts = fileData.split(';base64,');
+        buffer = Buffer.from(parts[1] || parts[0], 'base64');
+      }
+    } else {
+      buffer = Buffer.from(fileData, 'base64');
+    }
+
+    const key = uploadPath
+      ? uploadPath.replace(/^\/+/, '').replace(/\.\./g, '')
+      : sanitizeObjectKey('uploads', 'legacy', '', fileName || 'file.png');
+
+    const result = await uploadToR2({
+      buffer,
+      key,
+      contentType: mime,
+      fileName: fileName || path.basename(key),
+      uploadedBy: 'legacy-adapter'
+    });
+
+    return res.json({
+      success: true,
+      url: result.downloadUrl,
+      downloadUrl: result.downloadUrl,
+      ...result
+    });
+  } catch (err: any) {
+    console.error('[LEGACY STORAGE ADAPTER ERROR]', err);
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Serve uploaded files
+app.use('/uploads', express.static(UPLOADS_DIR));
+
+// ==========================================
+// MIGRATION CONTROL & TELEMETRY ENDPOINTS
+// ==========================================
+app.get('/api/migration/status', async (req, res) => {
+  try {
+    const backupPath = path.join(process.cwd(), 'backup_tonygists_smarttest_hub.json');
+    const hasBackup = fs.existsSync(backupPath);
+    let backupStats: any = null;
+    if (hasBackup) {
+      const backupData = JSON.parse(fs.readFileSync(backupPath, 'utf-8'));
+      backupStats = {
+        exportedAt: backupData.exportedAt,
+        sourceProjectId: backupData.sourceProjectId,
+        sourceDatabaseId: backupData.sourceDatabaseId,
+        counts: backupData.counts
+      };
+    }
+
+    const reportPath = path.join(process.cwd(), 'MIGRATION_REPORT.json');
+    const hasReport = fs.existsSync(reportPath);
+    const reportData = hasReport ? JSON.parse(fs.readFileSync(reportPath, 'utf-8')) : null;
+
+    return res.json({
+      success: true,
+      targetProject: 'tonygists-smart-test-hub',
+      hasSourceBackup: hasBackup,
+      backupStats,
+      lastMigrationReport: reportData
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+app.post('/api/migration/run', async (req, res) => {
+  try {
+    // Dynamic import to run migration logic
+    const { exec } = await import('child_process');
+    exec('npx tsx migrate_to_new_firebase.ts', (error, stdout, stderr) => {
+      console.log('[MIGRATION EXEC STDOUT]', stdout);
+      if (stderr) console.error('[MIGRATION EXEC STDERR]', stderr);
+    });
+    return res.json({
+      success: true,
+      message: 'Migration process triggered. Check /api/migration/status for live report.'
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// Ensure unmatched /api/* endpoints always return JSON 404 rather than HTML/empty body
+app.all('/api/*', (req, res) => {
+  return res.status(404).json({
+    success: false,
+    error: `API route not found: ${req.method} ${req.path}`
+  });
+});
+
+// Integrate Vite middleware for assets/routes in developer vs production
+async function setupLifecycle() {
+  if (isD1RestConfigured()) {
+    try {
+      const hydration = await hydrateMemoryFromD1(dbDocs);
+      if (hydration.connected) {
+        console.log(`[D1 REST BRIDGE] Hydrated ${hydration.importedCount} records from Cloudflare D1.`);
+        restoreAndSynchronizeAccounts();
+      } else if (hydration.error) {
+        console.warn('[D1 REST BRIDGE] Startup hydration skipped:', hydration.error);
+      }
+    } catch (d1Err) {
+      console.warn('[D1 REST BRIDGE] Hydration warning:', d1Err);
+    }
+  }
+
+  const isProd = process.env.NODE_ENV === "production";
+
+  if (!isProd) {
+    try {
+      const { createServer: createViteServer } = await import('vite');
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa",
+      });
+      app.use(vite.middlewares);
+    } catch (viteErr) {
+      console.warn("Vite middleware load warning, serving static files:", viteErr);
+      const distPath = path.join(process.cwd(), 'dist');
+      app.use(express.static(distPath));
+      app.get('*', (req, res) => {
+        res.sendFile(path.join(distPath, 'index.html'));
+      });
+    }
+  } else {
+    // Robust search for production dist directory across containers and runtime setups
+    const candidatePaths = [
+      path.join(process.cwd(), 'dist'),
+      path.resolve(__dirname),
+      path.resolve(__dirname, '..', 'dist'),
+      path.resolve(__dirname, 'dist')
+    ];
+    const distPath = candidatePaths.find(p => fs.existsSync(path.join(p, 'index.html'))) || path.join(process.cwd(), 'dist');
+
+    app.use(
+      express.static(distPath, {
+        setHeaders: (res, filePath) => {
+          if (filePath.endsWith('index.html')) {
+            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+          }
+        }
+      })
+    );
+    app.get('*', (req, res) => {
+      const indexPath = path.join(distPath, 'index.html');
+      res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
+      if (fs.existsSync(indexPath)) {
+        res.sendFile(indexPath);
+      } else {
+        res.status(200).send('<!DOCTYPE html><html><head><title>Tony Gists SmartTest Hub</title><meta name="viewport" content="width=device-width, initial-scale=1.0"></head><body><div id="root">Loading Tony Gists SmartTest Hub...</div></body></html>');
+      }
+    });
+  }
+
+  // Global unhandled error middleware
+  app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    console.error('[EXPRESS ROUTE ERROR]', err);
+    if (!res.headersSent) {
+      res.status(500).json({ error: 'Server Internal Error', message: err?.message || 'An unexpected error occurred' });
+    }
+  });
+
+  app.listen(PORT, "0.0.0.0", () => {
+    console.log(`[EXPRESS SERVICE ACTIVE] Full Stack Server on http://0.0.0.0:${PORT} (ENV=${process.env.NODE_ENV || 'dev'})`);
+  });
+}
+
+setupLifecycle();

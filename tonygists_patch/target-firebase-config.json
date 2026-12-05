@@ -1,0 +1,12 @@
+{
+  "projectId": "tonygists-smart-test-hub",
+  "appId": "1:180689358149:web:8569be39be96327ad1022c",
+  "apiKey": "AIzaSyCHmf00dgVtjTWxC4mlwj24LPhCaIjqk6I",
+  "authDomain": "tonygists-smart-test-hub.firebaseapp.com",
+  "firestoreDatabaseId": "(default)",
+  "storageBucket": "tonygists-smart-test-hub.firebasestorage.app",
+  "messagingSenderId": "180689358149",
+  "measurementId": "",
+  "oAuthClientId": "",
+  "recaptchaSiteKey": ""
+}

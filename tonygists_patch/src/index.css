@@ -1,0 +1,247 @@
+@import "tailwindcss";
+
+@media print {
+  /* Reset document defaults for printing */
+  html, body {
+    background: #ffffff !important;
+    color: #0f172a !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    font-size: 10pt !important;
+  }
+
+  /* Reset outer application wrappers so they never clip or constrain print pages */
+  #app-viewport,
+  #student-root,
+  #admin-root,
+  #staff-root {
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    width: 100% !important;
+    overflow: visible !important;
+    position: static !important;
+    display: block !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  /* Ensure color accuracy for badges, tables, and borders */
+  #student-report-card, 
+  #student-report-card *,
+  #official-report-sheet, 
+  #official-report-sheet *,
+  #student-id-card-modal, 
+  #student-id-card-modal *,
+  #admin-id-card-modal, 
+  #admin-id-card-modal *,
+  #view-certificate-modal,
+  #view-certificate-modal *,
+  #cbt-printable-certificate,
+  #cbt-printable-certificate *,
+  #registration-success-card,
+  #registration-success-card *,
+  #enrollment-success-card,
+  #enrollment-success-card *,
+  #record-details-print-ledger,
+  #record-details-print-ledger *,
+  #student-promotion-history-modal,
+  #student-promotion-history-modal *,
+  #printable-slip-modal,
+  #printable-slip-modal *,
+  #printable-promotion-history,
+  #printable-promotion-history *,
+  #printable-slip,
+  #printable-slip *,
+  #printable-history-register,
+  #printable-history-register * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  /* Modal reset for Student Transcript Print & Student Promotion History Print */
+  #view-transcript-modal,
+  #student-promotion-history-modal,
+  #printable-slip-modal {
+    position: static !important;
+    display: block !important;
+    width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    inset: auto !important;
+    border: none !important;
+    box-shadow: none !important;
+    z-index: auto !important;
+  }
+
+  #view-transcript-modal > div,
+  #student-promotion-history-modal > div,
+  #printable-slip-modal > div {
+    position: static !important;
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+
+  /* Printable cards flow natively and paginate properly across multiple pages */
+  #student-report-card,
+  #official-report-sheet,
+  #registration-success-card,
+  #enrollment-success-card,
+  #record-details-print-ledger,
+  #printable-promotion-history,
+  #printable-slip,
+  #printable-history-register {
+    position: static !important;
+    display: block !important;
+    width: 100% !important;
+    max-width: 100% !important;
+    height: auto !important;
+    min-height: 0 !important;
+    max-height: none !important;
+    overflow: visible !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    color: #0f172a !important;
+    box-shadow: none !important;
+    border: none !important;
+    page-break-inside: auto !important;
+    break-inside: auto !important;
+  }
+
+  /* Prevent question cards from breaking in half across page boundaries */
+  .transcript-q-card,
+  .cbt-transcript-q-card {
+    page-break-inside: avoid !important;
+    break-inside: avoid !important;
+    margin-bottom: 12px !important;
+  }
+
+  /* Style Certificate to print beautifully landscape */
+  #view-certificate-modal {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
+    width: 297mm !important;
+    height: 210mm !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+    display: block !important;
+    box-shadow: none !important;
+    border: none !important;
+    z-index: 999999 !important;
+    overflow: hidden !important;
+  }
+
+  #cbt-printable-certificate {
+    position: absolute !important;
+    left: 10mm !important;
+    top: 10mm !important;
+    width: 277mm !important;
+    height: 190mm !important;
+    max-width: none !important;
+    max-height: none !important;
+    box-shadow: none !important;
+    border: 12px double #92400e !important;
+    background-color: #fffefc !important;
+    display: flex !important;
+    flex-direction: column !important;
+    justify-content: space-between !important;
+    margin: 0 !important;
+    padding: 24px !important;
+    page-break-inside: avoid !important;
+    box-sizing: border-box !important;
+  }
+
+  /* Style ID Card models to print beautifully inline */
+  #student-id-card-modal,
+  #admin-id-card-modal {
+    position: static !important;
+    display: block !important;
+    width: 100% !important;
+    max-width: none !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    padding: 20px 0 !important;
+    margin: 0 !important;
+    background: #ffffff !important;
+    box-shadow: none !important;
+    border: none !important;
+  }
+
+  /* Hide print buttons, close controls, or other unneeded page components */
+  .print\:hidden,
+  button,
+  .btn,
+  header,
+  footer,
+  aside,
+  nav,
+  #live-chat-support-widget,
+  #student-notif-drawers {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  /* Control print margins */
+  @page {
+    margin: 10mm;
+    size: auto;
+  }
+
+  /* Isolated Official School Fees Receipt Print Mode */
+  body.printing-fee-receipt > *:not(#fee-receipt-print-portal) {
+    display: none !important;
+    visibility: hidden !important;
+  }
+
+  body.printing-fee-receipt #fee-receipt-print-portal {
+    display: block !important;
+    visibility: visible !important;
+    position: static !important;
+    width: 100% !important;
+    height: auto !important;
+    margin: 0 !important;
+    padding: 0 !important;
+    background: #ffffff !important;
+  }
+
+  body.printing-fee-receipt #fee-receipt-print-portal #printable-fee-receipt-document,
+  body.printing-fee-receipt #fee-receipt-print-portal #printable-fee-receipt-document * {
+    -webkit-print-color-adjust: exact !important;
+    print-color-adjust: exact !important;
+  }
+
+  body.printing-fee-receipt #fee-receipt-print-portal #printable-fee-receipt-document {
+    max-width: 100% !important;
+    width: 100% !important;
+    margin: 0 !important;
+    box-shadow: none !important;
+    page-break-inside: auto !important;
+    break-inside: auto !important;
+  }
+}
+
+

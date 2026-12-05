@@ -1,0 +1,742 @@
+{
+  "entities": {
+    "User": {
+      "title": "User Profile",
+      "description": "User profile details for both students and admins",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "The unique user ID" },
+        "name": { "type": "string", "description": "Full name of the user" },
+        "email": { "type": "string", "description": "Email address of the user" },
+        "role": { "type": "string", "enum": ["student", "admin"], "description": "User privilege tier" },
+        "regNumber": { "type": "string", "description": "Registration identifier for students" },
+        "department": { "type": "string", "description": "Course or department for students" },
+        "joinedAt": { "type": "string", "description": "ISO timestamp of signup" }
+      },
+      "required": ["uid", "name", "email", "role", "joinedAt"]
+    },
+    "Exam": {
+      "title": "Exam Definition",
+      "description": "An objective test created by an administrator",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Exam unique ID" },
+        "title": { "type": "string", "description": "Title of the examination" },
+        "description": { "type": "string", "description": "Brief description of the subject or syllabus" },
+        "durationMinutes": { "type": "integer", "description": "Time limit for the test in minutes" },
+        "passingScore": { "type": "integer", "description": "Minimum score percentage required to pass" },
+        "createdAt": { "type": "string", "description": "ISO timestamp of when the exam was created" },
+        "creatorId": { "type": "string", "description": "The Admin ID who created the exam" },
+        "isActive": { "type": "boolean", "description": "Whether the exam is open for students" }
+      },
+      "required": ["id", "title", "durationMinutes", "passingScore", "createdAt", "creatorId", "isActive"]
+    },
+    "Question": {
+      "title": "Exam Question",
+      "description": "An objective or theory question inside a specific exam",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Question ID" },
+        "text": { "type": "string", "description": "The question body text" },
+        "type": { "type": "string", "enum": ["objective", "theory"], "description": "Type of the CBT question" },
+        "options": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "An array of options for objective, optional for theory"
+        },
+        "correctOption": { "type": "string", "enum": ["A", "B", "C", "D"], "description": "The target correct choice for objective" },
+        "correctAnswerText": { "type": "string", "description": "Expected answers and keywords criteria for theory" },
+        "explanation": { "type": "string", "description": "Explanation of the correct answer" },
+        "points": { "type": "integer", "description": "Point weight of this question" }
+      },
+      "required": ["id", "text", "points"]
+    },
+    "ExamResult": {
+      "title": "Exam Performance Record",
+      "description": "The submission record containing scores and responses for an exam",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Result document ID" },
+        "studentId": { "type": "string", "description": "UID of the student" },
+        "studentName": { "type": "string", "description": "Full name of the student" },
+        "studentEmail": { "type": "string", "description": "Email address of the student" },
+        "examId": { "type": "string", "description": "ID of the examination" },
+        "examTitle": { "type": "string", "description": "Title of the examination" },
+        "score": { "type": "integer", "description": "Number of correctly graded question points" },
+        "maxScore": { "type": "integer", "description": "Maximum possible score" },
+        "percentage": { "type": "number", "description": "Score percentage" },
+        "submittedAt": { "type": "string", "description": "ISO timestamp of exam submission" },
+        "passed": { "type": "boolean", "description": "Whether the score matches or exceeds passingScore" },
+        "responses": { "type": "object", "description": "Key-value pair of responses: questionId -> studentAnswer string" },
+        "isTranscriptShared": { "type": "boolean", "description": "Whether the transcript is shared with students" },
+        "feedbackShared": { "type": "string", "description": "Admins custom review text" }
+      },
+      "required": ["id", "studentId", "studentName", "studentEmail", "examId", "examTitle", "score", "maxScore", "percentage", "submittedAt", "passed"]
+    },
+    "Attendance": {
+      "title": "Daily Attendance Record",
+      "description": "A record logging a student's daily attendance",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Attendance log ID" },
+        "date": { "type": "string", "description": "Date formatted as YYYY-MM-DD" },
+        "studentId": { "type": "string", "description": "The identifier of the student present" },
+        "studentName": { "type": "string", "description": "Name of the student" },
+        "studentEmail": { "type": "string", "description": "Student's secure email" },
+        "signInTime": { "type": "string", "description": "ISO timestamp of registration for the day" },
+        "status": { "type": "string", "enum": ["online", "offline"], "description": "Active session status" }
+      },
+      "required": ["id", "date", "studentId", "studentName", "studentEmail", "signInTime", "status"]
+    },
+    "PoolQuestion": {
+      "title": "General CBT Question",
+      "description": "A standalone multiple choice question saved in the global pool",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique question identifier" },
+        "subject": { "type": "string", "description": "Subject or topic of the question" },
+        "text": { "type": "string", "description": "The question description text" },
+        "options": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Four options: A, B, C and D"
+        },
+        "correctOption": { "type": "string", "enum": ["A", "B", "C", "D"], "description": "The correct answer choice" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" }
+      },
+      "required": ["id", "subject", "text", "options", "correctOption"]
+    },
+    "Student": {
+      "title": "Student Details",
+      "description": "Full information details card for registered students",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique student record ID" },
+        "fullName": { "type": "string", "description": "Full name of the student" },
+        "email": { "type": "string", "description": "Electronic mail address" },
+        "phone": { "type": "string", "description": "Contact phone number (digits only)" },
+        "gender": { "type": "string", "enum": ["Male", "Female", "Other"], "description": "Sex of student" },
+        "dob": { "type": "string", "description": "Date of Birth (YYYY-MM-DD)" },
+        "studentId": { "type": "string", "description": "School Student ID" },
+        "department": { "type": "string", "description": "Academic Department" },
+        "level": { "type": "string", "description": "Academic grade or Class level" },
+        "address": { "type": "string", "description": "Resident address" },
+        "emergencyName": { "type": "string", "description": "Emergency contact kin name" },
+        "emergencyPhone": { "type": "string", "description": "Emergency contact kin phone number" },
+        "signature": { "type": "string", "description": "Base64 data URL of student physical/handwritten signature" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" },
+        "updatedAt": { "type": "string", "description": "Last modification timestamp" }
+      },
+      "required": ["id", "fullName", "email", "phone", "gender", "dob", "studentId", "department", "level", "address", "emergencyName", "emergencyPhone"]
+    },
+    "Chat": {
+      "title": "Live Chat Record",
+      "description": "Information and message stream for customer support or general inquiries",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique chat ID" },
+        "userEmail": { "type": "string", "description": "Email of user starting the chat" },
+        "userName": { "type": "string", "description": "Full name or guest name of the user" },
+        "lastMessage": { "type": "string", "description": "Content of the most recent message" },
+        "lastActiveTime": { "type": "string", "description": "ISO timestamp of last activity" },
+        "status": { "type": "string", "enum": ["active", "archived"], "description": "Whether the chat is open/active or closed/archived" },
+        "messages": { "type": "array", "items": { "type": "object" }, "description": "List of sender, content, and timestamp details" }
+      },
+      "required": ["id", "userEmail", "userName", "lastMessage", "lastActiveTime", "status", "messages"]
+    },
+    "AITrainingQA": {
+      "title": "AI Training Q&A Data",
+      "description": "Questions and answers used to train the AI assistance system",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique training ID" },
+        "question": { "type": "string", "description": "User question template or pattern" },
+        "answer": { "type": "string", "description": "Custom answer response provided by admin" },
+        "createdAt": { "type": "string", "description": "Creation timestamp" }
+      },
+      "required": ["id", "question", "answer"]
+    },
+    "School": {
+      "title": "Registered School",
+      "description": "Registered academic institution classification for student grouping",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique school classification ID" },
+        "name": { "type": "string", "description": "Official name of the school" },
+        "createdAt": { "type": "string", "description": "Timestamp when registered" },
+        "createdByEmail": { "type": "string", "description": "Email of admin who created it" }
+      },
+      "required": ["id", "name"]
+    },
+    "Notification": {
+      "title": "Notification Detail",
+      "description": "Mass broadcast or direct announcements sent to student feeds",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "description": "Subject header of the announcement" },
+        "message": { "type": "string", "description": "Body message or detail of the announcement" },
+        "recipientId": { "type": "string", "description": "'all' or specific student UID" },
+        "recipientName": { "type": "string", "description": "'All Students' or direct student name" },
+        "recipientEmail": { "type": "string", "description": "Contact electronic mail address" },
+        "senderId": { "type": "string", "description": "Admin dispatcher UID identifier" },
+        "senderEmail": { "type": "string", "description": "Email address of dispatch admin" },
+        "createdAt": { "type": "string", "description": "ISO timestamp when published" },
+        "readBy": { "type": "array", "items": { "type": "string" }, "description": "List of student uids who have opened the notification" }
+      },
+      "required": ["title", "message", "recipientId", "recipientName", "recipientEmail", "senderId", "senderEmail", "createdAt", "readBy"]
+    },
+    "ActiveSession": {
+      "title": "Active Exam Session",
+      "description": "Currently running examination sessions for test-takers",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "description": "The student UID" },
+        "name": { "type": "string", "description": "Full name of the student" },
+        "email": { "type": "string", "description": "Email address of the student" },
+        "examId": { "type": "string", "description": "The unique ID of the exam they are currently writing" },
+        "examTitle": { "type": "string", "description": "Title of the active exam" },
+        "startedAt": { "type": "string", "description": "ISO timestamp when the student clicked Start Exam" },
+        "expiresAt": { "type": "string", "description": "ISO timestamp when their permitted duration ends" },
+        "lastActiveAt": { "type": "string", "description": "ISO timestamp of last activity / update heartbeat" }
+      },
+      "required": ["uid", "name", "email", "examId", "examTitle", "startedAt", "expiresAt"]
+    },
+    "Certificate": {
+      "title": "Certificate",
+      "description": "Student certificate credentials distributed by the Super Admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "The unique certificate ID" },
+        "studentId": { "type": "string", "description": "The student UID" },
+        "studentName": { "type": "string", "description": "Full name of the student" },
+        "studentEmail": { "type": "string", "description": "Email address of the student" },
+        "courseTitle": { "type": "string", "description": "Name of the exam, subject, or course certified" },
+        "issueDate": { "type": "string", "description": "ISO timestamp when the certificate was issued" },
+        "certificateNumber": { "type": "string", "description": "Unique verification certificate serial number" },
+        "scorePercent": { "type": "number", "description": "Optional score percentage achieved" },
+        "grade": { "type": "string", "description": "Optional grade level" },
+        "remarks": { "type": "string", "description": "Optional custom remarks" },
+        "issuedBy": { "type": "string", "description": "The Super Admin issuer email" }
+      },
+      "required": ["id", "studentId", "studentName", "studentEmail", "courseTitle", "issueDate", "certificateNumber", "issuedBy"]
+    },
+    "ExamEnrollment": {
+      "title": "Exam Enrollment",
+      "description": "Enrollment details of a candidate for a specific examination",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Enrollment document ID" },
+        "candidateId": { "type": "string", "description": "Candidate Student ID or User UID" },
+        "fullName": { "type": "string", "description": "Full Name of Candidate" },
+        "email": { "type": "string", "description": "Email address of Candidate" },
+        "phone": { "type": "string", "description": "Contact Phone Number" },
+        "examinationId": { "type": "string", "description": "Selected Examination ID" },
+        "examinationTitle": { "type": "string", "description": "Title of the Examination" },
+        "subjectCombination": { "type": "string", "description": "Subject Combination" },
+        "examSession": { "type": "string", "description": "Examination Session" },
+        "examYear": { "type": "string", "description": "Examination Year" },
+        "examCenter": { "type": "string", "description": "Examination Center" },
+        "preferredDate": { "type": "string", "description": "Preferred Examination Date" },
+        "preferredTime": { "type": "string", "description": "Preferred Examination Time" },
+        "paymentStatus": { "type": "string", "description": "Payment Status (e.g. Paid, Pending)" },
+        "paymentReference": { "type": "string", "description": "Payment Transaction Reference" },
+        "receiptUrl": { "type": "string", "description": "Uploaded payment receipt image or path" },
+        "disabilitySupportRequired": { "type": "boolean", "description": "Whether disability support is required" },
+        "additionalNotes": { "type": "string", "description": "Additional candidate special notes" },
+        "enrollmentNumber": { "type": "string", "description": "Automatically generated enrollment tracking number" },
+        "createdAt": { "type": "string", "description": "ISO timestamp when enrollment is completed" }
+      },
+      "required": ["id", "candidateId", "fullName", "email", "phone", "examinationId", "examinationTitle", "examSession", "examYear", "examCenter", "preferredDate", "preferredTime", "paymentStatus", "paymentReference", "enrollmentNumber", "createdAt"]
+    },
+    "SubmittedQuestion": {
+      "title": "Submitted Question",
+      "description": "Question submitted by contributors for review and inclusion in the test hub",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Submission ID" },
+        "contributorName": { "type": "string", "description": "Contributor Name" },
+        "contributorEmail": { "type": "string", "description": "Contributor Email Address" },
+        "contributorPhone": { "type": "string", "description": "Contributor Phone Number" },
+        "subject": { "type": "string", "description": "Subject Name" },
+        "category": { "type": "string", "description": "Subject Category / Topic" },
+        "difficulty": { "type": "string", "description": "Difficulty Level (e.g. Easy, Medium, Hard)" },
+        "examinationType": { "type": "string", "description": "Examination Type (e.g. UTME, WASSCE, etc.)" },
+        "questionText": { "type": "string", "description": "Text of the Question" },
+        "optionA": { "type": "string", "description": "Option A text" },
+        "optionB": { "type": "string", "description": "Option B text" },
+        "optionC": { "type": "string", "description": "Option C text" },
+        "optionD": { "type": "string", "description": "Option D text" },
+        "optionE": { "type": "string", "description": "Optional Option E text" },
+        "correctAnswer": { "type": "string", "description": "Correct Option letter (A, B, C, D, E)" },
+        "explanation": { "type": "string", "description": "Detailed explanation of correct answer" },
+        "tags": { "type": "array", "items": { "type": "string" }, "description": "Question search tags" },
+        "imageUrl": { "type": "string", "description": "Uploaded reference image path or Base64" },
+        "pdfUrl": { "type": "string", "description": "Uploaded reference PDF path or Base64" },
+        "status": { "type": "string", "description": "Workflow Status (Pending Review, Approved, Rejected)" },
+        "questionId": { "type": "string", "description": "Automatically generated unique Question serial code" },
+        "createdAt": { "type": "string", "description": "ISO creation timestamp" }
+      },
+      "required": ["id", "contributorName", "contributorEmail", "contributorPhone", "subject", "category", "difficulty", "examinationType", "questionText", "optionA", "optionB", "optionC", "optionD", "correctAnswer", "explanation", "status", "questionId", "createdAt"]
+    },
+    "CbtRegistration": {
+      "title": "CBT Registration",
+      "description": "A computer-based test registration form submitted by a candidate",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "fullName": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "gender": { "type": "string" },
+        "dob": { "type": "string" },
+        "stateOfOrigin": { "type": "string" },
+        "examCategory": { "type": "string" },
+        "preferredDate": { "type": "string" },
+        "preferredCenter": { "type": "string" },
+        "passportPhoto": { "type": "string" },
+        "paymentRef": { "type": "string" },
+        "notes": { "type": "string" },
+        "status": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["fullName", "email", "phone", "gender", "dob", "stateOfOrigin", "examCategory", "preferredDate", "preferredCenter", "passportPhoto", "paymentRef", "status", "createdAt"]
+    },
+    "CertificateRequest": {
+      "title": "Certificate Request",
+      "description": "A certificate distribution request form submitted by a student",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "fullName": { "type": "string" },
+        "email": { "type": "string" },
+        "phone": { "type": "string" },
+        "courseTitle": { "type": "string" },
+        "scorePercent": { "type": "number" },
+        "grade": { "type": "string" },
+        "additionalNotes": { "type": "string" },
+        "status": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["fullName", "email", "phone", "courseTitle", "status", "createdAt"]
+    },
+    "AuditLog": {
+      "title": "Audit Log",
+      "description": "A record of actions performed on the platform",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "action": { "type": "string" },
+        "performedBy": { "type": "string" },
+        "performedByRole": { "type": "string" },
+        "targetCollection": { "type": "string" },
+        "targetId": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "details": { "type": "string" },
+        "deviceInfo": { "type": "string" },
+        "ipAddress": { "type": "string" }
+      },
+      "required": ["action", "performedBy", "performedByRole", "timestamp", "details"]
+    },
+    "FormsRecycleBin": {
+      "title": "Forms Recycle Bin",
+      "description": "A soft-deleted form record moved to the recycle bin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "originalId": { "type": "string" },
+        "originalCollection": { "type": "string" },
+        "collectionTitle": { "type": "string" },
+        "dataPayload": { "type": "object" },
+        "deletedAt": { "type": "string" },
+        "deletedBy": { "type": "string" }
+      },
+      "required": ["originalId", "originalCollection", "collectionTitle", "dataPayload", "deletedAt", "deletedBy"]
+    },
+    "AccessPin": {
+      "title": "Access PIN",
+      "description": "System access PIN for candidate portal login",
+      "type": "object",
+      "properties": {
+        "pinCode": { "type": "string", "description": "The custom alphanumeric PIN code" },
+        "assignedToType": { "type": "string", "enum": ["candidate", "school", "admin", "general"], "description": "Type of target assignment" },
+        "assignedToId": { "type": "string", "description": "Target ID associated (candidate uid, school ID, or admin uid)" },
+        "assignedToEmail": { "type": "string", "description": "Specific candidate or admin email" },
+        "schoolId": { "type": "string", "description": "Associated school classification" },
+        "createdBy": { "type": "string", "description": "Creator admin email" },
+        "createdAt": { "type": "string", "description": "Creation timestamp ISO" },
+        "expiresAt": { "type": "string", "description": "Optional expiry date ISO" },
+        "status": { "type": "string", "enum": ["active", "disabled", "expired"], "description": "Status of the PIN" },
+        "usedBy": {
+          "type": "array",
+          "items": { "type": "object" },
+          "description": "Logs of candidates who utilized this PIN"
+        },
+        "usageLimit": { "type": "integer", "description": "Maximum number of times this PIN can be used" },
+        "usedCount": { "type": "integer", "description": "Number of times this PIN has been validated" },
+        "notes": { "type": "string", "description": "Optional administrative notes" }
+      },
+      "required": ["pinCode", "assignedToType", "createdBy", "createdAt", "status"]
+    },
+    "Purchase": {
+      "title": "Purchase Record",
+      "description": "Payment and purchase records for access PINs and exams",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "userName": { "type": "string" },
+        "itemType": { "type": "string" },
+        "itemId": { "type": "string" },
+        "pinCode": { "type": "string" },
+        "amount": { "type": "number" },
+        "currency": { "type": "string" },
+        "reference": { "type": "string" },
+        "status": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "userEmail", "status", "createdAt"]
+    },
+    "Subscription": {
+      "title": "Subscription Record",
+      "description": "User subscription and membership records",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "planId": { "type": "string" },
+        "status": { "type": "string" },
+        "startDate": { "type": "string" },
+        "endDate": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "userEmail", "status", "createdAt"]
+    },
+    "Entitlement": {
+      "title": "User Entitlement",
+      "description": "Access privileges and unlocked exam/feature entitlements",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "featureKey": { "type": "string" },
+        "isActive": { "type": "boolean" },
+        "grantedAt": { "type": "string" },
+        "expiresAt": { "type": "string" }
+      },
+      "required": ["id", "userId", "userEmail", "isActive", "grantedAt"]
+    },
+    "StudentPromotion": {
+      "title": "Student Promotion Record",
+      "description": "Academic progression transition record from one class/session to the next",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "studentId": { "type": "string" },
+        "studentName": { "type": "string" },
+        "fromClass": { "type": "string" },
+        "toClass": { "type": "string" },
+        "fromSession": { "type": "string" },
+        "toSession": { "type": "string" },
+        "status": { "type": "string" },
+        "promotedByAdminEmail": { "type": "string" },
+        "promotedAt": { "type": "string" }
+      },
+      "required": ["id", "studentId", "studentName", "fromClass", "toClass", "fromSession", "toSession", "status", "promotedAt"]
+    },
+    "PromotionAuditLog": {
+      "title": "Promotion Audit Log",
+      "description": "Security audit trace of promotion operations",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "studentId": { "type": "string" },
+        "adminEmail": { "type": "string" },
+        "actionType": { "type": "string" },
+        "timestamp": { "type": "string" },
+        "description": { "type": "string" }
+      },
+      "required": ["id", "adminEmail", "actionType", "timestamp", "description"]
+    },
+    "PromotionSettings": {
+      "title": "Promotion Settings",
+      "description": "Global class progression configuration and academic session rules",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "currentSession": { "type": "string" },
+        "nextSession": { "type": "string" },
+        "minPassingAverage": { "type": "number" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["id", "currentSession", "nextSession"]
+    },
+    "LiveClassroom": {
+      "title": "Live Virtual Classroom",
+      "description": "Live virtual classroom created by staff for interactive video teaching, whiteboard, and learning",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Classroom document ID" },
+        "code": { "type": "string", "description": "Short unique classroom code" },
+        "title": { "type": "string", "description": "Classroom session title" },
+        "subject": { "type": "string", "description": "Academic subject" },
+        "level": { "type": "string", "description": "Target academic grade or class level" },
+        "description": { "type": "string", "description": "Classroom description and objectives" },
+        "topic": { "type": "string", "description": "Specific lesson topic" },
+        "date": { "type": "string", "description": "Scheduled date YYYY-MM-DD" },
+        "startTime": { "type": "string", "description": "Scheduled start time" },
+        "durationMinutes": { "type": "integer", "description": "Duration in minutes" },
+        "staffId": { "type": "string", "description": "Host staff ID" },
+        "staffName": { "type": "string", "description": "Host staff name" },
+        "staffEmail": { "type": "string", "description": "Host staff email" },
+        "schoolId": { "type": "string", "description": "Associated school ID" },
+        "schoolName": { "type": "string", "description": "Associated school name" },
+        "allowLinkJoin": { "type": "boolean", "description": "Allow joining via direct link" },
+        "requireLogin": { "type": "boolean", "description": "Require user login or allow guest entry" },
+        "requireRegNumber": { "type": "boolean", "description": "Require student registration number" },
+        "status": { "type": "string", "enum": ["scheduled", "starting_soon", "live", "paused", "ended", "cancelled"] },
+        "isLocked": { "type": "boolean", "description": "Whether room is locked to new participants" },
+        "isChatDisabled": { "type": "boolean", "description": "Whether student chat is disabled" },
+        "isAudioMutedAll": { "type": "boolean", "description": "Whether all students are muted" },
+        "createdAt": { "type": "string", "description": "Creation timestamp ISO" }
+      },
+      "required": ["id", "code", "title", "subject", "level", "date", "startTime", "durationMinutes", "staffId", "staffName", "staffEmail", "status", "createdAt"]
+    },
+    "ClassroomParticipant": {
+      "title": "Classroom Participant",
+      "description": "Real-time presence and status tracking of attendees in a virtual classroom",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "classroomId": { "type": "string" },
+        "userId": { "type": "string" },
+        "userName": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "userRole": { "type": "string" },
+        "joinedAt": { "type": "string" },
+        "lastSeenAt": { "type": "string" },
+        "durationSeconds": { "type": "integer" },
+        "status": { "type": "string" },
+        "isHandRaised": { "type": "boolean" },
+        "isAudioMuted": { "type": "boolean" },
+        "isVideoOn": { "type": "boolean" }
+      },
+      "required": ["id", "classroomId", "userId", "userName", "userEmail", "userRole", "joinedAt", "status"]
+    },
+    "ClassroomMessage": {
+      "title": "Classroom Chat Message",
+      "description": "Real-time chat messages inside a live classroom",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "classroomId": { "type": "string" },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderEmail": { "type": "string" },
+        "senderRole": { "type": "string" },
+        "text": { "type": "string" },
+        "type": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "classroomId", "senderId", "senderName", "text", "createdAt"]
+    },
+    "ClassroomQuestion": {
+      "title": "Classroom Question",
+      "description": "Student questions queue in live classroom Q&A",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "classroomId": { "type": "string" },
+        "studentId": { "type": "string" },
+        "studentName": { "type": "string" },
+        "questionText": { "type": "string" },
+        "upvotes": { "type": "integer" },
+        "isAnswered": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "classroomId", "studentId", "studentName", "questionText", "createdAt"]
+    },
+    "ClassroomPoll": {
+      "title": "Classroom Live Poll",
+      "description": "Interactive live poll in virtual classroom",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "classroomId": { "type": "string" },
+        "question": { "type": "string" },
+        "options": { "type": "array" },
+        "votes": { "type": "object" },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "classroomId", "question", "options", "isActive", "createdAt"]
+    },
+    "ClassroomMaterial": {
+      "title": "Classroom Material",
+      "description": "Shared lecture notes, files, slides, and links in live classroom",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "classroomId": { "type": "string" },
+        "title": { "type": "string" },
+        "fileUrl": { "type": "string" },
+        "fileType": { "type": "string" },
+        "uploadedBy": { "type": "string" },
+        "uploadedAt": { "type": "string" }
+      },
+      "required": ["id", "classroomId", "title", "fileUrl", "fileType", "uploadedBy", "uploadedAt"]
+    },
+    "Class": {
+      "title": "Academic Class / Grade Level",
+      "description": "Registered academic grade level or class stream (e.g. JSS1, SSS2)",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "description": "Unique class code or identifier" },
+        "name": { "type": "string", "description": "Display name of the class" },
+        "code": { "type": "string", "description": "Class code" },
+        "createdAt": { "type": "string", "description": "Creation timestamp ISO" }
+      },
+      "required": ["name", "code"]
+    }
+  },
+  "firestore": {
+    "/classrooms/{classroomId}": {
+      "schema": "LiveClassroom",
+      "description": "Live virtual classrooms"
+    },
+    "/classrooms/{classroomId}/participants/{participantId}": {
+      "schema": "ClassroomParticipant",
+      "description": "Participants attending the classroom"
+    },
+    "/classrooms/{classroomId}/messages/{messageId}": {
+      "schema": "ClassroomMessage",
+      "description": "Chat messages stream of the classroom"
+    },
+    "/classrooms/{classroomId}/questions/{questionId}": {
+      "schema": "ClassroomQuestion",
+      "description": "Q&A questions queue of the classroom"
+    },
+    "/classrooms/{classroomId}/polls/{pollId}": {
+      "schema": "ClassroomPoll",
+      "description": "Live polls of the classroom"
+    },
+    "/classrooms/{classroomId}/materials/{materialId}": {
+      "schema": "ClassroomMaterial",
+      "description": "Learning materials and lecture notes of the classroom"
+    },
+    "/student_promotions/{promoId}": {
+      "schema": "StudentPromotion",
+      "description": "Student promotion records"
+    },
+    "/promotion_audit_logs/{auditId}": {
+      "schema": "PromotionAuditLog",
+      "description": "Promotion audit logs"
+    },
+    "/promotion_settings/{settingsId}": {
+      "schema": "PromotionSettings",
+      "description": "Promotion settings and rules"
+    },
+    "/purchases/{purchaseId}": {
+      "schema": "Purchase",
+      "description": "Transactions and purchase receipts"
+    },
+    "/subscriptions/{subscriptionId}": {
+      "schema": "Subscription",
+      "description": "Active and past subscription records"
+    },
+    "/entitlements/{entitlementId}": {
+      "schema": "Entitlement",
+      "description": "Unlocked exam and portal entitlements"
+    },
+    "/cbt_registrations/{registrationId}": {
+      "schema": "CbtRegistration",
+      "description": "Computer-based test registration form submissions"
+    },
+    "/certificate_requests/{requestId}": {
+      "schema": "CertificateRequest",
+      "description": "Certificate issuance request forms submitted by students"
+    },
+    "/audit_logs/{logId}": {
+      "schema": "AuditLog",
+      "description": "Logs of critical user and admin actions"
+    },
+    "/forms_recycle_bin/{binId}": {
+      "schema": "FormsRecycleBin",
+      "description": "Temporary storage for deleted form submission records"
+    },
+    "/submitted_questions/{questionId}": {
+      "schema": "SubmittedQuestion",
+      "description": "Questions submitted by educators and contributors pending admin curation"
+    },
+    "/exam_enrollments/{enrollmentId}": {
+      "schema": "ExamEnrollment",
+      "description": "Candidate exam enrollment forms stored in the database"
+    },
+    "/certificates/{certificateId}": {
+      "schema": "Certificate",
+      "description": "Student certificates distributed by the Super Admin"
+    },
+    "/active_sessions/{sessionId}": {
+      "schema": "ActiveSession",
+      "description": "Real-time records tracking students currently writing exams"
+    },
+    "/notifications/{notificationId}": {
+      "schema": "Notification",
+      "description": "Broadcasts and alerts sent out by administrators"
+    },
+    "/users/{userId}": {
+      "schema": "User",
+      "description": "Academic roster of users, partitioning students and administrators"
+    },
+    "/exams/{examId}": {
+      "schema": "Exam",
+      "description": "Objective exams created by admins"
+    },
+    "/exams/{examId}/questions/{questionId}": {
+      "schema": "Question",
+      "description": "Individual multiple choice questions of an exam"
+    },
+    "/exam_results/{resultId}": {
+      "schema": "ExamResult",
+      "description": "Grades and scoring sheets for exams submitted by students"
+    },
+    "/attendance/{attendanceId}": {
+      "schema": "Attendance",
+      "description": "Online daily attendance tracking entries"
+    },
+    "/questions/{questionId}": {
+      "schema": "PoolQuestion",
+      "description": "General questions collection for independent CBT practice"
+    },
+    "/students/{studentId}": {
+      "schema": "Student",
+      "description": "Comprehensive student registration cards and records"
+    },
+    "/chats/{chatId}": {
+      "schema": "Chat",
+      "description": "Durable active student chat histories and guest inquiries"
+    },
+    "/ai_training_qa/{qaId}": {
+      "schema": "AITrainingQA",
+      "description": "Trained custom Q&A items to override or steer AI response flows"
+    },
+    "/schools/{schoolId}": {
+      "schema": "School",
+      "description": "Registered schools in the multi-tenancy grouping database"
+    },
+    "/accessPins/{pinId}": {
+      "schema": "AccessPin",
+      "description": "Access PIN documents storing authorization credentials for candidate sign in"
+    },
+    "/classes/{classId}": {
+      "schema": "Class",
+      "description": "Registered academic class levels for student grouping and registrations"
+    },
+    "/results/{resultId}": {
+      "schema": "ExamResult",
+      "description": "Alternative examination submission results collection"
+    }
+  }
+}
