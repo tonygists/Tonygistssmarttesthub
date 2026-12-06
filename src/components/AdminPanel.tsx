@@ -488,8 +488,34 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     setSmtpLoading(true);
     try {
       const headers = await getAuthHeaders(false);
-      const data = await fetchWithCache('/api/admin/smtp-status', { headers }, 120000, forceRefresh);
-      setSmtpStatus(data);
+      let data: any = null;
+      try {
+        data = await fetchWithCache('/api/admin/smtp-status', { headers }, 120000, forceRefresh);
+      } catch {
+        const res = await fetch('/api/admin/smtp-status', { headers }).catch(() => null);
+        if (res && res.ok) {
+          data = await res.json().catch(() => null);
+        } else {
+          const credRes = await fetch('/api/cloudflare/credentials', { headers }).catch(() => null);
+          if (credRes && credRes.ok) {
+            const credData = await credRes.json().catch(() => null);
+            const c = credData?.credentials;
+            if (c) {
+              data = {
+                configured: Boolean(c.SMTP_USER?.raw && c.SMTP_PASS?.isSet),
+                host: c.SMTP_HOST?.raw || 'smtp.gmail.com',
+                port: c.SMTP_PORT?.raw || '587',
+                user: c.SMTP_USER?.raw || 'Not Set',
+                hasPass: Boolean(c.SMTP_PASS?.isSet),
+                from: c.SMTP_FROM?.raw || 'Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>'
+              };
+            }
+          }
+        }
+      }
+      if (data && !data.error) {
+        setSmtpStatus(data);
+      }
     } catch (err) {
       console.error("Error fetching SMTP status:", err);
     } finally {
@@ -508,7 +534,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         headers,
         body: JSON.stringify({ testEmail: testEmailInput.trim() })
       });
-      const data = await res.json();
+      const data = await res.json().catch(() => ({ status: 'error', error: 'Invalid response from server' }));
       setTestEmailResult(data);
       if (data.status === 'success') {
         fetchSmtpStatus(true);
