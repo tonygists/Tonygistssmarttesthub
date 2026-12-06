@@ -2211,9 +2211,19 @@ function saveDbToDisk(immediate = false) {
 
 initDatabase();
 
+function normalizeCollectionPathServer(rawPath: string): string {
+  const clean = String(rawPath || '').replace(/^\/+|\/+$/g, '').trim();
+  if (!clean) return '';
+  const segs = clean.split('/');
+  if (segs[0] === 'results') segs[0] = 'exam_results';
+  else if (segs[0] === 'access_pins') segs[0] = 'accessPins';
+  else if (segs[0] === 'fee_transactions') segs[0] = 'feeTransactions';
+  return segs.join('/');
+}
+
 function isDocInCollection(docPath: string, colPath: string): boolean {
-  const docSegments = docPath.split('/');
-  const colSegments = colPath.split('/');
+  const docSegments = normalizeCollectionPathServer(docPath).split('/');
+  const colSegments = normalizeCollectionPathServer(colPath).split('/');
   if (docSegments.length !== colSegments.length + 1) return false;
   for (let i = 0; i < colSegments.length; i++) {
     if (docSegments[i] !== colSegments[i]) return false;
@@ -2897,6 +2907,25 @@ app.post('/api/admin/restore-database', async (req, res) => {
     return res.status(403).json({ success: false, error: 'Administrator access required.' });
   }
 
+  const reqBody = req.body || {};
+  const requestedCols: string[] | undefined = reqBody?.collection
+    ? [String(reqBody.collection).trim()]
+    : Array.isArray(reqBody?.collections)
+      ? reqBody.collections.map((c: any) => String(c).trim()).filter(Boolean)
+      : undefined;
+
+  if (reqBody?.listOnly) {
+    let availableCols: string[] = ['users', 'students', 'staff', 'schools', 'classes', 'exams', 'questions', 'certificates', 'exam_results', 'accessPins', 'notifications', 'attendance', 'chats'];
+    if (fs.existsSync(BACKUP_FILE)) {
+      try {
+        const backupRaw = JSON.parse(fs.readFileSync(BACKUP_FILE, 'utf-8'));
+        const cols = Object.keys(backupRaw?.collections || {}).filter((c) => c !== 'backups');
+        if (cols.length > 0) availableCols = cols;
+      } catch {}
+    }
+    return res.json({ success: true, collections: availableCols });
+  }
+
   const restoredByCollection: Record<string, number> = {};
   const canonicalEmails = new Set([SUPER_ADMIN_EMAIL, 'tonygists2@gmail.com', 'tonygiststv@gmail.com']);
 
@@ -2913,12 +2942,16 @@ app.post('/api/admin/restore-database', async (req, res) => {
     }
   }
 
-  if (fs.existsSync(BACKUP_FILE)) {
+  const isSyncOnly = Boolean(reqBody?.syncAccounts) && (!requestedCols || requestedCols.length === 0);
+
+  if (!isSyncOnly && fs.existsSync(BACKUP_FILE)) {
     try {
       const backupRaw = JSON.parse(fs.readFileSync(BACKUP_FILE, 'utf-8'));
       const collections = backupRaw?.collections || {};
+      const colFilter = requestedCols ? new Set(requestedCols) : null;
       for (const [colName, colDocs] of Object.entries(collections)) {
         if (colName === 'backups' || !colDocs || typeof colDocs !== 'object') continue;
+        if (colFilter && !colFilter.has(colName)) continue;
         for (const [docId, docData] of Object.entries(colDocs as Record<string, any>)) {
           const pathKey = `${colName}/${docId}`;
           if (dbDocs.has(pathKey)) continue;
@@ -3014,7 +3047,7 @@ app.get('/api/db/doc', async (req, res) => {
   if (!pathVal) {
     return res.status(400).json({ error: 'path parameter is required' });
   }
-  const normalized = pathVal.replace(/^\/+|\/+$/g, '').trim();
+  const normalized = normalizeCollectionPathServer(pathVal);
   const colRoot = getCollectionRootServer(normalized);
   const authCtx = await verifyRequestAuth(req, dbDocs);
 
@@ -3056,7 +3089,7 @@ app.post('/api/db/query', async (req, res) => {
   }
 
   const authCtx = await verifyRequestAuth(req, dbDocs);
-  const normalizedColPath = colPath.replace(/^\/+|\/+$/g, '').trim();
+  const normalizedColPath = normalizeCollectionPathServer(colPath);
   const colRoot = getCollectionRootServer(normalizedColPath);
   const isQuestionsSubcollection = /^exams\/[^/]+\/questions$/.test(normalizedColPath) || colRoot === 'questions';
 
@@ -3203,7 +3236,7 @@ app.post('/api/db/doc', async (req, res) => {
   const data = rawData;
 
   const authCtx = await verifyRequestAuth(req, dbDocs);
-  let normalized = docPath.replace(/^\/+|\/+$/g, '').trim();
+  let normalized = normalizeCollectionPathServer(docPath);
   const colRoot = getCollectionRootServer(normalized);
   const isQuestionsWrite = /^exams\/[^/]+\/questions\//.test(normalized) || colRoot === 'questions';
 
@@ -3349,7 +3382,7 @@ app.post('/api/db/collection', async (req, res) => {
     return res.status(400).json({ error: 'path is required' });
   }
 
-  const normalizedCol = colPath.replace(/^\/+|\/+$/g, '').trim();
+  const normalizedCol = normalizeCollectionPathServer(colPath);
   const colRoot = getCollectionRootServer(normalizedCol);
   const authCtx = await verifyRequestAuth(req, dbDocs);
   const isQuestionsWrite = /^exams\/[^/]+\/questions$/.test(normalizedCol) || colRoot === 'questions';
@@ -3395,7 +3428,7 @@ app.delete('/api/db/doc', async (req, res) => {
   if (!pathVal) {
     return res.status(400).json({ error: 'path is required' });
   }
-  const normalized = pathVal.replace(/^\/+|\/+$/g, '').trim();
+  const normalized = normalizeCollectionPathServer(pathVal);
   const authCtx = await verifyRequestAuth(req, dbDocs);
   if (!authCtx) {
     return res.status(401).json({ error: 'Authentication required for deletion.' });
@@ -3472,7 +3505,7 @@ app.post('/api/db/batch', async (req, res) => {
     const { type, path: docPath, data, merge = false } = op;
     if (!docPath) continue;
 
-    const normalized = docPath.replace(/^\/+|\/+$/g, '').trim();
+    const normalized = normalizeCollectionPathServer(docPath);
     const docId = normalized.split('/').pop() || '';
     const colRoot = getCollectionRootServer(normalized);
     const isQuestionsOp = /^exams\/[^/]+\/questions\//.test(normalized) || colRoot === 'questions';
@@ -3667,12 +3700,18 @@ app.post('/api/pins/validate', (req, res) => {
     const matchedUser = findDocByEmail('users/', effectiveEmail)?.doc;
     const matchedStudent = !matchedUser ? findDocByEmail('students/', effectiveEmail)?.doc : null;
     const tokenUid = matchedUser?.id || matchedStudent?.id || `pin_user_${cleanedPin}`;
+    const matchedRole = String(matchedUser?.role || '').toLowerCase();
+    const isConfirmedAdmin =
+      effectiveEmail === SUPER_ADMIN_EMAIL ||
+      matchedRole === 'admin' ||
+      matchedRole === 'super_admin' ||
+      matchedRole === 'owner';
     const tokenRole =
       effectiveEmail === SUPER_ADMIN_EMAIL
         ? 'admin'
-        : assignedType === 'admin'
+        : assignedType === 'admin' && isConfirmedAdmin
           ? 'admin'
-          : getKnownCanonicalRole(effectiveEmail) || matchedUser?.role || 'student';
+          : getKnownCanonicalRole(effectiveEmail) || matchedRole || 'student';
 
     const token = issuePinSessionToken({
       uid: tokenUid,

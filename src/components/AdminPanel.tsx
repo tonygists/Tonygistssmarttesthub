@@ -17,6 +17,7 @@ import {
   query, 
   where,
   runTransaction,
+  writeBatch,
   refreshAllSnapshotListeners,
   db,
   auth,
@@ -902,9 +903,11 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
             { id: "Primary 5", name: "Primary School 5", code: "P5" },
             { id: "Primary 6", name: "Primary School 6", code: "P6" }
           ];
+          const batch = writeBatch(db);
           for (const cls of defaults) {
-            await setDoc(doc(db, 'classes', cls.id), { name: cls.name, code: cls.code });
+            batch.set(doc(db, 'classes', cls.id), { name: cls.name, code: cls.code });
           }
+          await batch.commit();
         }
       } catch (err) {
         console.error("Failed to check or seed default classes:", err);
@@ -1264,8 +1267,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     const keys = new Set<string>();
     for (const raw of candidates) {
       if (!raw || typeof raw !== 'string') continue;
-      if (raw.startsWith('/api/r2/file/')) {
-        const clean = raw.replace(/^\/api\/r2\/file\//, '').split('?')[0];
+      if (raw.startsWith('/api/r2/file/') || raw.startsWith('/file/')) {
+        const clean = raw.replace(/^\/api\/r2\/file\//, '').replace(/^\/file\//, '').split('?')[0];
         if (clean) keys.add(clean);
       } else if (!raw.startsWith('data:') && !raw.startsWith('http://') && !raw.startsWith('https://') && raw.includes('/')) {
         keys.add(raw.replace(/^\/+/, ''));
@@ -1881,31 +1884,55 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         token = localStorage.getItem('cbt_pin_session_token') || '';
       }
 
-      const res = await fetch('/api/admin/restore-database', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          ...(token ? { Authorization: `Bearer ${token}` } : {})
+      const callRestore = async (payload: Record<string, any>) => {
+        const res = await fetch('/api/admin/restore-database', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {})
+          },
+          body: JSON.stringify(payload)
+        });
+        const rawText = await res.text().catch(() => '');
+        let data: any = {};
+        if (rawText.trim()) {
+          try {
+            data = JSON.parse(rawText);
+          } catch {
+            data = {};
+          }
         }
-      });
-      const rawText = await res.text().catch(() => '');
-      let data: any = {};
-      if (rawText.trim()) {
-        try {
-          data = JSON.parse(rawText);
-        } catch {
-          data = {};
+        if (!res.ok || !data?.success) {
+          if (res.status === 405) {
+            throw new Error('Restoration failed (405): API backend unavailable on static host; ensure Cloudflare Pages Functions or Worker/Express server is active.');
+          }
+          throw new Error(data?.error || `Restoration failed (${res.status})`);
         }
-      }
-      if (!res.ok || !data?.success) {
-        if (res.status === 405) {
-          throw new Error('Restoration failed (405): API backend unavailable on static host; ensure Cloudflare Pages Functions or Worker/Express server is active.');
+        return data;
+      };
+
+      const listData = await callRestore({ listOnly: true });
+      let restoredTotal = Number(listData?.totalRestored || 0);
+      let finalData = listData;
+
+      if (Array.isArray(listData?.collections) && listData.collections.length > 0) {
+        const cols: string[] = listData.collections;
+        const chunkSize = 1;
+        for (let i = 0; i < cols.length; i += chunkSize) {
+          const slice = cols.slice(i, i + chunkSize);
+          setRestoreProgress((prev) => [
+            ...prev.slice(-4),
+            `Restoring collections (${Math.min(i + slice.length, cols.length)}/${cols.length}): ${slice.join(', ')}...`
+          ]);
+          const chunkRes = await callRestore({ collections: slice });
+          restoredTotal += Number(chunkRes?.totalRestored || 0);
         }
-        throw new Error(data?.error || `Restoration failed (${res.status})`);
+        setRestoreProgress((prev) => [...prev.slice(-4), 'Reconciling canonical user, staff & student accounts...']);
+        finalData = await callRestore({ syncAccounts: true });
+        restoredTotal += Number(finalData?.totalRestored || 0);
       }
 
-      const counts = data.tableCounts || {};
-      const restoredTotal = Number(data.totalRestored || 0);
+      const counts = finalData.tableCounts || {};
       setRestoreProgress([
         `Restoration complete (${restoredTotal} missing records added; existing records preserved).`,
         `Exams: ${counts.exams ?? 0} | Questions: ${counts.questions ?? 0} | Students: ${counts.students ?? 0} | Certificates: ${counts.certificates ?? 0} | Schools: ${counts.schools ?? 0} | Staff: ${counts.staff ?? 0} | Results: ${counts.exam_results ?? 0}`
@@ -3896,7 +3923,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       (matchingStudentProfile?.studentId && matchingStudentProfile.studentId !== 'TG-CS-002') ? matchingStudentProfile.studentId :
       (student?.regNumber && student.regNumber !== 'TG-CS-002') ? student.regNumber :
       ((result as any)?.studentRegNumber && (result as any).studentRegNumber !== 'TG-CS-002') ? (result as any).studentRegNumber :
-      matchingStudentProfile?.studentId || student?.regNumber || 'TG/STU/2026/529636'
+      matchingStudentProfile?.studentId || student?.regNumber || 'N/A'
     );
 
     const targetSchoolId = reportSchoolOverrideId || student?.schoolId || matchingStudentProfile?.schoolId || (result as any)?.schoolId || '';
@@ -3904,7 +3931,10 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     const targetSchoolName = groupedSchool?.name || student?.schoolName || matchingStudentProfile?.schoolName || (result as any)?.schoolName || '';
     const isSchoolBrandingActive = reportIncludeSchoolBranding && (targetSchoolName || groupedSchool);
 
-    const loadedSig = await loadImageAsDataUrl(matchingStudentProfile?.signature);
+    const [loadedSig, loadedLogo] = await Promise.all([
+      loadImageAsDataUrl(matchingStudentProfile?.signature),
+      loadImageAsDataUrl(logoUrl)
+    ]);
 
     try {
       const doc = new jsPDF({
@@ -3914,12 +3944,21 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       });
 
       // 1. Logo Rendering
-      const logoImg = document.getElementById('admin-report-logo-img') as HTMLImageElement;
-      if (logoImg) {
+      if (loadedLogo) {
         try {
-          doc.addImage(logoImg, 'PNG', 15, 12, 24, 24);
+          doc.addImage(loadedLogo.dataUrl, loadedLogo.format, 15, 12, 24, 24);
         } catch (imgErr) {
           console.error("Could not insert logo in PDF:", imgErr);
+        }
+      } else {
+        const logoImg = document.getElementById('admin-report-logo-img') as HTMLImageElement;
+        if (logoImg) {
+          try {
+            const fmt = String(logoImg.src || '').toLowerCase().includes('png') ? 'PNG' : 'JPEG';
+            doc.addImage(logoImg, fmt, 15, 12, 24, 24);
+          } catch (imgErr) {
+            console.error("Could not insert logo in PDF:", imgErr);
+          }
         }
       }
 

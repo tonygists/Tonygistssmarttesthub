@@ -78,6 +78,7 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
       // 1. Authoritative server-side profile sync across users, staff, and students
       let existingData: any = null;
       let deletedByAdmin = false;
+      let syncErrorMessage = '';
       try {
         const idToken = await auth.currentUser?.getIdToken().catch(() => '');
         const syncRes = await fetch('/api/auth/sync-profile', {
@@ -88,8 +89,8 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
           },
           body: JSON.stringify({ uid, email: normalizedEmail, displayName })
         });
-        if (syncRes.ok) {
-          const syncJson = await syncRes.json();
+        const syncJson = await syncRes.json().catch(() => null);
+        if (syncRes.ok && syncJson) {
           deletedByAdmin = Boolean(syncJson?.deletedByAdmin);
           if (syncJson?.exists && syncJson?.user) {
             existingData = {
@@ -98,24 +99,35 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
               firebaseUid: uid
             };
           }
+        } else {
+          syncErrorMessage = syncJson?.error || `Authentication sync failed (HTTP ${syncRes.status}).`;
         }
-      } catch (syncErr) {
+      } catch (syncErr: any) {
+        syncErrorMessage = syncErr?.message || 'Unable to reach authentication sync service.';
         console.warn('[SignupLogin] Server profile sync fallback:', syncErr);
       }
 
       if (!existingData && !deletedByAdmin) {
-        const canonical = await getCanonicalUser(db, normalizedEmail);
-        if (canonical) {
-          existingData = {
-            ...canonical.data,
-            uid: canonical.uid || uid,
-            firebaseUid: uid,
-            name: canonical.name,
-            email: normalizedEmail,
-            role: isSuperAdmin ? 'admin' : canonical.role,
-            approvalStatus: isSuperAdmin ? 'approved' : canonical.approvalStatus
-          };
+        try {
+          const canonical = await getCanonicalUser(db, normalizedEmail);
+          if (canonical) {
+            existingData = {
+              ...canonical.data,
+              uid: canonical.uid || uid,
+              firebaseUid: uid,
+              name: canonical.name,
+              email: normalizedEmail,
+              role: isSuperAdmin ? 'admin' : canonical.role,
+              approvalStatus: isSuperAdmin ? 'approved' : canonical.approvalStatus
+            };
+          }
+        } catch (fallbackErr: any) {
+          throw new Error(syncErrorMessage || fallbackErr?.message || 'Database lookup failed.');
         }
+      }
+
+      if (!existingData && !deletedByAdmin && syncErrorMessage && !isSuperAdmin) {
+        throw new Error(syncErrorMessage);
       }
 
       if (existingData) {

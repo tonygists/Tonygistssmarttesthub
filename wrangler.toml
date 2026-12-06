@@ -42,7 +42,7 @@ ENVIRONMENT = "production"
 R2_BUCKET_NAME = "tonygists-smart-test-hubtonygists2gmail"
 R2_ENDPOINT = "https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com"
 CLOUDFLARE_D1_DATABASE_ID = "9de5ceb4-6d44-4c10-8f16-254e5c424284"
-FIREBASE_PROJECT_ID = "studio-5890567761-3a334"
+FIREBASE_PROJECT_ID = "tonygists-smart-test-hub"
 
 # Secrets to configure via `npx wrangler secret put <NAME>` or Cloudflare Dashboard:
 # - FIREBASE_WEB_API_KEY

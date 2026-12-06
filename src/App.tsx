@@ -102,6 +102,7 @@ export default function App() {
           const idToken = await firebaseUser.getIdToken().catch(() => '');
           let userData: CBTUser | null = null;
           let deletedByAdmin = false;
+          let syncErrorMessage = '';
 
           // 1. Authoritative server-side profile sync (checks users, students, staff, firebaseUid, email, and tombstones)
           try {
@@ -117,8 +118,8 @@ export default function App() {
                 displayName: firebaseUser.displayName || ''
               })
             });
-            if (syncRes.ok) {
-              const syncJson = await syncRes.json();
+            const syncJson = await syncRes.json().catch(() => null);
+            if (syncRes.ok && syncJson) {
               deletedByAdmin = Boolean(syncJson?.deletedByAdmin);
               if (syncJson?.exists && syncJson?.user) {
                 userData = enforceCanonicalUserRole({
@@ -127,8 +128,11 @@ export default function App() {
                   firebaseUid: firebaseUser.uid
                 });
               }
+            } else {
+              syncErrorMessage = syncJson?.error || `Authentication sync failed (HTTP ${syncRes.status}).`;
             }
-          } catch (syncErr) {
+          } catch (syncErr: any) {
+            syncErrorMessage = syncErr?.message || 'Authentication sync unreachable.';
             console.warn('[AUTH SYNC] Falling back to client canonical lookup:', syncErr);
           }
 
@@ -146,6 +150,10 @@ export default function App() {
                 firebaseUid: firebaseUser.uid
               });
             }
+          }
+
+          if (!userData && !deletedByAdmin && syncErrorMessage && !isSuperAdminEmail(email)) {
+            throw new Error(syncErrorMessage);
           }
 
           if (userData) {

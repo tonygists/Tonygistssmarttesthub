@@ -358,7 +358,10 @@ export async function getCanonicalUser(
 
   // 1. Check existing record in users collection first (authoritative/canonical source used by Admin)
   const qUsers = query(collection(db, 'users'), where('email', '==', normalizedEmail));
-  const usersSnap = await getDocs(qUsers);
+  const usersSnap: any = await getDocs(qUsers);
+  if (usersSnap._fromError) {
+    throw new Error(usersSnap._errorMessage || 'Database lookup failed while checking user profile.');
+  }
   if (!usersSnap.empty) {
     // If multiple user docs exist for the same email, prefer the one matching the canonical role
     const knownRole = getCanonicalRoleForKnownEmail(normalizedEmail);
@@ -417,7 +420,10 @@ export async function getCanonicalUser(
 
   // 2. Fallback to check staff collection if not in users
   const qStaff = query(collection(db, 'staff'), where('email', '==', normalizedEmail));
-  const staffSnap = await getDocs(qStaff);
+  const staffSnap: any = await getDocs(qStaff);
+  if (staffSnap._fromError) {
+    throw new Error(staffSnap._errorMessage || 'Database lookup failed while checking staff profile.');
+  }
   if (!staffSnap.empty) {
     const docSnap = staffSnap.docs[0];
     const data = docSnap.data();
@@ -439,7 +445,10 @@ export async function getCanonicalUser(
 
   // 3. Fallback to check students collection if not in users or staff
   const qStudents = query(collection(db, 'students'), where('email', '==', normalizedEmail));
-  const studentsSnap = await getDocs(qStudents);
+  const studentsSnap: any = await getDocs(qStudents);
+  if (studentsSnap._fromError) {
+    throw new Error(studentsSnap._errorMessage || 'Database lookup failed while checking student profile.');
+  }
   if (!studentsSnap.empty) {
     const docSnap = studentsSnap.docs[0];
     const data = docSnap.data();

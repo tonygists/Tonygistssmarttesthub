@@ -117,12 +117,14 @@ class DocumentSnapshot {
   ref: any;
   _data: any;
   _fromError?: boolean;
+  _errorMessage?: string;
 
-  constructor(id: string, ref: any, data: any, fromError = false) {
+  constructor(id: string, ref: any, data: any, fromError = false, errorMessage?: string) {
     this.id = id;
     this.ref = ref;
     this._data = data;
     this._fromError = fromError;
+    this._errorMessage = errorMessage;
   }
 
   exists() {
@@ -144,12 +146,14 @@ class QuerySnapshot {
   empty: boolean;
   size: number;
   _fromError?: boolean;
+  _errorMessage?: string;
 
-  constructor(docs: DocumentSnapshot[], fromError = false) {
+  constructor(docs: DocumentSnapshot[], fromError = false, errorMessage?: string) {
     this.docs = docs;
     this.empty = docs.length === 0;
     this.size = docs.length;
     this._fromError = fromError;
+    this._errorMessage = errorMessage;
   }
 
   forEach(callback: (doc: DocumentSnapshot) => void) {
@@ -201,9 +205,9 @@ export async function getDoc(docRef: any) {
     }
     const body = await res.json();
     return new DocumentSnapshot(docRef.id, docRef, body.doc, false);
-  } catch (err) {
+  } catch (err: any) {
     console.error('getDoc error:', err);
-    return new DocumentSnapshot(docRef.id, docRef, null, true);
+    return new DocumentSnapshot(docRef.id, docRef, null, true, err?.message || 'Database getDoc failed');
   }
 }
 
@@ -233,9 +237,9 @@ export async function getDocs(queryOrColRef: any) {
       return new DocumentSnapshot(id, doc(null, `${path}/${id}`), d, false);
     });
     return new QuerySnapshot(docs, false);
-  } catch (err) {
+  } catch (err: any) {
     console.error('getDocs error:', err);
-    return new QuerySnapshot([], true);
+    return new QuerySnapshot([], true, err?.message || 'Database query failed');
   }
 }
 
@@ -409,14 +413,14 @@ export function onSnapshot(queryOrDocRef: any, onNext: any, onError?: any): any 
       if (isDoc) {
         const snap = await getDoc(queryOrDocRef);
         if (snap._fromError) {
-          if (onError) onError(new Error('Transient database error fetching document snapshot'));
+          if (onError) onError(new Error(snap._errorMessage || 'Transient database error fetching document snapshot'));
           return;
         }
         onNext(snap);
       } else {
         const snap = await getDocs(queryOrDocRef);
         if (snap._fromError) {
-          if (onError) onError(new Error(`Transient database error fetching ${path} snapshot`));
+          if (onError) onError(new Error(snap._errorMessage || `Transient database error fetching ${path} snapshot`));
           return;
         }
         onNext(snap);
@@ -435,8 +439,11 @@ export function onSnapshot(queryOrDocRef: any, onNext: any, onError?: any): any 
   }
   snapshotListeners.get(path)!.add(runUpdate);
 
-  // Periodic polling safety to ensure multi-user sync is instantaneous (e.g., every 5 seconds)
-  const pollInterval = setInterval(runUpdate, 5000);
+  // Visibility-aware 20s polling to keep multi-user sync active without Worker subrequest storms
+  const pollInterval = setInterval(() => {
+    if (typeof document !== 'undefined' && document.hidden) return;
+    runUpdate();
+  }, 20000);
 
   return () => {
     clearInterval(pollInterval);

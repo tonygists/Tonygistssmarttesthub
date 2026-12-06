@@ -627,6 +627,7 @@ export function resolvePathInfo(rawPath: string): {
     schools: 'schools',
     classes: 'classes',
     accessPins: 'access_pins',
+    access_pins: 'access_pins',
     pin_redemptions: 'pin_redemptions',
     certificates: 'certificates',
     certificate_requests: 'certificate_requests',
@@ -637,162 +638,322 @@ export function resolvePathInfo(rawPath: string): {
     exams: 'exams',
     questions: 'questions',
     exam_results: 'exam_results',
+    results: 'exam_results',
     attendance: 'attendance',
     notifications: 'notifications',
     audit_logs: 'audit_logs',
     chats: 'chats',
     cbt_registrations: 'cbt_registrations',
     account_deletions: 'account_deletions',
-    feeTransactions: 'fee_transactions'
+    feeTransactions: 'fee_transactions',
+    fee_transactions: 'fee_transactions'
   };
 
   const table = segments.length <= 2 && map[rootCol] ? map[rootCol] : 'generic_documents';
   return { normalizedPath, segments, table, docId };
 }
 
+const SINGLE_TABLE_DDL: Record<string, string> = {
+  users: `CREATE TABLE IF NOT EXISTS users (id TEXT PRIMARY KEY, email TEXT UNIQUE NOT NULL, name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'student', approval_status TEXT NOT NULL DEFAULT 'pending', department TEXT, school_id TEXT, school_name TEXT, reg_number TEXT, phone TEXT, avatar_url TEXT, password_hash TEXT, auth_provider TEXT DEFAULT 'google', session_token TEXT, last_login_at TEXT, joined_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, metadata_json TEXT)`,
+  access_pins: `CREATE TABLE IF NOT EXISTS access_pins (id TEXT PRIMARY KEY, pin_code TEXT UNIQUE NOT NULL, assigned_to_type TEXT NOT NULL DEFAULT 'candidate', assigned_to_id TEXT DEFAULT '', assigned_to_email TEXT DEFAULT '', school_id TEXT DEFAULT '', usage_limit INTEGER NOT NULL DEFAULT 1, used_count INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'active', expires_at TEXT DEFAULT '', notes TEXT DEFAULT '', created_by TEXT NOT NULL DEFAULT 'tonygists@gmail.com', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, used_by_json TEXT DEFAULT '[]', metadata_json TEXT)`,
+  pin_redemptions: `CREATE TABLE IF NOT EXISTS pin_redemptions (id TEXT PRIMARY KEY, pin_code TEXT NOT NULL, user_email TEXT NOT NULL, redeemed_at TEXT NOT NULL, ip_address TEXT DEFAULT '', user_agent TEXT DEFAULT '', session_id TEXT DEFAULT '', metadata_json TEXT)`,
+  certificates: `CREATE TABLE IF NOT EXISTS certificates (id TEXT PRIMARY KEY, certificate_number TEXT UNIQUE NOT NULL, student_id TEXT DEFAULT '', student_name TEXT NOT NULL, student_email TEXT NOT NULL, course_title TEXT NOT NULL, score_percent REAL DEFAULT 0, grade TEXT DEFAULT 'Pass', issue_date TEXT NOT NULL, issued_by TEXT NOT NULL DEFAULT 'tonygists@gmail.com', school_id TEXT DEFAULT '', school_name TEXT DEFAULT '', school_address TEXT DEFAULT '', remarks TEXT DEFAULT '', student_signature_url TEXT DEFAULT '', student_passport_photo_url TEXT DEFAULT '', certificate_pdf_url TEXT DEFAULT '', r2_object_key TEXT DEFAULT '', status TEXT NOT NULL DEFAULT 'active', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, metadata_json TEXT)`,
+  certificate_requests: `CREATE TABLE IF NOT EXISTS certificate_requests (id TEXT PRIMARY KEY, candidate_name TEXT NOT NULL, candidate_email TEXT NOT NULL, phone TEXT DEFAULT '', course_title TEXT NOT NULL, score_percent REAL, grade TEXT, remarks TEXT, status TEXT NOT NULL DEFAULT 'pending', assigned_cert_number TEXT DEFAULT '', submitted_at TEXT NOT NULL, reviewed_at TEXT, reviewed_by TEXT, metadata_json TEXT)`,
+  classrooms: `CREATE TABLE IF NOT EXISTS classrooms (id TEXT PRIMARY KEY, code TEXT UNIQUE NOT NULL, title TEXT NOT NULL, description TEXT DEFAULT '', subject TEXT DEFAULT '', class_level TEXT DEFAULT '', host_email TEXT DEFAULT '', host_name TEXT DEFAULT '', is_locked INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL DEFAULT 'scheduled', is_deleted INTEGER NOT NULL DEFAULT 0, scheduled_at TEXT DEFAULT '', started_at TEXT DEFAULT '', ended_at TEXT DEFAULT '', deleted_at TEXT DEFAULT '', deleted_by TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, metadata_json TEXT)`,
+  classroom_tombstones: `CREATE TABLE IF NOT EXISTS classroom_tombstones (classroom_id TEXT PRIMARY KEY, classroom_code TEXT DEFAULT '', title TEXT DEFAULT '', deleted_at TEXT NOT NULL, deleted_by TEXT DEFAULT '', is_deleted INTEGER NOT NULL DEFAULT 1)`,
+  classroom_materials: `CREATE TABLE IF NOT EXISTS classroom_materials (id TEXT PRIMARY KEY, classroom_id TEXT NOT NULL, title TEXT NOT NULL, description TEXT DEFAULT '', file_url TEXT DEFAULT '', file_type TEXT DEFAULT 'note', content TEXT DEFAULT '', linked_exam_id TEXT DEFAULT '', uploaded_by TEXT DEFAULT 'host', uploaded_by_name TEXT DEFAULT 'Host', uploaded_at TEXT NOT NULL, metadata_json TEXT)`,
+  classroom_participants: `CREATE TABLE IF NOT EXISTS classroom_participants (id TEXT PRIMARY KEY, classroom_id TEXT NOT NULL, user_id TEXT DEFAULT '', user_email TEXT NOT NULL, user_name TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'student', status TEXT NOT NULL DEFAULT 'active', joined_at TEXT NOT NULL, last_seen_at TEXT NOT NULL, metadata_json TEXT)`,
+  schools: `CREATE TABLE IF NOT EXISTS schools (id TEXT PRIMARY KEY, name TEXT NOT NULL, code TEXT DEFAULT '', address TEXT DEFAULT '', logo_url TEXT DEFAULT '', contact_email TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT DEFAULT '', metadata_json TEXT)`,
+  classes: `CREATE TABLE IF NOT EXISTS classes (id TEXT PRIMARY KEY, name TEXT NOT NULL, code TEXT NOT NULL, school_id TEXT DEFAULT '', created_at TEXT DEFAULT '', metadata_json TEXT)`,
+  students: `CREATE TABLE IF NOT EXISTS students (id TEXT PRIMARY KEY, student_id TEXT DEFAULT '', full_name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, department TEXT DEFAULT '', class_level TEXT DEFAULT '', school_id TEXT DEFAULT '', school_name TEXT DEFAULT '', passport_photo TEXT DEFAULT '', signature TEXT DEFAULT '', barcode_value TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT DEFAULT '', metadata_json TEXT)`,
+  staff: `CREATE TABLE IF NOT EXISTS staff (id TEXT PRIMARY KEY, full_name TEXT NOT NULL, email TEXT UNIQUE NOT NULL, role TEXT DEFAULT 'staff', department TEXT DEFAULT '', phone TEXT DEFAULT '', workplace_address TEXT DEFAULT '', passport_photo TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT DEFAULT '', metadata_json TEXT)`,
+  exams: `CREATE TABLE IF NOT EXISTS exams (id TEXT PRIMARY KEY, title TEXT NOT NULL, subject TEXT DEFAULT '', class_level TEXT DEFAULT '', duration_minutes INTEGER DEFAULT 60, passing_score INTEGER DEFAULT 50, status TEXT DEFAULT 'published', created_by TEXT DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT DEFAULT '', metadata_json TEXT)`,
+  questions: `CREATE TABLE IF NOT EXISTS questions (id TEXT PRIMARY KEY, exam_id TEXT NOT NULL, text TEXT NOT NULL, type TEXT NOT NULL DEFAULT 'mcq', options_json TEXT DEFAULT '[]', correct_option TEXT DEFAULT '', correct_answer_text TEXT DEFAULT '', points REAL DEFAULT 1, explanation TEXT DEFAULT '', created_at TEXT NOT NULL, metadata_json TEXT)`,
+  exam_results: `CREATE TABLE IF NOT EXISTS exam_results (id TEXT PRIMARY KEY, exam_id TEXT NOT NULL, student_id TEXT DEFAULT '', student_email TEXT NOT NULL, student_name TEXT DEFAULT '', score REAL DEFAULT 0, max_score REAL DEFAULT 100, score_percent REAL DEFAULT 0, passed INTEGER DEFAULT 0, grade TEXT DEFAULT '', feedback TEXT DEFAULT '', completed_at TEXT NOT NULL, responses_json TEXT DEFAULT '{}', transcript_pdf_url TEXT DEFAULT '', metadata_json TEXT)`,
+  attendance: `CREATE TABLE IF NOT EXISTS attendance (id TEXT PRIMARY KEY, user_id TEXT DEFAULT '', user_email TEXT NOT NULL, user_name TEXT DEFAULT '', action TEXT NOT NULL, timestamp TEXT NOT NULL, latitude REAL, longitude REAL, distance_meters REAL, location_status TEXT DEFAULT 'verified', device_info TEXT DEFAULT '', metadata_json TEXT)`,
+  notifications: `CREATE TABLE IF NOT EXISTS notifications (id TEXT PRIMARY KEY, title TEXT NOT NULL, message TEXT NOT NULL, type TEXT DEFAULT 'info', category TEXT DEFAULT 'general', sender TEXT DEFAULT 'system', target TEXT DEFAULT 'all', created_at TEXT NOT NULL, read_by_json TEXT DEFAULT '[]', metadata_json TEXT)`,
+  audit_logs: `CREATE TABLE IF NOT EXISTS audit_logs (id TEXT PRIMARY KEY, actor_email TEXT NOT NULL, action TEXT NOT NULL, target_resource TEXT DEFAULT '', details TEXT DEFAULT '', ip_address TEXT DEFAULT '', timestamp TEXT NOT NULL, metadata_json TEXT)`,
+  chats: `CREATE TABLE IF NOT EXISTS chats (id TEXT PRIMARY KEY, room_id TEXT NOT NULL, sender_email TEXT NOT NULL, sender_name TEXT NOT NULL, message TEXT NOT NULL, created_at TEXT NOT NULL, metadata_json TEXT)`,
+  cbt_registrations: `CREATE TABLE IF NOT EXISTS cbt_registrations (id TEXT PRIMARY KEY, candidate_name TEXT NOT NULL, candidate_email TEXT NOT NULL, phone TEXT DEFAULT '', exam_id TEXT DEFAULT '', subject_combination TEXT DEFAULT '', status TEXT DEFAULT 'registered', registered_at TEXT NOT NULL, metadata_json TEXT)`,
+  account_deletions: `CREATE TABLE IF NOT EXISTS account_deletions (id TEXT PRIMARY KEY, email TEXT NOT NULL DEFAULT '', role TEXT DEFAULT '', deleted_by TEXT DEFAULT '', deleted_at TEXT NOT NULL, reason TEXT DEFAULT 'admin_deleted', metadata_json TEXT)`,
+  fee_transactions: `CREATE TABLE IF NOT EXISTS fee_transactions (id TEXT PRIMARY KEY, reference TEXT UNIQUE NOT NULL, receipt_number TEXT DEFAULT '', student_id TEXT DEFAULT '', student_email TEXT NOT NULL DEFAULT '', student_name TEXT DEFAULT '', school_id TEXT DEFAULT '', school_name TEXT DEFAULT '', academic_session TEXT DEFAULT '', term TEXT DEFAULT '', amount REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'NGN', status TEXT NOT NULL DEFAULT 'PAID', payment_method TEXT DEFAULT '', paid_at TEXT NOT NULL, r2_object_key TEXT DEFAULT '', items_json TEXT DEFAULT '[]', metadata_json TEXT)`,
+  fee_structures: `CREATE TABLE IF NOT EXISTS fee_structures (id TEXT PRIMARY KEY, school_id TEXT DEFAULT '', school_name TEXT DEFAULT '', class_level TEXT DEFAULT '', academic_session TEXT DEFAULT '', term TEXT DEFAULT '', total_amount REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'NGN', items_json TEXT DEFAULT '[]', active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, metadata_json TEXT)`,
+  generic_documents: `CREATE TABLE IF NOT EXISTS generic_documents (path TEXT PRIMARY KEY, collection_name TEXT NOT NULL, doc_id TEXT NOT NULL, data_json TEXT NOT NULL, updated_at TEXT NOT NULL)`
+};
+
+function isMissingSchemaError(err: any): boolean {
+  const msg = String(err?.message || err || '').toLowerCase();
+  return msg.includes('no such table') || msg.includes('no such column') || msg.includes('has no column named');
+}
+
+async function ensureSingleTableWithColumnsD1(db: D1Database, tableName: string): Promise<void> {
+  const ddl = SINGLE_TABLE_DDL[tableName];
+  if (ddl) {
+    await db.prepare(ddl).run().catch(() => {});
+  }
+  const cols = TABLE_ADDITIVE_COLUMNS[tableName];
+  if (!cols || cols.length === 0) return;
+  try {
+    const infoRes = await db.prepare(`PRAGMA table_info(${tableName})`).all<any>();
+    const existingCols = new Set((infoRes.results || []).map((r: any) => String(r.name || '').toLowerCase()));
+    const missingAlters = cols
+      .filter(([colName]) => !existingCols.has(colName.toLowerCase()))
+      .map(([colName, colDef]) => db.prepare(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef}`));
+    if (missingAlters.length > 0) {
+      if (typeof db.batch === 'function') {
+        await db.batch(missingAlters).catch(() => {});
+      } else {
+        for (const s of missingAlters) {
+          await s.run().catch(() => {});
+        }
+      }
+    }
+  } catch {}
+}
+
 export async function getDocD1(
   db: D1Database,
   rawPath: string,
-  skipSeedCheck: boolean = false
+  allowLazySeed: boolean = false
 ): Promise<any | null> {
-  await ensureSupportTables(db);
-  if (!skipSeedCheck) {
+  if (allowLazySeed) {
     await ensureCollectionSeededD1(db, rawPath);
   }
   const info = resolvePathInfo(rawPath);
   if (!info.normalizedPath || !info.docId) return null;
 
-  if (info.table === 'generic_documents') {
-    const row = await db
-      .prepare('SELECT * FROM generic_documents WHERE path = ?')
-      .bind(info.normalizedPath)
-      .first<any>();
-    return rowToDoc('generic_documents', row);
-  }
-
-  if (info.table === 'classroom_tombstones') {
-    const row = await db
-      .prepare('SELECT * FROM classroom_tombstones WHERE classroom_id = ?')
-      .bind(info.docId)
-      .first<any>();
-    return rowToDoc('classroom_tombstones', row);
-  }
-
-  let row: any = null;
-  if (info.table === 'users') {
-    try {
-      row = await db
-        .prepare(`SELECT * FROM users WHERE id = ? OR uid = ? LIMIT 1`)
-        .bind(info.docId, info.docId)
+  const runGetDoc = async () => {
+    if (info.table === 'generic_documents') {
+      const row = await db
+        .prepare('SELECT * FROM generic_documents WHERE path = ?')
+        .bind(info.normalizedPath)
         .first<any>();
-    } catch {
-      row = await db
-        .prepare(`SELECT * FROM users WHERE id = ? LIMIT 1`)
-        .bind(info.docId)
-        .first<any>()
-        .catch(async () => {
-          return await db.prepare(`SELECT * FROM users WHERE uid = ? LIMIT 1`).bind(info.docId).first<any>().catch(() => null);
-        });
+      return rowToDoc('generic_documents', row);
     }
-  } else {
-    row = await db
-      .prepare(`SELECT * FROM ${info.table} WHERE id = ?`)
-      .bind(info.docId)
-      .first<any>();
-  }
 
-  // Fallback UID linkage for users (if Firebase UID changed or differs from canonical users.id)
-  if (!row && info.table === 'users') {
-    row = await db
-      .prepare(
-        `SELECT * FROM users WHERE json_extract(metadata_json, '$.firebaseUid') = ? OR json_extract(metadata_json, '$.uid') = ? LIMIT 1`
-      )
-      .bind(info.docId, info.docId)
-      .first<any>()
-      .catch(() => null);
-  }
+    if (info.table === 'classroom_tombstones') {
+      const row = await db
+        .prepare('SELECT * FROM classroom_tombstones WHERE classroom_id = ?')
+        .bind(info.docId)
+        .first<any>();
+      return rowToDoc('classroom_tombstones', row);
+    }
 
-  return rowToDoc(info.table, row);
+    let row: any = null;
+    if (info.table === 'users') {
+      try {
+        row = await db
+          .prepare(`SELECT * FROM users WHERE id = ? OR uid = ? LIMIT 1`)
+          .bind(info.docId, info.docId)
+          .first<any>();
+      } catch {
+        row = await db
+          .prepare(`SELECT * FROM users WHERE id = ? LIMIT 1`)
+          .bind(info.docId)
+          .first<any>()
+          .catch(async () => {
+            return await db.prepare(`SELECT * FROM users WHERE uid = ? LIMIT 1`).bind(info.docId).first<any>().catch(() => null);
+          });
+      }
+    } else {
+      row = await db
+        .prepare(`SELECT * FROM ${info.table} WHERE id = ?`)
+        .bind(info.docId)
+        .first<any>();
+    }
+
+    // Fallback UID linkage for users (if Firebase UID changed or differs from canonical users.id)
+    if (!row && info.table === 'users') {
+      row = await db
+        .prepare(
+          `SELECT * FROM users WHERE json_extract(metadata_json, '$.firebaseUid') = ? OR json_extract(metadata_json, '$.uid') = ? LIMIT 1`
+        )
+        .bind(info.docId, info.docId)
+        .first<any>()
+        .catch(() => null);
+    }
+
+    return rowToDoc(info.table, row);
+  };
+
+  try {
+    return await runGetDoc();
+  } catch (err: any) {
+    if (isMissingSchemaError(err)) {
+      await ensureSingleTableWithColumnsD1(db, info.table);
+      return await runGetDoc().catch(() => null);
+    }
+    throw err;
+  }
 }
 
 export async function queryCollectionD1(
   db: D1Database,
   colPath: string,
-  constraints: any[] = []
+  constraints: any[] = [],
+  allowLazySeed: boolean = false
 ): Promise<any[]> {
-  await ensureSupportTables(db);
-  await ensureCollectionSeededD1(db, colPath);
+  if (allowLazySeed) {
+    await ensureCollectionSeededD1(db, colPath);
+  }
   const info = resolvePathInfo(colPath);
   const normalizedCol = info.normalizedPath;
-  let rows: any[] = [];
+  return await _executeQueryCollectionD1(db, info, normalizedCol, constraints);
+}
 
-  if (info.table === 'generic_documents') {
-    const res = await db
-      .prepare('SELECT * FROM generic_documents WHERE collection_name = ?')
-      .bind(normalizedCol)
-      .all<any>();
-    rows = res.results || [];
-  } else if (info.table === 'questions' && info.examSubId) {
-    const res = await db
-      .prepare('SELECT * FROM questions WHERE exam_id = ?')
-      .bind(info.examSubId)
-      .all<any>();
-    rows = res.results || [];
-  } else {
-    // Push common equality filter to SQL when querying huge tables by email or id
-    const emailEq = constraints.find(
-      (c) => c.type === 'where' && c.op === '==' && c.field === 'email' && typeof c.value === 'string'
-    );
-    const examIdEq = constraints.find(
-      (c) => c.type === 'where' && c.op === '==' && c.field === 'examId' && typeof c.value === 'string'
-    );
+async function _executeQueryCollectionD1(
+  db: D1Database,
+  info: ReturnType<typeof resolvePathInfo>,
+  normalizedCol: string,
+  constraints: any[]
+): Promise<any[]> {
+  return await (async () => {
+    const execQueryRows = async (): Promise<any[]> => {
+      if (info.table === 'generic_documents') {
+        const res = await db
+          .prepare('SELECT * FROM generic_documents WHERE collection_name = ?')
+          .bind(normalizedCol)
+          .all<any>();
+        return res.results || [];
+      }
+      if (info.table === 'questions' && info.examSubId) {
+        const res = await db
+          .prepare('SELECT * FROM questions WHERE exam_id = ?')
+          .bind(info.examSubId)
+          .all<any>();
+        return res.results || [];
+      }
 
-    if (emailEq && (info.table === 'users' || info.table === 'students' || info.table === 'staff')) {
-      const res = await db
-        .prepare(`SELECT * FROM ${info.table} WHERE LOWER(email) = ?`)
-        .bind(emailEq.value.toLowerCase().trim())
-        .all<any>();
-      rows = res.results || [];
-    } else if (examIdEq && (info.table === 'questions' || info.table === 'exam_results')) {
-      const res = await db
-        .prepare(`SELECT * FROM ${info.table} WHERE exam_id = ?`)
-        .bind(examIdEq.value)
-        .all<any>();
-      rows = res.results || [];
-    } else {
+      const wheres = constraints.filter((c) => c.type === 'where' && c.op === '==');
+      const findEq = (fields: string[]) =>
+        wheres.find((w) => fields.includes(w.field) && w.value !== undefined && w.value !== null && w.value !== '');
+
+      const emailEq = findEq(['email']);
+      const stuEmailEq = findEq(['studentEmail', 'student_email']);
+      const assignedEmailEq = findEq(['assignedToEmail', 'assigned_to_email']);
+      const stuIdEq = findEq(['studentId', 'regNumber', 'student_id']);
+      const certNumEq = findEq(['certificateNumber', 'certificate_number']);
+      const pinCodeEq = findEq(['pinCode', 'pin_code']);
+      const examIdEq = findEq(['examId', 'exam_id']);
+      const schoolIdEq = findEq(['schoolId', 'school_id']);
+      const roomIdEq = findEq(['roomId', 'classroomId']);
+
+      if (emailEq && (info.table === 'users' || info.table === 'students' || info.table === 'staff')) {
+        const res = await db
+          .prepare(`SELECT * FROM ${info.table} WHERE LOWER(email) = ?`)
+          .bind(String(emailEq.value).toLowerCase().trim())
+          .all<any>();
+        return res.results || [];
+      }
+      if (stuEmailEq && (info.table === 'certificates' || info.table === 'exam_results' || info.table === 'fee_transactions')) {
+        const res = await db
+          .prepare(`SELECT * FROM ${info.table} WHERE LOWER(student_email) = ?`)
+          .bind(String(stuEmailEq.value).toLowerCase().trim())
+          .all<any>();
+        return res.results || [];
+      }
+      if (stuIdEq && info.table === 'students') {
+        const normSid = String(stuIdEq.value).toUpperCase().trim();
+        const res = await db
+          .prepare(`SELECT * FROM students WHERE UPPER(TRIM(student_id)) = ? OR id = ?`)
+          .bind(normSid, String(stuIdEq.value).trim())
+          .all<any>();
+        return res.results || [];
+      }
+      if (stuIdEq && (info.table === 'exam_results' || info.table === 'certificates' || info.table === 'fee_transactions')) {
+        const res = await db
+          .prepare(`SELECT * FROM ${info.table} WHERE student_id = ?`)
+          .bind(String(stuIdEq.value).trim())
+          .all<any>();
+        return res.results || [];
+      }
+      if (certNumEq && info.table === 'certificates') {
+        const res = await db
+          .prepare(`SELECT * FROM certificates WHERE UPPER(TRIM(certificate_number)) = ?`)
+          .bind(String(certNumEq.value).toUpperCase().trim())
+          .all<any>();
+        return res.results || [];
+      }
+      if (pinCodeEq && info.table === 'access_pins') {
+        const res = await db
+          .prepare(`SELECT * FROM access_pins WHERE UPPER(TRIM(pin_code)) = ?`)
+          .bind(String(pinCodeEq.value).toUpperCase().trim())
+          .all<any>();
+        return res.results || [];
+      }
+      if (assignedEmailEq && info.table === 'access_pins') {
+        const res = await db
+          .prepare(`SELECT * FROM access_pins WHERE LOWER(assigned_to_email) = ?`)
+          .bind(String(assignedEmailEq.value).toLowerCase().trim())
+          .all<any>();
+        return res.results || [];
+      }
+      if (examIdEq && (info.table === 'questions' || info.table === 'exam_results')) {
+        const res = await db
+          .prepare(`SELECT * FROM ${info.table} WHERE exam_id = ?`)
+          .bind(String(examIdEq.value).trim())
+          .all<any>();
+        return res.results || [];
+      }
+      if (roomIdEq && info.table === 'chats') {
+        const res = await db
+          .prepare(`SELECT * FROM chats WHERE room_id = ?`)
+          .bind(String(roomIdEq.value).trim())
+          .all<any>();
+        return res.results || [];
+      }
+      if (schoolIdEq && (info.table === 'students' || info.table === 'classes' || info.table === 'fee_transactions')) {
+        const res = await db
+          .prepare(`SELECT * FROM ${info.table} WHERE school_id = ?`)
+          .bind(String(schoolIdEq.value).trim())
+          .all<any>();
+        return res.results || [];
+      }
+
       const res = await db.prepare(`SELECT * FROM ${info.table}`).all<any>();
-      rows = res.results || [];
+      return res.results || [];
+    };
+
+    let rows: any[] = [];
+    try {
+      rows = await execQueryRows();
+    } catch (err: any) {
+      if (isMissingSchemaError(err)) {
+        await ensureSingleTableWithColumnsD1(db, info.table);
+        rows = await execQueryRows().catch(() => []);
+      } else {
+        throw err;
+      }
     }
-  }
 
-  let docs = rows.map((r) => rowToDoc(info.table, r)).filter(Boolean);
+    let docs = rows.map((r) => rowToDoc(info.table, r)).filter(Boolean);
 
-  // Apply where constraints in JS for full Firestore operator fidelity
-  const wheres = constraints.filter((c) => c.type === 'where');
-  for (const w of wheres) {
-    docs = docs.filter((d) => matchesConstraint(d, w));
-  }
+    const wheres = constraints.filter((c) => c.type === 'where');
+    for (const w of wheres) {
+      docs = docs.filter((d) => matchesConstraint(d, w));
+    }
 
-  const orderBys = constraints.filter((c) => c.type === 'orderBy');
-  for (const o of orderBys) {
-    const { field, direction = 'asc' } = o;
-    docs.sort((a, b) => {
-      const valA = getNestedField(a, field);
-      const valB = getNestedField(b, field);
-      if (valA === undefined || valA === null) return direction === 'asc' ? 1 : -1;
-      if (valB === undefined || valB === null) return direction === 'asc' ? -1 : 1;
-      if (valA < valB) return direction === 'asc' ? -1 : 1;
-      if (valA > valB) return direction === 'asc' ? 1 : -1;
-      return 0;
-    });
-  }
+    const orderBys = constraints.filter((c) => c.type === 'orderBy');
+    for (const o of orderBys) {
+      const { field, direction = 'asc' } = o;
+      docs.sort((a, b) => {
+        const valA = getNestedField(a, field);
+        const valB = getNestedField(b, field);
+        if (valA === undefined || valA === null) return direction === 'asc' ? 1 : -1;
+        if (valB === undefined || valB === null) return direction === 'asc' ? -1 : 1;
+        if (valA < valB) return direction === 'asc' ? -1 : 1;
+        if (valA > valB) return direction === 'asc' ? 1 : -1;
+        return 0;
+      });
+    }
 
-  const limitVal = constraints.find((c) => c.type === 'limit');
-  if (limitVal && typeof limitVal.value === 'number' && limitVal.value >= 0) {
-    docs = docs.slice(0, limitVal.value);
-  }
+    const limitVal = constraints.find((c) => c.type === 'limit');
+    if (limitVal && typeof limitVal.value === 'number' && limitVal.value >= 0) {
+      docs = docs.slice(0, limitVal.value);
+    }
 
-  return docs;
+    return docs;
+  })();
 }
 
 export async function upsertDocD1(
@@ -800,9 +961,8 @@ export async function upsertDocD1(
   rawPath: string,
   data: any,
   merge: boolean = false,
-  skipSeedCheck: boolean = false
+  _skipSeedCheck: boolean = false
 ): Promise<any> {
-  await ensureFullD1Schema(db);
   const info = resolvePathInfo(rawPath);
   if (!info.normalizedPath || !info.docId) {
     throw new Error('Invalid document path');
@@ -811,8 +971,14 @@ export async function upsertDocD1(
   const now = new Date().toISOString();
   let canonicalId = info.docId;
 
-  // Resolve canonical record without creating email/studentId duplicates or violating UNIQUE constraints
-  let existing = await getDocD1(db, info.normalizedPath, skipSeedCheck);
+  // Resolve canonical record safely without triggering full-schema DDL
+  let existing = await getDocD1(db, info.normalizedPath, false).catch(async (err) => {
+    if (isMissingSchemaError(err)) {
+      await ensureSingleTableWithColumnsD1(db, info.table);
+      return await getDocD1(db, info.normalizedPath, false);
+    }
+    throw err;
+  });
   if (!existing && (info.table === 'users' || info.table === 'students' || info.table === 'staff') && data?.email) {
     const emailNorm = String(data.email).toLowerCase().trim();
     const row = await db
@@ -876,6 +1042,7 @@ export async function upsertDocD1(
   if (info.examSubId && !merged.examId) merged.examId = info.examSubId;
   const metaStr = JSON.stringify(merged);
 
+  const runUpsert = async (): Promise<any> => {
   switch (info.table) {
     case 'users': {
       const email = String(merged.email || `${canonicalId}@local.sth`).toLowerCase().trim();
@@ -1089,11 +1256,12 @@ export async function upsertDocD1(
       const pinMetaStr = JSON.stringify(merged);
 
       const executeAccessPinUpsert = async () => {
-        // Ensure no collision between id and pin_code across different rows
-        await db.prepare('DELETE FROM access_pins WHERE (id = ? OR pin_code = ?) AND id != ?')
-          .bind(canonicalId, pinCodeVal, canonicalId)
-          .run()
-          .catch(() => {});
+        if (!existing || existing.pinCode !== pinCodeVal) {
+          await db.prepare('DELETE FROM access_pins WHERE (id = ? OR pin_code = ?) AND id != ?')
+            .bind(canonicalId, pinCodeVal, canonicalId)
+            .run()
+            .catch(() => {});
+        }
         await db.prepare(`
           INSERT INTO access_pins (
             id, pin_code, assigned_to_type, assigned_to_id, assigned_to_email, school_id,
@@ -1138,9 +1306,8 @@ export async function upsertDocD1(
       try {
         await executeAccessPinUpsert();
       } catch (pinErr: any) {
-        const msg = String(pinErr?.message || pinErr || '').toLowerCase();
-        if (msg.includes('no such column') || msg.includes('has no column named') || msg.includes('no such table')) {
-          await ensureAccessPinsColumnsD1(db);
+        if (isMissingSchemaError(pinErr)) {
+          await ensureSingleTableWithColumnsD1(db, 'access_pins');
           await executeAccessPinUpsert();
         } else {
           throw pinErr;
@@ -1576,6 +1743,17 @@ export async function upsertDocD1(
       return merged;
     }
   }
+  };
+
+  try {
+    return await runUpsert();
+  } catch (upsertErr: any) {
+    if (isMissingSchemaError(upsertErr)) {
+      await ensureSingleTableWithColumnsD1(db, info.table);
+      return await runUpsert();
+    }
+    throw upsertErr;
+  }
 }
 
 export async function deleteDocD1(
@@ -1583,7 +1761,6 @@ export async function deleteDocD1(
   rawPath: string,
   deletedBy: string = 'admin'
 ): Promise<boolean> {
-  await ensureSupportTables(db);
   const info = resolvePathInfo(rawPath);
   if (!info.normalizedPath || !info.docId) return false;
 
@@ -1593,18 +1770,25 @@ export async function deleteDocD1(
       throw new Error('Super Admin account cannot be deleted.');
     }
     if (existing) {
-      await db.prepare(`
-        INSERT OR REPLACE INTO account_deletions (id, email, role, deleted_by, deleted_at, reason, metadata_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-      `).bind(
-        existing.id || info.docId,
-        String(existing.email || '').toLowerCase().trim(),
-        String(existing.role || ''),
-        deletedBy,
-        new Date().toISOString(),
-        'admin_deleted',
-        JSON.stringify({ deletedPath: info.normalizedPath, uid: existing.uid || existing.id })
-      ).run();
+      const insertDeletion = () =>
+        db.prepare(`
+          INSERT OR REPLACE INTO account_deletions (id, email, role, deleted_by, deleted_at, reason, metadata_json)
+          VALUES (?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          existing.id || info.docId,
+          String(existing.email || '').toLowerCase().trim(),
+          String(existing.role || ''),
+          deletedBy,
+          new Date().toISOString(),
+          'admin_deleted',
+          JSON.stringify({ deletedPath: info.normalizedPath, uid: existing.uid || existing.id })
+        ).run();
+      await insertDeletion().catch(async (err) => {
+        if (isMissingSchemaError(err)) {
+          await ensureSingleTableWithColumnsD1(db, 'account_deletions');
+          await insertDeletion();
+        }
+      });
     }
   }
 
@@ -1792,24 +1976,56 @@ const TABLE_ADDITIVE_COLUMNS: Record<string, Array<[string, string]>> = {
 };
 
 async function verifyAdditiveColumnsD1(db: D1Database): Promise<void> {
-  for (const [tableName, columns] of Object.entries(TABLE_ADDITIVE_COLUMNS)) {
-    try {
-      const infoRes = await db.prepare(`PRAGMA table_info(${tableName})`).all<any>();
-      const existingCols = new Set((infoRes.results || []).map((r: any) => String(r.name || '').toLowerCase()));
+  const entries = Object.entries(TABLE_ADDITIVE_COLUMNS);
+  try {
+    let tableInfoRows: Array<{ tableName: string; results: any[] }> = [];
+    if (typeof db.batch === 'function') {
+      const pragmaResults = await db.batch(entries.map(([t]) => db.prepare(`PRAGMA table_info(${t})`)));
+      tableInfoRows = entries.map(([t], idx) => ({
+        tableName: t,
+        results: pragmaResults?.[idx]?.results || []
+      }));
+    } else {
+      for (const [t] of entries) {
+        const infoRes = await db.prepare(`PRAGMA table_info(${t})`).all<any>();
+        tableInfoRows.push({ tableName: t, results: infoRes.results || [] });
+      }
+    }
+
+    const alterStmts: D1PreparedStatement[] = [];
+    let hasUsersTable = false;
+    for (let i = 0; i < tableInfoRows.length; i++) {
+      const { tableName, results } = tableInfoRows[i];
+      const existingCols = new Set(results.map((r: any) => String(r.name || '').toLowerCase()));
       if (existingCols.size === 0) continue;
+      if (tableName === 'users') hasUsersTable = true;
+      const columns = entries[i][1];
       for (const [colName, colDef] of columns) {
         if (!existingCols.has(colName.toLowerCase())) {
-          await db.prepare(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef}`).run().catch(() => {});
+          alterStmts.push(db.prepare(`ALTER TABLE ${tableName} ADD COLUMN ${colName} ${colDef}`));
         }
       }
-      if (tableName === 'users') {
-        await db.prepare(`UPDATE users SET id = uid WHERE (id IS NULL OR id = '') AND uid IS NOT NULL AND uid != ''`).run().catch(() => {});
-        await db.prepare(`UPDATE users SET uid = id WHERE (uid IS NULL OR uid = '') AND id IS NOT NULL AND id != ''`).run().catch(() => {});
-        await db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_id ON users(id)`).run().catch(() => {});
-      }
-    } catch {
-      // Non-fatal additive check
     }
+
+    if (hasUsersTable) {
+      alterStmts.push(
+        db.prepare(`UPDATE users SET id = uid WHERE (id IS NULL OR id = '') AND uid IS NOT NULL AND uid != ''`),
+        db.prepare(`UPDATE users SET uid = id WHERE (uid IS NULL OR uid = '') AND id IS NOT NULL AND id != ''`),
+        db.prepare(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_id ON users(id)`)
+      );
+    }
+
+    if (alterStmts.length > 0) {
+      if (typeof db.batch === 'function') {
+        await db.batch(alterStmts).catch(() => {});
+      } else {
+        for (const stmt of alterStmts) {
+          await stmt.run().catch(() => {});
+        }
+      }
+    }
+  } catch {
+    // Non-fatal additive check
   }
 }
 
@@ -2366,7 +2582,7 @@ async function repairWrappedRowsInTableD1(
     const badRows = badRes.results || [];
     if (badRows.length === 0) return 0;
 
-    let repaired = 0;
+    const batchStmts: D1PreparedStatement[] = [];
     for (const r of badRows) {
       const rowId = String(table === 'generic_documents' ? r.doc_id : r.id);
       const rawJson = table === 'generic_documents' ? r.data_json : r.metadata_json;
@@ -2380,11 +2596,28 @@ async function repairWrappedRowsInTableD1(
       if (seedColKey === 'classrooms' && tombstonedClassrooms.has(rowId)) {
         continue;
       }
-      const targetPath = table === 'generic_documents' ? String(r.path || `${seedColKey}/${rowId}`) : `${seedColKey}/${rowId}`;
-      await upsertDocD1(db, targetPath, meta, false, true).catch(() => {});
-      repaired++;
+      const cleanStr = JSON.stringify(meta);
+      if (table === 'generic_documents') {
+        batchStmts.push(
+          db.prepare('UPDATE generic_documents SET data_json = ? WHERE path = ?').bind(cleanStr, String(r.path || `${seedColKey}/${rowId}`))
+        );
+      } else {
+        batchStmts.push(
+          db.prepare(`UPDATE ${table} SET ${jsonCol} = ? WHERE id = ?`).bind(cleanStr, rowId)
+        );
+      }
     }
-    return repaired;
+
+    if (batchStmts.length === 0) return 0;
+    for (let i = 0; i < batchStmts.length; i += 60) {
+      const slice = batchStmts.slice(i, i + 60);
+      if (typeof db.batch === 'function') {
+        await db.batch(slice).catch(() => {});
+      } else {
+        for (const s of slice) await s.run().catch(() => {});
+      }
+    }
+    return batchStmts.length;
   } catch {
     return 0;
   }
@@ -2420,7 +2653,17 @@ async function restoreSingleCollectionD1(
   );
   if (!payload || payload.rows.length === 0) return repaired;
 
-  const inserted = await insertMultiRowBatch(db, payload.table, payload.columns, payload.rows);
+  let inserted = 0;
+  try {
+    inserted = await insertMultiRowBatch(db, payload.table, payload.columns, payload.rows);
+  } catch (err) {
+    if (isMissingSchemaError(err)) {
+      await ensureSingleTableWithColumnsD1(db, payload.table);
+      inserted = await insertMultiRowBatch(db, payload.table, payload.columns, payload.rows);
+    } else {
+      throw err;
+    }
+  }
   return inserted + repaired;
 }
 
@@ -2527,25 +2770,45 @@ export async function ensureCollectionSeededD1(db: D1Database, colPath: string):
   return run;
 }
 
+export function getSeedCollectionKeys(): string[] {
+  const orderedKeys = [
+    'schools', 'classes', 'accessPins', 'pin_redemptions',
+    'classroom_tombstones', 'classrooms', 'users', 'students', 'staff',
+    'certificates', 'certificate_requests', 'exams', 'questions',
+    'exam_results', 'attendance', 'notifications', 'audit_logs',
+    'chats', 'cbt_registrations', 'feeTransactions'
+  ];
+  const seenKeys = new Set(orderedKeys);
+  return [
+    ...orderedKeys.filter((k) => Boolean(CANONICAL_COLLECTION_SEEDS_B64[k])),
+    ...Object.keys(CANONICAL_COLLECTION_SEEDS_B64).filter((k) => !seenKeys.has(k))
+  ];
+}
+
 /**
- * Purely additive, non-destructive restoration across all 27 canonical collections.
- * Uses multi-row parameterized INSERT OR IGNORE and skips admin-deleted tombstones,
- * never overwriting, truncating, or dropping any existing database records.
+ * Purely additive, non-destructive restoration across canonical collections.
+ * Supports `collections` filter so Admin UI or CLI can restore safely in chunks
+ * without exceeding Cloudflare Worker subrequest limits.
  */
 export async function restoreMissingSeedDataD1(
   db: D1Database,
-  options: { forceFullScan?: boolean } = {}
+  options: { forceFullScan?: boolean; collections?: string[] } = {}
 ): Promise<{
   skipped: boolean;
   restoredByCollection: Record<string, number>;
   totalRestored: number;
 }> {
-  await ensureFullD1Schema(db);
   const forceFullScan = Boolean(options.forceFullScan);
+  const targetFilter = Array.isArray(options.collections) && options.collections.length > 0
+    ? new Set(options.collections)
+    : null;
+  if (!targetFilter) {
+    await ensureFullD1Schema(db);
+  }
 
   const countMap: Record<string, number> = {};
   const completedMarkers = new Set<string>();
-  if (!forceFullScan) {
+  if (!forceFullScan && !targetFilter) {
     try {
       const markerRows = await db
         .prepare(`SELECT doc_id FROM generic_documents WHERE collection_name = '_system' AND path LIKE ?`)
@@ -2587,28 +2850,20 @@ export async function restoreMissingSeedDataD1(
   }
 
   const now = new Date().toISOString();
-  const [deletedEmails, tombstones] = await Promise.all([
-    getDeletedEmailsSet(db),
-    getTombstonedClassroomsSet(db)
-  ]);
+  const allKeys = getSeedCollectionKeys().filter((k) => !targetFilter || targetFilter.has(k));
 
-  const orderedKeys = [
-    'schools', 'classes', 'accessPins', 'pin_redemptions',
-    'classroom_tombstones', 'classrooms', 'users', 'students', 'staff',
-    'certificates', 'certificate_requests', 'exams', 'questions',
-    'exam_results', 'attendance', 'notifications', 'audit_logs',
-    'chats', 'cbt_registrations', 'feeTransactions'
-  ];
-  const seenKeys = new Set(orderedKeys);
-  const allKeys = [
-    ...orderedKeys.filter((k) => Boolean(CANONICAL_COLLECTION_SEEDS_B64[k])),
-    ...Object.keys(CANONICAL_COLLECTION_SEEDS_B64).filter((k) => !seenKeys.has(k))
-  ];
+  const needDeletedCheck = allKeys.some((k) => k === 'users' || k === 'students' || k === 'staff');
+  const needTombstoneCheck = allKeys.includes('classrooms');
+
+  const [deletedEmails, tombstones] = await Promise.all([
+    needDeletedCheck ? getDeletedEmailsSet(db) : Promise.resolve(new Set<string>()),
+    needTombstoneCheck ? getTombstonedClassroomsSet(db) : Promise.resolve(new Set<string>())
+  ]);
 
   const restoredByCollection: Record<string, number> = {};
   const checkedSet = getCheckedCollectionsSet(db);
   for (const colKey of allKeys) {
-    if (!forceFullScan && completedMarkers.has(colKey) && countMap[colKey] !== undefined && countMap[colKey] > 0) {
+    if (!forceFullScan && !targetFilter && completedMarkers.has(colKey) && countMap[colKey] !== undefined && countMap[colKey] > 0) {
       checkedSet.add(colKey);
       continue;
     }
@@ -2630,5 +2885,184 @@ export async function restoreMissingSeedDataD1(
   const totalRestored = Object.values(restoredByCollection).reduce((sum, n) => sum + n, 0);
   return { skipped: false, restoredByCollection, totalRestored };
 }
+
+/**
+ * Batched canonical account reconciliation across users, students, and staff.
+ * Runs in O(1) D1 queries + batched inserts/updates instead of N+1 loops,
+ * staying well within Cloudflare Worker subrequest limits even with thousands of records.
+ */
+export async function syncCanonicalAccountsBatchD1(db: D1Database): Promise<{
+  totalUsers: number;
+  totalStudents: number;
+  totalStaff: number;
+  restoredCount: number;
+  synchronizedCount: number;
+}> {
+  await ensureSupportTables(db);
+  const [usersRes, studentsRes, staffRes] = await Promise.all([
+    db.prepare('SELECT * FROM users').all<any>(),
+    db.prepare('SELECT * FROM students').all<any>(),
+    db.prepare('SELECT * FROM staff').all<any>()
+  ]);
+
+  const usersList = (usersRes.results || []).map((r) => rowToDoc('users', r)).filter(Boolean);
+  const studentsList = (studentsRes.results || []).map((r) => rowToDoc('students', r)).filter(Boolean);
+  const staffList = (staffRes.results || []).map((r) => rowToDoc('staff', r)).filter(Boolean);
+
+  const usersByEmail = new Map<string, any>();
+  const usersById = new Map<string, any>();
+  for (const u of usersList) {
+    if (u.id) usersById.set(String(u.id), u);
+    const em = String(u.email || '').toLowerCase().trim();
+    if (em && !usersByEmail.has(em)) usersByEmail.set(em, u);
+  }
+
+  const now = new Date().toISOString();
+  const updateStmts: D1PreparedStatement[] = [];
+  const newUserRows: any[][] = [];
+  let synchronizedCount = 0;
+
+  for (const u of usersList) {
+    const em = String(u.email || '').toLowerCase().trim();
+    if (!em) continue;
+
+    let nextRole = u.role || 'student';
+    let nextApproval = u.approvalStatus || 'approved';
+    let nextReg = u.regNumber || '';
+    let nextDept = u.department || '';
+    let nextName = u.name || '';
+    let changed = false;
+
+    if (em === 'tonygists@gmail.com') {
+      if (nextRole !== 'admin') { nextRole = 'admin'; changed = true; }
+      if (nextApproval !== 'approved') { nextApproval = 'approved'; changed = true; }
+      if (!nextReg || String(nextReg).toUpperCase().startsWith('TG/STU/')) { nextReg = 'TG/ADMIN/012'; changed = true; }
+      if (!nextDept || nextDept === 'Computer Science') { nextDept = 'STUDENT AFFAIRS'; changed = true; }
+      if (!nextName || nextName === 'Tony Gists') { nextName = 'Tony Gists (Super Admin)'; changed = true; }
+    } else if (em === 'tonygists2@gmail.com' && nextRole !== 'student') {
+      nextRole = 'student';
+      changed = true;
+    } else if (em === 'tonygiststv@gmail.com' && nextRole !== 'staff') {
+      nextRole = 'staff';
+      changed = true;
+    }
+
+    if (!u.approvalStatus) {
+      nextApproval = 'approved';
+      changed = true;
+    }
+
+    if (changed) {
+      const mergedMeta = {
+        ...u,
+        role: nextRole,
+        approvalStatus: nextApproval,
+        regNumber: nextReg,
+        department: nextDept,
+        name: nextName,
+        updatedAt: now
+      };
+      updateStmts.push(
+        db.prepare(
+          `UPDATE users SET role = ?, approval_status = ?, reg_number = ?, department = ?, name = ?, updated_at = ?, metadata_json = ? WHERE id = ?`
+        ).bind(nextRole, nextApproval, nextReg, nextDept, nextName, now, JSON.stringify(mergedMeta), u.id)
+      );
+      synchronizedCount++;
+    }
+  }
+
+  // Reconstruct any missing users from staff & students
+  const ensureUserForSource = (src: any, defaultRole: 'staff' | 'student') => {
+    const em = String(src.email || '').toLowerCase().trim();
+    const id = String(src.uid || src.id || '').trim();
+    if (!em || em === 'tonygists@gmail.com') return;
+    if (usersByEmail.has(em) || (id && usersById.has(id))) return;
+
+    const assignedRole =
+      em === 'tonygiststv@gmail.com'
+        ? 'staff'
+        : em === 'tonygists2@gmail.com'
+          ? 'student'
+          : (src.role || defaultRole);
+    const canonicalId = id || `${defaultRole}_${Math.random().toString(36).slice(2, 10)}`;
+    const regNum = src.studentId || src.staffId || src.regNumber || '';
+    const fullName = src.fullName || src.name || em.split('@')[0];
+    const docObj = {
+      id: canonicalId,
+      uid: canonicalId,
+      email: em,
+      name: fullName,
+      role: assignedRole,
+      approvalStatus: src.approvalStatus || 'approved',
+      regNumber: regNum,
+      staffId: src.staffId || '',
+      studentId: src.studentId || '',
+      department: src.department || src.departmentName || '',
+      schoolId: src.schoolId || '',
+      schoolName: src.schoolName || '',
+      joinedAt: src.createdAt || now
+    };
+    usersByEmail.set(em, docObj);
+    usersById.set(canonicalId, docObj);
+
+    newUserRows.push([
+      canonicalId,
+      em,
+      fullName,
+      assignedRole,
+      docObj.approvalStatus,
+      docObj.department,
+      docObj.schoolId,
+      docObj.schoolName,
+      regNum,
+      String(src.phone || ''),
+      String(src.passportPhoto || ''),
+      '',
+      'google',
+      '',
+      '',
+      docObj.joinedAt,
+      docObj.joinedAt,
+      now,
+      JSON.stringify(docObj)
+    ]);
+  };
+
+  for (const stf of staffList) ensureUserForSource(stf, 'staff');
+  for (const stu of studentsList) ensureUserForSource(stu, 'student');
+
+  // Clear false-positive deletion tombstones for active canonical emails in 1 query
+  await db.prepare(
+    `DELETE FROM account_deletions WHERE LOWER(email) IN ('tonygists@gmail.com', 'tonygists2@gmail.com', 'tonygiststv@gmail.com')`
+  ).run().catch(() => {});
+
+  for (let i = 0; i < updateStmts.length; i += 60) {
+    const slice = updateStmts.slice(i, i + 60);
+    if (typeof db.batch === 'function') {
+      await db.batch(slice).catch(() => {});
+    } else {
+      for (const s of slice) await s.run().catch(() => {});
+    }
+  }
+
+  let restoredCount = 0;
+  if (newUserRows.length > 0) {
+    restoredCount = await insertMultiRowBatch(
+      db,
+      'users',
+      ['id', 'email', 'name', 'role', 'approval_status', 'department', 'school_id', 'school_name', 'reg_number', 'phone', 'avatar_url', 'password_hash', 'auth_provider', 'session_token', 'last_login_at', 'joined_at', 'created_at', 'updated_at', 'metadata_json'],
+      newUserRows
+    );
+  }
+
+  return {
+    totalUsers: usersList.length + restoredCount,
+    totalStudents: studentsList.length,
+    totalStaff: staffList.length,
+    restoredCount,
+    synchronizedCount
+  };
+}
+
 
 
