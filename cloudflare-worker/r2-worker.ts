@@ -13,7 +13,6 @@ type ExecutionContext = any;
 
 export interface Env {
   R2?: R2Bucket;
-  STH_R2_BUCKET?: R2Bucket;
   R2_SECRET_KEY?: string;
   FIREBASE_API_KEY?: string;
 }
@@ -57,7 +56,7 @@ export default {
       return new Response(null, { headers: corsHeaders });
     }
 
-    const r2 = env.R2 || env.STH_R2_BUCKET;
+    const r2 = env.R2;
     if (!r2) {
       return new Response(
         JSON.stringify({ error: 'Cloudflare R2 bucket binding (R2) is not configured.' }),

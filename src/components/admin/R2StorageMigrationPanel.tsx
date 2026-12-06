@@ -115,20 +115,60 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
 
       const headers = await getR2AdminHeaders(true);
 
-      // Trigger both R2 and D1 migration pipelines
-      const [resR2, resD1] = await Promise.all([
-        triggerR2Migration({ retryFailedOnly }).catch(e => ({ success: false, message: e.message })),
-        fetch('/api/cloudflare/run-migration', { method: 'POST', headers })
-          .then(async (r) => {
-            const parsed = await safeReadJson(r);
-            return r.ok ? parsed : { success: false, error: parsed?.error || `HTTP ${r.status}` };
-          })
-          .catch(e => ({ success: false, error: e.message }))
-      ]);
+      // Trigger R2 scan and chunked D1 restoration (subrequest-safe)
+      const callRestoreStep = async (payload: Record<string, any>) => {
+        const r = await fetch('/api/admin/restore-database', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify(payload)
+        });
+        const parsed = await safeReadJson(r);
+        if (!r.ok || !parsed?.success) {
+          throw new Error(parsed?.error || `HTTP ${r.status}`);
+        }
+        return parsed;
+      };
+
+      const resR2Promise = triggerR2Migration({ retryFailedOnly }).catch(e => ({ success: false, message: e.message }));
+      let resD1: any = { success: false };
+      try {
+        const listData = await callRestoreStep({ listOnly: true });
+        const cols: string[] = Array.isArray(listData?.collections) ? listData.collections : [];
+        let recoveredCount = 0;
+        let skippedDuplicates = 0;
+        let failedCount = 0;
+        const chunkErrors: string[] = [];
+        for (const col of cols) {
+          const chunkRes = await callRestoreStep({ collections: [col] });
+          recoveredCount += Number(chunkRes?.totalRestored || 0);
+          skippedDuplicates += Number(chunkRes?.skippedDuplicates || 0);
+          failedCount += Number(chunkRes?.failedCount || 0);
+          if (Array.isArray(chunkRes?.errors)) {
+            for (const errStr of chunkRes.errors) {
+              if (chunkErrors.length < 25) chunkErrors.push(errStr);
+            }
+          }
+        }
+        resD1 = await callRestoreStep({
+          syncAccounts: true,
+          clientMetrics: {
+            backupCheckpointId: listData?.backupCheckpointId || null,
+            recoveredCount,
+            skippedDuplicates,
+            failedCount,
+            errors: chunkErrors
+          }
+        });
+      } catch (d1Err: any) {
+        resD1 = { success: false, error: d1Err?.message || 'D1 migration error' };
+      }
+
+      const resR2 = await resR2Promise;
 
       if (resD1?.success) {
+        const totalInDb = Object.values(resD1.tableCounts || {}).reduce((s: number, n: any) => s + Number(n || 0), 0);
         setActionMessage(
-          `Cloudflare D1 & R2 migration synchronized successfully (${resD1.summary?.totalRecordsProcessed ?? 0} total records processed).`
+          `Cloudflare D1 & R2 migration synchronized successfully (${totalInDb} active D1 records, ${resD1.recoveryReport?.recoveredRecordsCount ?? resD1.totalRestored ?? 0} recovered, checkpoint ${resD1.recoveryReport?.backupCheckpointId || 'saved'}).`
         );
       } else if ((resR2 as any)?.success) {
         setActionMessage((resR2 as any).message || 'R2 migration triggered.');
@@ -280,7 +320,7 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
               {totalD1Records.toLocaleString()} Records
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5">
-              Structured SQL in <code>tonygists-sth-db</code>
+              Binding <code>DB</code> &bull; <code>tonygists_smart_test_hub_tonygists2gmail</code>
             </div>
           </div>
         </div>
@@ -299,7 +339,7 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
               {status?.bucketName || 'tonygists-smart-test-hubtonygists2gmail'}
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5">
-              Zero Google egress &bull; S3 Presigned PUT/GET
+              Binding <code>R2</code> &bull; <code>files.sth.tonygists.name.ng</code>
             </div>
           </div>
         </div>
@@ -549,16 +589,16 @@ export const R2StorageMigrationPanel: React.FC<R2StorageMigrationPanelProps> = (
           </p>
           <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
             <div className="bg-white p-3 rounded-xl border border-slate-200 font-mono text-[11px] space-y-1">
-              <strong className="text-indigo-800 font-bold font-sans block text-xs">Cloudflare D1 Database Commands:</strong>
-              <div><code>npx wrangler d1 create tonygists-sth-db</code></div>
-              <div><code>npx wrangler d1 execute tonygists-sth-db --file=migrations/0001_initial_d1_schema.sql</code></div>
-              <div><code>npx wrangler d1 execute tonygists-sth-db --file=migrations/0002_seed_data.sql</code></div>
+              <strong className="text-indigo-800 font-bold font-sans block text-xs">Cloudflare D1 Production Database (`DB`):</strong>
+              <div><code>Database: tonygists_smart_test_hub_tonygists2gmail</code></div>
+              <div><code>ID: 9de5ceb4-6d44-4c10-8f16-254e5c424284</code></div>
+              <div><code>npx wrangler d1 info tonygists_smart_test_hub_tonygists2gmail</code></div>
             </div>
             <div className="bg-white p-3 rounded-xl border border-slate-200 font-mono text-[11px] space-y-1">
-              <strong className="text-orange-800 font-bold font-sans block text-xs">Cloudflare R2 Storage Binding:</strong>
+              <strong className="text-orange-800 font-bold font-sans block text-xs">Cloudflare R2 Storage Binding (`R2`):</strong>
               <div><code>Bucket: tonygists-smart-test-hubtonygists2gmail</code></div>
+              <div><code>Media Domain: https://files.sth.tonygists.name.ng</code></div>
               <div><code>npx wrangler deploy</code></div>
-              <div className="text-slate-500 text-[10px]">Deploys workers with D1, R2, KV, and Durable Object bindings</div>
             </div>
           </div>
           <p className="text-[11px] text-slate-500 pt-1">

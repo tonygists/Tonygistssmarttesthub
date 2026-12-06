@@ -4,8 +4,7 @@ import path from 'path';
 import { Readable } from 'stream';
 
 export const TARGET_R2_BUCKET_NAME = 'tonygists-smart-test-hubtonygists2gmail';
-export const TARGET_R2_ENDPOINT = 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com';
-export const TARGET_R2_ACCOUNT_ID = '2acd3a796a735eb6444a2a9ebf71218d';
+export const TARGET_R2_PUBLIC_DOMAIN = 'https://files.sth.tonygists.name.ng';
 
 const DISALLOWED_LEGACY_BUCKETS = new Set([
   'tonygists-smart-test-hub',
@@ -18,6 +17,7 @@ export interface R2Config {
   secretAccessKey: string;
   bucketName: string;
   endpoint: string;
+  publicDomain: string;
 }
 
 export interface R2UploadResult {
@@ -30,6 +30,7 @@ export interface R2UploadResult {
   uploadedAt: string;
   uploadedBy?: string;
   downloadUrl: string;
+  publicUrl?: string;
   etag?: string;
 }
 
@@ -45,11 +46,11 @@ let s3ClientInstance: S3Client | null = null;
 let cachedConfig: R2Config | null = null;
 
 export function getR2Config(): R2Config {
+  let accountId = (process.env.R2_ACCOUNT_ID || process.env.CLOUDFLARE_ACCOUNT_ID || '').trim();
   const rawEndpoint = (process.env.R2_ENDPOINT || '').trim();
-  const endpoint = rawEndpoint || TARGET_R2_ENDPOINT;
+  const endpoint = rawEndpoint || (accountId ? `https://${accountId}.r2.cloudflarestorage.com` : '');
 
-  let accountId = (process.env.R2_ACCOUNT_ID || '').trim() || TARGET_R2_ACCOUNT_ID;
-  if (endpoint) {
+  if (endpoint && !accountId) {
     const match = endpoint.match(/https?:\/\/([a-zA-Z0-9_-]+)\.r2\.cloudflarestorage\.com/);
     if (match) accountId = match[1];
   }
@@ -60,12 +61,15 @@ export function getR2Config(): R2Config {
       ? rawBucket
       : TARGET_R2_BUCKET_NAME;
 
+  const publicDomain = (process.env.R2_PUBLIC_DOMAIN || '').trim() || TARGET_R2_PUBLIC_DOMAIN;
+
   return {
     accountId,
     accessKeyId: (process.env.R2_ACCESS_KEY_ID || '').trim(),
     secretAccessKey: (process.env.R2_SECRET_ACCESS_KEY || '').trim(),
     bucketName,
-    endpoint
+    endpoint,
+    publicDomain
   };
 }
 

@@ -271,13 +271,21 @@ export async function getDownloadURL(uploadResultOrRef: any): Promise<string> {
   let objectKey = '';
   if (typeof uploadResultOrRef === 'string') {
     if (uploadResultOrRef.startsWith('http://') || uploadResultOrRef.startsWith('https://')) {
-      // If already a presigned or external URL, return directly
+      // Never treat an S3 endpoint URL as a public media URL; normalize if custom public domain or S3 URL
+      const s3Match = uploadResultOrRef.match(/^https?:\/\/[^/]+\.r2\.cloudflarestorage\.com\/(?:[^/]+\/)?(.+)$/i);
+      if (s3Match?.[1]) {
+        objectKey = decodeURIComponent(s3Match[1].split('?')[0]);
+      } else {
+        return uploadResultOrRef;
+      }
+    } else if (uploadResultOrRef.startsWith('data:')) {
       return uploadResultOrRef;
+    } else {
+      objectKey = uploadResultOrRef
+        .replace(/^\/api\/r2\/file\//, '')
+        .replace(/^\/file\//, '')
+        .replace(/^\/+/, '');
     }
-    if (uploadResultOrRef.startsWith('data:')) {
-      return uploadResultOrRef;
-    }
-    objectKey = uploadResultOrRef.replace(/^\/api\/r2\/file\//, '').replace(/^\/+/, '');
   } else if (uploadResultOrRef.objectKey) {
     objectKey = uploadResultOrRef.objectKey;
   } else if (uploadResultOrRef.fullPath) {
@@ -286,7 +294,10 @@ export async function getDownloadURL(uploadResultOrRef: any): Promise<string> {
     if (uploadResultOrRef.downloadUrl.startsWith('http')) {
       return uploadResultOrRef.downloadUrl;
     }
-    objectKey = uploadResultOrRef.downloadUrl.replace(/^\/api\/r2\/file\//, '').replace(/^\/+/, '');
+    objectKey = uploadResultOrRef.downloadUrl
+      .replace(/^\/api\/r2\/file\//, '')
+      .replace(/^\/file\//, '')
+      .replace(/^\/+/, '');
   }
 
   if (!objectKey) return '';

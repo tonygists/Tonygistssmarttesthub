@@ -2088,13 +2088,13 @@ async function decodeCollectionSeed(colKey: string): Promise<Record<string, any>
   return JSON.parse(jsonText);
 }
 
-async function insertMultiRowBatch(
+async function insertMultiRowBatchDetailed(
   db: D1Database,
   table: string,
   columns: string[],
   rows: any[][]
-): Promise<number> {
-  if (rows.length === 0) return 0;
+): Promise<{ inserted: number; failed: number; errors: string[] }> {
+  if (rows.length === 0) return { inserted: 0, failed: 0, errors: [] };
   // Cloudflare D1 allows at most 100 bound parameters per SQL statement
   const maxParamsPerStmt = 90;
   const rowsPerStmt = Math.max(1, Math.floor(maxParamsPerStmt / columns.length));
@@ -2114,6 +2114,8 @@ async function insertMultiRowBatch(
   }
 
   let inserted = 0;
+  let failed = 0;
+  const errors: string[] = [];
   const batchChunkSize = 60;
   for (let i = 0; i < stmts.length; i += batchChunkSize) {
     const slice = stmts.slice(i, i + batchChunkSize);
@@ -2129,7 +2131,10 @@ async function insertMultiRowBatch(
           inserted += Number(res?.meta?.changes || 0);
         }
       }
-    } catch {
+    } catch (batchErr: any) {
+      if (isMissingSchemaError(batchErr)) {
+        throw batchErr;
+      }
       // Safe per-row fallback so one conflicting/malformed row never aborts remaining rows
       const singleSql = `INSERT OR IGNORE INTO ${table} (${colList}) VALUES ${rowPlaceholder}`;
       for (const s of slice) {
@@ -2137,12 +2142,27 @@ async function insertMultiRowBatch(
           try {
             const res = await db.prepare(singleSql).bind(...r).run();
             inserted += Number(res?.meta?.changes || 0);
-          } catch {}
+          } catch (rowErr: any) {
+            failed++;
+            if (errors.length < 15) {
+              errors.push(`${table}: ${String(rowErr?.message || 'row insert failed').slice(0, 120)}`);
+            }
+          }
         }
       }
     }
   }
-  return inserted;
+  return { inserted, failed, errors };
+}
+
+async function insertMultiRowBatch(
+  db: D1Database,
+  table: string,
+  columns: string[],
+  rows: any[][]
+): Promise<number> {
+  const res = await insertMultiRowBatchDetailed(db, table, columns, rows);
+  return res.inserted;
 }
 
 const TABLE_TO_SEED_KEY: Record<string, string> = {
@@ -2623,12 +2643,14 @@ async function repairWrappedRowsInTableD1(
   }
 }
 
-async function restoreSingleCollectionD1(
+async function restoreSingleCollectionDetailedD1(
   db: D1Database,
   seedColKey: string,
   shared?: { deletedEmails?: Set<string>; tombstones?: Set<string>; now?: string }
-): Promise<number> {
-  if (!CANONICAL_COLLECTION_SEEDS_B64[seedColKey]) return 0;
+): Promise<{ restored: number; skippedDuplicates: number; failed: number; errors: string[] }> {
+  if (!CANONICAL_COLLECTION_SEEDS_B64[seedColKey]) {
+    return { restored: 0, skippedDuplicates: 0, failed: 0, errors: [] };
+  }
 
   const needDeletedCheck = seedColKey === 'users' || seedColKey === 'students' || seedColKey === 'staff';
   const needTombstoneCheck = seedColKey === 'classrooms';
@@ -2651,20 +2673,37 @@ async function restoreSingleCollectionD1(
     tombstones,
     shared?.now || new Date().toISOString()
   );
-  if (!payload || payload.rows.length === 0) return repaired;
+  if (!payload || payload.rows.length === 0) {
+    return { restored: repaired, skippedDuplicates: 0, failed: 0, errors: [] };
+  }
 
-  let inserted = 0;
+  let res: { inserted: number; failed: number; errors: string[] };
   try {
-    inserted = await insertMultiRowBatch(db, payload.table, payload.columns, payload.rows);
+    res = await insertMultiRowBatchDetailed(db, payload.table, payload.columns, payload.rows);
   } catch (err) {
     if (isMissingSchemaError(err)) {
       await ensureSingleTableWithColumnsD1(db, payload.table);
-      inserted = await insertMultiRowBatch(db, payload.table, payload.columns, payload.rows);
+      res = await insertMultiRowBatchDetailed(db, payload.table, payload.columns, payload.rows);
     } else {
       throw err;
     }
   }
-  return inserted + repaired;
+  const skippedDuplicates = Math.max(0, payload.rows.length - res.inserted - res.failed);
+  return {
+    restored: res.inserted + repaired,
+    skippedDuplicates,
+    failed: res.failed,
+    errors: res.errors
+  };
+}
+
+async function restoreSingleCollectionD1(
+  db: D1Database,
+  seedColKey: string,
+  shared?: { deletedEmails?: Set<string>; tombstones?: Set<string>; now?: string }
+): Promise<number> {
+  const res = await restoreSingleCollectionDetailedD1(db, seedColKey, shared);
+  return res.restored;
 }
 
 const checkedCollectionsByDb = new WeakMap<object, Set<string>>();
@@ -2797,6 +2836,9 @@ export async function restoreMissingSeedDataD1(
   skipped: boolean;
   restoredByCollection: Record<string, number>;
   totalRestored: number;
+  skippedDuplicates: number;
+  failedCount: number;
+  errors: string[];
 }> {
   const forceFullScan = Boolean(options.forceFullScan);
   const targetFilter = Array.isArray(options.collections) && options.collections.length > 0
@@ -2844,7 +2886,7 @@ export async function restoreMissingSeedDataD1(
         (k) => !completedMarkers.has(k) || (countMap[k] !== undefined && countMap[k] === 0)
       );
       if (!needsAny) {
-        return { skipped: true, restoredByCollection: {}, totalRestored: 0 };
+        return { skipped: true, restoredByCollection: {}, totalRestored: 0, skippedDuplicates: 0, failedCount: 0, errors: [] };
       }
     } catch {}
   }
@@ -2861,14 +2903,29 @@ export async function restoreMissingSeedDataD1(
   ]);
 
   const restoredByCollection: Record<string, number> = {};
+  let skippedDuplicates = 0;
+  let failedCount = 0;
+  const errors: string[] = [];
   const checkedSet = getCheckedCollectionsSet(db);
   for (const colKey of allKeys) {
     if (!forceFullScan && !targetFilter && completedMarkers.has(colKey) && countMap[colKey] !== undefined && countMap[colKey] > 0) {
       checkedSet.add(colKey);
       continue;
     }
-    const count = await restoreSingleCollectionD1(db, colKey, { deletedEmails, tombstones, now });
-    if (count > 0) restoredByCollection[colKey] = count;
+    try {
+      const res = await restoreSingleCollectionDetailedD1(db, colKey, { deletedEmails, tombstones, now });
+      if (res.restored > 0) restoredByCollection[colKey] = res.restored;
+      skippedDuplicates += res.skippedDuplicates;
+      failedCount += res.failed;
+      for (const e of res.errors) {
+        if (errors.length < 25) errors.push(e);
+      }
+    } catch (colErr: any) {
+      failedCount++;
+      if (errors.length < 25) {
+        errors.push(`${colKey}: ${String(colErr?.message || 'collection restore failed').slice(0, 140)}`);
+      }
+    }
 
     await db.prepare(
       `INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at) VALUES (?, '_system', ?, ?, ?)`
@@ -2883,7 +2940,7 @@ export async function restoreMissingSeedDataD1(
   }
 
   const totalRestored = Object.values(restoredByCollection).reduce((sum, n) => sum + n, 0);
-  return { skipped: false, restoredByCollection, totalRestored };
+  return { skipped: false, restoredByCollection, totalRestored, skippedDuplicates, failedCount, errors };
 }
 
 /**
@@ -3063,6 +3120,167 @@ export async function syncCanonicalAccountsBatchD1(db: D1Database): Promise<{
     synchronizedCount
   };
 }
+
+export async function inspectD1SchemaAndCounts(db: D1Database): Promise<{
+  tableCount: number;
+  tables: string[];
+  recordsByTable: Record<string, number>;
+}> {
+  const masterRes = await db
+    .prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name NOT LIKE '_cf_%' ORDER BY name`
+    )
+    .all<any>();
+  const tables = (masterRes.results || [])
+    .map((r: any) => String(r.name || '').trim())
+    .filter((n: string) => /^[a-zA-Z0-9_]+$/.test(n));
+
+  const recordsByTable: Record<string, number> = {};
+  for (let i = 0; i < tables.length; i += 15) {
+    const slice = tables.slice(i, i + 15);
+    const unionSql = slice.map((t) => `SELECT '${t}' AS tbl, COUNT(*) AS cnt FROM "${t}"`).join(' UNION ALL ');
+    try {
+      const res = await db.prepare(unionSql).all<any>();
+      for (const r of res.results || []) {
+        recordsByTable[String(r.tbl)] = Number(r.cnt || 0);
+      }
+    } catch {
+      for (const t of slice) {
+        const single = await db.prepare(`SELECT COUNT(*) AS cnt FROM "${t}"`).first<any>().catch(() => null);
+        recordsByTable[t] = Number(single?.cnt || 0);
+      }
+    }
+  }
+
+  return {
+    tableCount: tables.length,
+    tables,
+    recordsByTable
+  };
+}
+
+export async function createPreRestoreBackupD1(
+  db: D1Database,
+  actorEmail: string
+): Promise<{ backupId: string; timestamp: string; tableCount: number; totalRecords: number }> {
+  const timestamp = new Date().toISOString();
+  const backupId = `pre_restore_${Date.now()}`;
+  const schemaInfo = await inspectD1SchemaAndCounts(db);
+  const totalRecords = Object.values(schemaInfo.recordsByTable).reduce((s, n) => s + Number(n || 0), 0);
+
+  await db.prepare(SINGLE_TABLE_DDL.generic_documents).run().catch(() => {});
+  const checkpointPayload = {
+    id: backupId,
+    type: 'pre_restore_checkpoint',
+    timestamp,
+    createdBy: actorEmail || 'admin',
+    tableCount: schemaInfo.tableCount,
+    totalRecords,
+    recordsByTable: schemaInfo.recordsByTable
+  };
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at) VALUES (?, 'backups', ?, ?, ?)`
+    )
+    .bind(`backups/${backupId}`, backupId, JSON.stringify(checkpointPayload), timestamp)
+    .run()
+    .catch(() => {});
+
+  return {
+    backupId,
+    timestamp,
+    tableCount: schemaInfo.tableCount,
+    totalRecords
+  };
+}
+
+export function extractR2ObjectKey(raw: any): string {
+  const val = String(raw || '').trim();
+  if (!val || val.startsWith('data:') || val.startsWith('blob:')) return '';
+  if (val.startsWith('http://') || val.startsWith('https://')) {
+    try {
+      const u = new URL(val);
+      const host = u.hostname.toLowerCase();
+      if (host === 'files.sth.tonygists.name.ng' || host === 'sth.tonygists.name.ng') {
+        return decodeURIComponent(u.pathname)
+          .replace(/^\/api\/r2\/(file|download)\//, '')
+          .replace(/^\/(file|download)\//, '')
+          .replace(/^\/+/, '');
+      }
+      if (host.endsWith('.r2.cloudflarestorage.com')) {
+        return decodeURIComponent(u.pathname).replace(/^\/+/, '');
+      }
+      return '';
+    } catch {
+      return '';
+    }
+  }
+  if (val.startsWith('/api/r2/file/') || val.startsWith('/api/r2/download/') || val.startsWith('/file/') || val.startsWith('/download/')) {
+    return decodeURIComponent(val)
+      .replace(/^\/api\/r2\/(file|download)\//, '')
+      .replace(/^\/(file|download)\//, '')
+      .replace(/^\/+/, '');
+  }
+  if (/^(students|staff|schools|certificates|transcripts|exams|questions|uploads|learning-materials|reports)\//i.test(val)) {
+    return val.replace(/^\/+/, '');
+  }
+  return '';
+}
+
+export async function collectReferencedR2KeysD1(db: D1Database): Promise<string[]> {
+  const keys = new Set<string>();
+  const addRef = (v: any) => {
+    const k = extractR2ObjectKey(v);
+    if (k) keys.add(k);
+  };
+
+  const queries = [
+    db.prepare('SELECT passport_photo AS a, signature AS b FROM students').all<any>().catch(() => ({ results: [] })),
+    db.prepare('SELECT passport_photo AS a, metadata_json AS b FROM staff').all<any>().catch(() => ({ results: [] })),
+    db.prepare('SELECT r2_object_key AS a, student_passport_photo_url AS b, student_signature_url AS c FROM certificates').all<any>().catch(() => ({ results: [] })),
+    db.prepare('SELECT logo_url AS a FROM schools').all<any>().catch(() => ({ results: [] })),
+    db.prepare('SELECT r2_object_key AS a FROM fee_transactions').all<any>().catch(() => ({ results: [] }))
+  ];
+  const [stuRes, stfRes, certRes, schRes, feeRes] = await Promise.all(queries);
+
+  for (const r of stuRes.results || []) { addRef(r.a); addRef(r.b); }
+  for (const r of stfRes.results || []) {
+    addRef(r.a);
+    const meta = safeJsonParse(r.b, {});
+    addRef(meta.profilePhoto);
+    addRef(meta.profilePhotoUrl);
+    addRef(meta.signature);
+  }
+  for (const r of certRes.results || []) { addRef(r.a); addRef(r.b); addRef(r.c); }
+  for (const r of schRes.results || []) { addRef(r.a); }
+  for (const r of feeRes.results || []) { addRef(r.a); }
+
+  return Array.from(keys);
+}
+
+export async function saveRecoveryReportD1(db: D1Database, report: Record<string, any>): Promise<void> {
+  const now = new Date().toISOString();
+  await db.prepare(SINGLE_TABLE_DDL.generic_documents).run().catch(() => {});
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at) VALUES ('_system/last_recovery_report', '_system', 'last_recovery_report', ?, ?)`
+    )
+    .bind(JSON.stringify(report), now)
+    .run()
+    .catch(() => {});
+}
+
+export async function getLastRecoveryReportD1(db: D1Database): Promise<Record<string, any> | null> {
+  try {
+    const row = await db
+      .prepare(`SELECT data_json FROM generic_documents WHERE path = '_system/last_recovery_report' LIMIT 1`)
+      .first<any>();
+    return row?.data_json ? safeJsonParse(row.data_json, null) : null;
+  } catch {
+    return null;
+  }
+}
+
 
 
 

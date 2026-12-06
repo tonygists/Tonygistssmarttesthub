@@ -345,6 +345,9 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
   const [restoreMsg, setRestoreMsg] = useState('');
   const [restoreError, setRestoreError] = useState('');
   const [uploadedBackupFile, setUploadedBackupFile] = useState<any>(null);
+  const [recoveryReport, setRecoveryReport] = useState<any>(null);
+  const [loadingRecoveryReport, setLoadingRecoveryReport] = useState(false);
+  const [r2MediaCount, setR2MediaCount] = useState<number | null>(null);
 
   // Notifications Admin Center states
   const [notifTargetType, setNotifTargetType] = useState<'all' | 'single'>('all');
@@ -1043,10 +1046,33 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     return () => unsubscribeReportQuestions();
   }, [reportExamId]);
 
-  // Fetch SMTP status when on the Super Admin tab
+  const fetchRecoveryReport = async () => {
+    try {
+      setLoadingRecoveryReport(true);
+      const headers = await getAuthHeaders(false);
+      const res = await fetch('/api/admin/recovery-report', { headers });
+      if (!res.ok) return;
+      const data = await res.json().catch(() => null);
+      if (data?.success && data?.report) {
+        setRecoveryReport(data.report);
+        if (typeof data.report?.storage?.r2ObjectCount === 'number') {
+          setR2MediaCount(data.report.storage.r2ObjectCount);
+        }
+      }
+    } catch {
+      // Non-fatal if background audit report endpoint unavailable
+    } finally {
+      setLoadingRecoveryReport(false);
+    }
+  };
+
+  // Fetch SMTP status and live D1/R2 recovery report when viewing admin diagnostic tabs
   useEffect(() => {
     if (activeTab === 'superAdmin') {
       fetchSmtpStatus();
+      fetchRecoveryReport();
+    } else if (activeTab === 'overview' || activeTab === 'backupRestore') {
+      fetchRecoveryReport();
     }
   }, [activeTab]);
 
@@ -1912,7 +1938,18 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       };
 
       const listData = await callRestore({ listOnly: true });
+      const backupCheckpointId = listData?.backupCheckpointId || null;
+      if (backupCheckpointId) {
+        setRestoreProgress((prev) => [
+          ...prev.slice(-4),
+          `Safety backup checkpoint created: ${backupCheckpointId} (${listData?.preRestoreTotalRecords ?? 0} existing records snapshotted)`
+        ]);
+      }
+
       let restoredTotal = Number(listData?.totalRestored || 0);
+      let skippedDuplicates = Number(listData?.skippedDuplicates || 0);
+      let failedCount = Number(listData?.failedCount || 0);
+      const chunkErrors: string[] = [];
       let finalData = listData;
 
       if (Array.isArray(listData?.collections) && listData.collections.length > 0) {
@@ -1926,25 +1963,49 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
           ]);
           const chunkRes = await callRestore({ collections: slice });
           restoredTotal += Number(chunkRes?.totalRestored || 0);
+          skippedDuplicates += Number(chunkRes?.skippedDuplicates || 0);
+          failedCount += Number(chunkRes?.failedCount || 0);
+          if (Array.isArray(chunkRes?.errors)) {
+            for (const e of chunkRes.errors) {
+              if (chunkErrors.length < 25) chunkErrors.push(String(e));
+            }
+          }
         }
         setRestoreProgress((prev) => [...prev.slice(-4), 'Reconciling canonical user, staff & student accounts...']);
-        finalData = await callRestore({ syncAccounts: true });
+        finalData = await callRestore({
+          syncAccounts: true,
+          clientMetrics: {
+            backupCheckpointId,
+            recoveredCount: restoredTotal,
+            skippedDuplicates,
+            failedCount,
+            errors: chunkErrors
+          }
+        });
         restoredTotal += Number(finalData?.totalRestored || 0);
+      }
+
+      if (finalData?.recoveryReport) {
+        setRecoveryReport((prev: any) => ({
+          ...(prev || {}),
+          ...finalData.recoveryReport
+        }));
       }
 
       const counts = finalData.tableCounts || {};
       setRestoreProgress([
-        `Restoration complete (${restoredTotal} missing records added; existing records preserved).`,
+        `Restoration complete (${restoredTotal} missing records added; ${skippedDuplicates} existing duplicates preserved; checkpoint ${backupCheckpointId || 'recorded'}).`,
         `Exams: ${counts.exams ?? 0} | Questions: ${counts.questions ?? 0} | Students: ${counts.students ?? 0} | Certificates: ${counts.certificates ?? 0} | Schools: ${counts.schools ?? 0} | Staff: ${counts.staff ?? 0} | Results: ${counts.exam_results ?? 0}`
       ]);
       setRestoreMsg(
-        `Database verified & restored (${restoredTotal} missing records added). Active totals: ${counts.exams ?? 0} Exams, ${counts.questions ?? 0} Questions, ${counts.students ?? 0} Students, ${counts.certificates ?? 0} Certificates.`
+        `Database verified & restored (${restoredTotal} missing records added, ${skippedDuplicates} duplicates preserved). Active totals: ${counts.exams ?? 0} Exams, ${counts.questions ?? 0} Questions, ${counts.students ?? 0} Students, ${counts.certificates ?? 0} Certificates.`
       );
       backendHealthOkRef.current = true;
       setBackendHealthOk(true);
       syncErrorsRef.current.clear();
       setDbSyncWarning('');
       refreshAllSnapshotListeners();
+      fetchRecoveryReport();
       setSuperAdminMsg(`Platform data restoration finished (${restoredTotal} missing records restored).`);
       setTimeout(() => setSuperAdminMsg(''), 6000);
     } catch (err: any) {
@@ -4993,6 +5054,69 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
                     <div className="flex items-center justify-between mt-1">
                       <span id="stat-results-count" className="text-2xl font-bold text-neutral-950 block">{results.length}</span>
                       <OpenInNewTabLink to="/admin/results" label="Open" size="xs" />
+                    </div>
+                  </div>
+                </div>
+
+                {/* Extended Real Inventory Scorecards */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                  <div className="bg-white p-4 rounded-xl border border-neutral-200 shadow-sm relative group">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-neutral-500 uppercase tracking-wider block">Active Staff</span>
+                      <OpenInNewTabLink to="/admin/staff" iconOnly size="xs" />
+                    </div>
+                    <div className="flex items-center justify-between mt-1">
+                      <span id="stat-staff-count" className="text-2xl font-bold text-indigo-700 block">
+                        {allStaff.filter((s) => s.status !== 'inactive').length}
+                      </span>
+                      <OpenInNewTabLink to="/admin/staff" label="Open" size="xs" />
+                    </div>
+                    <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                      {allStaff.length} total staff records
+                    </div>
+                  </div>
+
+                  <div className="bg-white p-4 rounded-xl border border-neutral-200 shadow-sm relative group">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-neutral-500 uppercase tracking-wider block">Access PIN Inventory</span>
+                      <OpenInNewTabLink to="/admin/pins" iconOnly size="xs" />
+                    </div>
+                    <div className="flex items-center justify-between mt-1">
+                      <span id="stat-pins-count" className="text-2xl font-bold text-amber-600 block">{accessPins.length}</span>
+                      <OpenInNewTabLink to="/admin/pins" label="Open" size="xs" />
+                    </div>
+                    <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                      {accessPins.filter((p) => p.status === 'active').length} active PINs
+                    </div>
+                  </div>
+
+                  <div className="bg-white p-4 rounded-xl border border-neutral-200 shadow-sm relative group">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-neutral-500 uppercase tracking-wider block">Certificates &amp; Transcripts</span>
+                      <OpenInNewTabLink to="/admin/certificates" iconOnly size="xs" />
+                    </div>
+                    <div className="flex items-center justify-between mt-1">
+                      <span id="stat-certificates-count" className="text-2xl font-bold text-emerald-700 block">{certificates.length}</span>
+                      <OpenInNewTabLink to="/admin/certificates" label="Open" size="xs" />
+                    </div>
+                    <div className="text-[10px] text-slate-400 font-mono mt-0.5">
+                      Verified registry records
+                    </div>
+                  </div>
+
+                  <div className="bg-white p-4 rounded-xl border border-neutral-200 shadow-sm relative group">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-neutral-500 uppercase tracking-wider block">Uploaded R2 Media</span>
+                      <OpenInNewTabLink to="/admin/storage" iconOnly size="xs" />
+                    </div>
+                    <div className="flex items-center justify-between mt-1">
+                      <span id="stat-r2-media-count" className="text-2xl font-bold text-slate-900 block">
+                        {r2MediaCount !== null ? r2MediaCount : '—'}
+                      </span>
+                      <OpenInNewTabLink to="/admin/storage" label="Open" size="xs" />
+                    </div>
+                    <div className="text-[10px] text-slate-400 font-mono mt-0.5 truncate">
+                      Bucket: tonygists-smart-test-hubtonygists2gmail
                     </div>
                   </div>
                 </div>
@@ -10361,6 +10485,103 @@ Answer: A`}
                     )}
                   </div>
                 </div>
+
+                {/* Protected Admin D1/R2 Recovery & Integrity Report */}
+                <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4" id="admin-recovery-report-card">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-slate-100 pb-3">
+                    <div>
+                      <h2 className="text-xs font-extrabold text-slate-800 uppercase tracking-widest font-mono flex items-center gap-2">
+                        <ShieldCheck className="h-4 w-4 text-emerald-600" />
+                        <span>Cloudflare D1 &amp; R2 Recovery &amp; Integrity Report</span>
+                      </h2>
+                      <p className="text-[11px] text-slate-500 mt-0.5">
+                        Live inspection of production bindings, tables, record totals, R2 media health, and pre-restore checkpoints.
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={fetchRecoveryReport}
+                        disabled={loadingRecoveryReport}
+                        className="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <RefreshCw className={`h-3.5 w-3.5 ${loadingRecoveryReport ? 'animate-spin' : ''}`} />
+                        <span>Refresh Report</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleRestoreCanonicalDatabase}
+                        disabled={isRestoring}
+                        className="px-3 py-1.5 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                      >
+                        <Database className="h-3.5 w-3.5" />
+                        <span>{isRestoring ? 'Restoring...' : 'Checkpoint & Verify Restore'}</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {!recoveryReport ? (
+                    <div className="py-6 text-center text-xs text-slate-500 font-mono">
+                      {loadingRecoveryReport ? 'Inspecting production D1 tables and R2 objects...' : 'Click Refresh Report to inspect live D1 & R2 status.'}
+                    </div>
+                  ) : (
+                    <div className="space-y-4">
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-3 text-xs">
+                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                          <div className="text-[10px] font-bold uppercase text-slate-500">D1 Production Database</div>
+                          <div className="font-bold text-slate-900">
+                            {recoveryReport.database?.connected ? 'Connected' : 'Disconnected'} &bull; Binding <code>{recoveryReport.database?.binding || 'DB'}</code>
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-600 break-all">
+                            {recoveryReport.database?.databaseName} ({recoveryReport.database?.databaseId})
+                          </div>
+                        </div>
+
+                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                          <div className="text-[10px] font-bold uppercase text-slate-500">R2 Object Storage</div>
+                          <div className="font-bold text-slate-900">
+                            {recoveryReport.storage?.connected ? 'Connected' : 'Unconfigured'} &bull; Binding <code>{recoveryReport.storage?.binding || 'R2'}</code>
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-600 break-all">
+                            {recoveryReport.storage?.bucketName} &bull; {recoveryReport.storage?.r2ObjectCount ?? 0} objects &bull; {recoveryReport.storage?.publicMediaDomain}
+                          </div>
+                        </div>
+
+                        <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-1">
+                          <div className="text-[10px] font-bold uppercase text-slate-500">Recovery Checkpoint &amp; Audit</div>
+                          <div className="font-bold text-slate-900">
+                            Tables: {recoveryReport.existingTableCount ?? 0} &bull; Recovered: {recoveryReport.recoveredRecordsCount ?? 0} &bull; Duplicates Skipped: {recoveryReport.skippedDuplicatesCount ?? 0}
+                          </div>
+                          <div className="text-[10px] font-mono text-slate-600">
+                            Checkpoint: {recoveryReport.backupCheckpointId || 'None yet'} &bull; Failed Ops: {recoveryReport.failedOperationsCount ?? 0} &bull; Missing R2 Refs: {recoveryReport.inaccessibleObjectsCount ?? 0}
+                          </div>
+                        </div>
+                      </div>
+
+                      {recoveryReport.recordsByTable && Object.keys(recoveryReport.recordsByTable).length > 0 && (
+                        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-6 gap-2">
+                          {Object.entries(recoveryReport.recordsByTable).map(([tbl, cnt]) => (
+                            <div key={tbl} className="p-2.5 rounded-lg bg-slate-50 border border-slate-200/80 flex items-center justify-between text-xs">
+                              <span className="font-mono text-[11px] text-slate-600 truncate">{tbl}</span>
+                              <span className="font-black text-slate-900 ml-2">{Number(cnt || 0).toLocaleString()}</span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {Array.isArray(recoveryReport.errors) && recoveryReport.errors.length > 0 && (
+                        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-800 space-y-1">
+                          <div className="font-bold">Reported Non-Fatal Recovery Notices ({recoveryReport.errors.length}):</div>
+                          <ul className="list-disc pl-4 font-mono text-[11px] space-y-0.5">
+                            {recoveryReport.errors.map((errMsg: string, idx: number) => (
+                              <li key={idx}>{errMsg}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               </div>
             )}
 
@@ -13752,6 +13973,41 @@ Answer: A`}
                         {restoreProgress.map((p, idx) => (
                           <div key={idx} className="py-0.5 font-mono">{p}</div>
                         ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {recoveryReport && (
+                    <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-3" id="super-admin-recovery-report">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-black text-slate-800 uppercase tracking-wider">
+                          Latest Production Recovery Report ({recoveryReport.existingTableCount ?? 0} Tables)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={fetchRecoveryReport}
+                          className="text-[11px] font-bold text-indigo-600 hover:underline cursor-pointer"
+                        >
+                          Refresh Audit
+                        </button>
+                      </div>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] font-mono">
+                        <div className="p-2 bg-white rounded-lg border border-slate-200">
+                          <div className="text-slate-400 text-[10px]">D1 Binding / DB</div>
+                          <div className="font-bold text-slate-900 truncate">{recoveryReport.database?.binding} &bull; {recoveryReport.database?.connected ? 'OK' : 'ERR'}</div>
+                        </div>
+                        <div className="p-2 bg-white rounded-lg border border-slate-200">
+                          <div className="text-slate-400 text-[10px]">R2 Binding / Objects</div>
+                          <div className="font-bold text-slate-900 truncate">{recoveryReport.storage?.binding} &bull; {recoveryReport.storage?.r2ObjectCount ?? 0} files</div>
+                        </div>
+                        <div className="p-2 bg-white rounded-lg border border-slate-200">
+                          <div className="text-slate-400 text-[10px]">Recovered / Skipped</div>
+                          <div className="font-bold text-slate-900">{recoveryReport.recoveredRecordsCount ?? 0} / {recoveryReport.skippedDuplicatesCount ?? 0}</div>
+                        </div>
+                        <div className="p-2 bg-white rounded-lg border border-slate-200">
+                          <div className="text-slate-400 text-[10px]">Checkpoint ID</div>
+                          <div className="font-bold text-slate-900 truncate">{recoveryReport.backupCheckpointId || 'N/A'}</div>
+                        </div>
                       </div>
                     </div>
                   )}

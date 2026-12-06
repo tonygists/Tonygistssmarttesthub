@@ -72,13 +72,13 @@ interface CredentialsState {
 
 export const CloudflareSecretsManager: React.FC = () => {
   const [formData, setFormData] = useState<CredentialsState>({
-    R2_ACCOUNT_ID: '2acd3a796a735eb6444a2a9ebf71218d',
+    R2_ACCOUNT_ID: '',
     R2_ACCESS_KEY_ID: '',
     R2_SECRET_ACCESS_KEY: '',
     R2_BUCKET_NAME: 'tonygists-smart-test-hubtonygists2gmail',
-    R2_ENDPOINT: 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com',
-    R2_PUBLIC_DOMAIN: 'https://sth.tonygists.name.ng',
-    CLOUDFLARE_ACCOUNT_ID: '2acd3a796a735eb6444a2a9ebf71218d',
+    R2_ENDPOINT: '',
+    R2_PUBLIC_DOMAIN: 'https://files.sth.tonygists.name.ng',
+    CLOUDFLARE_ACCOUNT_ID: '',
     CLOUDFLARE_API_TOKEN: '',
     CLOUDFLARE_DATABASE_ID: '9de5ceb4-6d44-4c10-8f16-254e5c424284',
     CLOUDFLARE_WORKER_URL: 'https://sth.tonygists.name.ng',
@@ -364,7 +364,7 @@ export const CloudflareSecretsManager: React.FC = () => {
               </label>
               <input
                 type="text"
-                placeholder="https://sth.tonygists.name.ng"
+                placeholder="https://files.sth.tonygists.name.ng"
                 value={formData.R2_PUBLIC_DOMAIN}
                 onChange={e => handleChange('R2_PUBLIC_DOMAIN', e.target.value)}
                 className="w-full px-3 py-2 text-xs font-mono rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-orange-500/20 focus:border-orange-500 bg-slate-50/50"

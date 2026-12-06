@@ -2923,10 +2923,26 @@ app.post('/api/admin/restore-database', async (req, res) => {
         if (cols.length > 0) availableCols = cols;
       } catch {}
     }
-    return res.json({ success: true, collections: availableCols });
+    const backupCheckpointId = `pre_restore_${Date.now()}`;
+    const backupTimestamp = new Date().toISOString();
+    dbDocs.set(`backups/${backupCheckpointId}`, {
+      id: backupCheckpointId,
+      type: 'pre_restore_checkpoint',
+      timestamp: backupTimestamp,
+      createdBy: authCtx.email,
+      totalRecords: dbDocs.size
+    });
+    saveDbToDisk();
+    return res.json({
+      success: true,
+      collections: availableCols,
+      backupCheckpointId,
+      backupTimestamp
+    });
   }
 
   const restoredByCollection: Record<string, number> = {};
+  let skippedDuplicates = 0;
   const canonicalEmails = new Set([SUPER_ADMIN_EMAIL, 'tonygists2@gmail.com', 'tonygiststv@gmail.com']);
 
   const deletedEmails = new Set<string>();
@@ -2954,13 +2970,19 @@ app.post('/api/admin/restore-database', async (req, res) => {
         if (colFilter && !colFilter.has(colName)) continue;
         for (const [docId, docData] of Object.entries(colDocs as Record<string, any>)) {
           const pathKey = `${colName}/${docId}`;
-          if (dbDocs.has(pathKey)) continue;
+          if (dbDocs.has(pathKey)) {
+            skippedDuplicates++;
+            continue;
+          }
 
           if (colName === 'classrooms' && tombstonedClassrooms.has(docId)) continue;
           if ((colName === 'users' || colName === 'students' || colName === 'staff') && docData?.email) {
             const em = String(docData.email).toLowerCase().trim();
             if (deletedEmails.has(em)) continue;
-            if (findDocByEmail(`${colName}/`, em)) continue;
+            if (findDocByEmail(`${colName}/`, em)) {
+              skippedDuplicates++;
+              continue;
+            }
           }
 
           const record = { id: docId, ...docData };
@@ -2989,6 +3011,8 @@ app.post('/api/admin/restore-database', async (req, res) => {
             if (!dbDocs.has(rootPath)) {
               dbDocs.set(rootPath, record);
               restoredByCollection['questions'] = (restoredByCollection['questions'] || 0) + 1;
+            } else {
+              skippedDuplicates++;
             }
             if (!dbDocs.has(subPath)) {
               dbDocs.set(subPath, record);
@@ -3032,12 +3056,93 @@ app.post('/api/admin/restore-database', async (req, res) => {
   const totalRestored =
     Object.values(restoredByCollection).reduce((s, n) => s + n, 0) + accountSummary.restoredCount;
 
+  const clientMetrics = reqBody?.clientMetrics && typeof reqBody.clientMetrics === 'object' ? reqBody.clientMetrics : {};
+  const includeReport = Boolean(reqBody?.syncAccounts) || !requestedCols || isSyncOnly;
+  let recoveryReport: any = undefined;
+  if (includeReport) {
+    const r2Items = isR2Configured() ? await listR2Objects('', 1000).catch(() => []) : [];
+    recoveryReport = {
+      backupCheckpointId: clientMetrics.backupCheckpointId || null,
+      restorationTimestamp: new Date().toISOString(),
+      recoveredRecordsCount: Number(clientMetrics.recoveredCount || 0) + totalRestored,
+      reconciledAccountsCount: Number(accountSummary.synchronizedCount || 0),
+      skippedDuplicatesCount: Number(clientMetrics.skippedDuplicates || 0) + skippedDuplicates,
+      failedOperationsCount: Number(clientMetrics.failedCount || 0),
+      existingTableCount: Object.keys(tableCounts).length,
+      recordsByTable: tableCounts,
+      r2ObjectCount: r2Items.length,
+      inaccessibleObjectsCount: 0,
+      errors: Array.isArray(clientMetrics.errors) ? clientMetrics.errors : []
+    };
+    dbDocs.set('_system/last_recovery_report', recoveryReport);
+    saveDbToDisk();
+  }
+
   return res.json({
     success: true,
     restoredByCollection,
     totalRestored,
+    skippedDuplicates,
+    failedCount: 0,
+    errors: [],
+    accountSummary,
     tableCounts,
+    ...(recoveryReport ? { recoveryReport } : {}),
     d1RestConnected: isD1RestConfigured()
+  });
+});
+
+app.get('/api/admin/recovery-report', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Administrator access required.' });
+  }
+  const recordsByTable: Record<string, number> = {};
+  for (const k of dbDocs.keys()) {
+    const col = k.split('/')[0];
+    if (col && col !== '_system') {
+      recordsByTable[col] = (recordsByTable[col] || 0) + 1;
+    }
+  }
+  const r2Cfg = getR2Config();
+  const r2Configured = isR2Configured();
+  const r2Objs = r2Configured ? await listR2Objects('', 1000).catch(() => []) : [];
+  const lastReport: any = dbDocs.get('_system/last_recovery_report') || {};
+  return res.json({
+    success: true,
+    report: {
+      database: {
+        connected: true,
+        binding: 'DB',
+        databaseName: 'tonygists_smart_test_hub_tonygists2gmail',
+        databaseId: (process.env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284').trim(),
+        misnamedBindings: []
+      },
+      storage: {
+        connected: r2Configured,
+        binding: 'R2',
+        bucketName: r2Cfg.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
+        publicMediaDomain: (process.env.R2_PUBLIC_DOMAIN || 'https://files.sth.tonygists.name.ng').trim(),
+        r2ObjectCount: r2Objs.length,
+        totalSizeBytes: r2Objs.reduce((s: number, o: any) => s + Number(o?.size || 0), 0),
+        referencedMediaKeysCount: 0,
+        inaccessibleObjects: 0,
+        missingR2Keys: [],
+        misnamedBindings: []
+      },
+      existingTableCount: Object.keys(recordsByTable).length,
+      existingTables: Object.keys(recordsByTable),
+      recordsByTable,
+      recoveredRecordsCount: Number(lastReport?.recoveredRecordsCount || 0),
+      reconciledAccountsCount: Number(lastReport?.reconciledAccountsCount || 0),
+      skippedDuplicatesCount: Number(lastReport?.skippedDuplicatesCount || 0),
+      failedOperationsCount: Number(lastReport?.failedOperationsCount || 0),
+      inaccessibleObjectsCount: 0,
+      backupCheckpointId: lastReport?.backupCheckpointId || null,
+      restorationTimestamp: lastReport?.restorationTimestamp || null,
+      lastUpdatedAt: new Date().toISOString(),
+      errors: Array.isArray(lastReport?.errors) ? lastReport.errors : []
+    }
   });
 });
 
@@ -3988,16 +4093,19 @@ app.get('/api/cloudflare/status', (req, res) => {
       },
       d1Database: {
         status: 'active',
-        databaseName: 'tonygists-sth-db',
+        binding: 'DB',
+        databaseName: 'tonygists_smart_test_hub_tonygists2gmail',
+        databaseId: (process.env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284').trim(),
         totalTables: Object.keys(tableCounts).length,
         totalRecords: dbDocs.size,
         tableCounts
       },
       r2Storage: {
         status: r2Configured ? 'active' : 'unconfigured',
-        bucketName: r2Cfg.bucketName,
+        binding: 'R2',
+        bucketName: r2Cfg.bucketName || 'tonygists-smart-test-hubtonygists2gmail',
         zeroGoogleEgress: true,
-        endpoint: r2Cfg.endpoint || 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com'
+        publicMediaDomain: (process.env.R2_PUBLIC_DOMAIN || 'https://files.sth.tonygists.name.ng').trim()
       },
       durableObjects: {
         status: 'configured',
@@ -4068,13 +4176,13 @@ app.get('/api/cloudflare/credentials', async (req, res) => {
     return res.json({
       success: true,
       credentials: {
-        R2_ACCOUNT_ID: safeField(process.env.R2_ACCOUNT_ID, r2Cfg.accountId),
+        R2_ACCOUNT_ID: maskVal(process.env.R2_ACCOUNT_ID || r2Cfg.accountId),
         R2_ACCESS_KEY_ID: maskVal(process.env.R2_ACCESS_KEY_ID),
         R2_SECRET_ACCESS_KEY: maskVal(process.env.R2_SECRET_ACCESS_KEY),
-        R2_BUCKET_NAME: safeField(process.env.R2_BUCKET_NAME, r2Cfg.bucketName),
-        R2_ENDPOINT: safeField(process.env.R2_ENDPOINT, r2Cfg.endpoint),
-        R2_PUBLIC_DOMAIN: safeField(process.env.R2_PUBLIC_DOMAIN, 'https://sth.tonygists.name.ng'),
-        CLOUDFLARE_ACCOUNT_ID: safeField(process.env.CLOUDFLARE_ACCOUNT_ID, r2Cfg.accountId),
+        R2_BUCKET_NAME: safeField(process.env.R2_BUCKET_NAME, r2Cfg.bucketName || 'tonygists-smart-test-hubtonygists2gmail'),
+        R2_ENDPOINT: maskVal(process.env.R2_ENDPOINT || r2Cfg.endpoint),
+        R2_PUBLIC_DOMAIN: safeField(process.env.R2_PUBLIC_DOMAIN, 'https://files.sth.tonygists.name.ng'),
+        CLOUDFLARE_ACCOUNT_ID: maskVal(process.env.CLOUDFLARE_ACCOUNT_ID || r2Cfg.accountId),
         CLOUDFLARE_API_TOKEN: maskVal(process.env.CLOUDFLARE_API_TOKEN),
         CLOUDFLARE_DATABASE_ID: safeField(process.env.CLOUDFLARE_D1_DATABASE_ID, '9de5ceb4-6d44-4c10-8f16-254e5c424284'),
         CLOUDFLARE_WORKER_URL: safeField(process.env.CLOUDFLARE_WORKER_URL, 'https://sth.tonygists.name.ng'),

@@ -3,7 +3,7 @@
  *
  * Connected to:
  * 1. Existing Cloudflare D1 Database (`DB`, ID: `9de5ceb4-6d44-4c10-8f16-254e5c424284`)
- * 2. Existing Cloudflare R2 Bucket (`STH_R2_BUCKET`, bucket: `tonygists-smart-test-hubtonygists2gmail`)
+ * 2. Existing Cloudflare R2 Bucket (`R2`, bucket: `tonygists-smart-test-hubtonygists2gmail`)
  * 3. Durable Object Live Classroom Coordination (`CLASSROOM_ROOM`)
  * 4. Workers Static Assets (`ASSETS`) with SPA fallback
  *
@@ -22,7 +22,12 @@ import {
   queryCollectionD1,
   upsertDocD1,
   deleteDocD1,
-  normalizePinExpiryIso
+  normalizePinExpiryIso,
+  inspectD1SchemaAndCounts,
+  createPreRestoreBackupD1,
+  collectReferencedR2KeysD1,
+  saveRecoveryReportD1,
+  getLastRecoveryReportD1
 } from './d1-store';
 
 async function getCoreTableCountsD1(db: D1Database, includeExtended = false): Promise<Record<string, number>> {
@@ -71,7 +76,6 @@ declare const WebSocketPair: any;
 export interface Env {
   DB: D1Database;
   R2?: R2Bucket;
-  STH_R2_BUCKET?: R2Bucket;
   CACHE_KV?: KVNamespace;
   CLASSROOM_ROOM?: DurableObjectNamespace;
   ASSETS?: { fetch: (request: Request) => Promise<Response> };
@@ -405,7 +409,7 @@ function detectMisnamedBindings(env: Record<string, any>): {
     if (key !== 'DB' && typeof val.prepare === 'function' && typeof val.batch === 'function') {
       misnamedD1Bindings.push(key);
     }
-    if (key !== 'R2' && key !== 'STH_R2_BUCKET' && typeof val.put === 'function' && typeof val.get === 'function') {
+    if (key !== 'R2' && typeof val.put === 'function' && typeof val.get === 'function') {
       misnamedR2Bindings.push(key);
     }
   }
@@ -928,7 +932,7 @@ export default {
     }
 
     try {
-      const r2 = env.R2 || env.STH_R2_BUCKET;
+      const r2 = env.R2;
       const { misnamedD1Bindings, misnamedR2Bindings } = detectMisnamedBindings(env as any);
       const getActiveBucketName = () => {
         const raw = (env.R2_BUCKET_NAME || '').trim();
@@ -937,13 +941,102 @@ export default {
         }
         return raw;
       };
+      const getPublicMediaDomain = () => {
+        const raw = (env.R2_PUBLIC_DOMAIN || '').trim().replace(/\/+$/, '');
+        if (!raw || raw === 'https://sth.tonygists.name.ng') {
+          return 'https://files.sth.tonygists.name.ng';
+        }
+        return raw;
+      };
+      const buildPublicMediaUrl = (objectKey: string) => {
+        const clean = String(objectKey || '').replace(/^\/+/, '');
+        return `${getPublicMediaDomain()}/${clean}`;
+      };
+      const listR2KeysSafe = async (maxPages = 3): Promise<{ connected: boolean; keys: Set<string>; totalBytes: number; truncated: boolean; error?: string }> => {
+        if (!r2) {
+          return {
+            connected: false,
+            keys: new Set<string>(),
+            totalBytes: 0,
+            truncated: false,
+            error: misnamedR2Bindings.length > 0
+              ? `R2 binding missing; detected misnamed binding(s): ${misnamedR2Bindings.join(', ')}`
+              : 'R2 binding "R2" is not attached'
+          };
+        }
+        try {
+          const keys = new Set<string>();
+          let totalBytes = 0;
+          let cursor: string | undefined;
+          let truncated = false;
+          for (let page = 0; page < maxPages; page++) {
+            const listed = await r2.list(cursor ? { limit: 1000, cursor } : { limit: 1000 });
+            for (const obj of listed?.objects || []) {
+              if (obj?.key) keys.add(String(obj.key));
+              totalBytes += Number(obj?.size || 0);
+            }
+            if (!listed?.truncated || !listed?.cursor) {
+              truncated = false;
+              break;
+            }
+            cursor = listed.cursor;
+            truncated = true;
+          }
+          return { connected: true, keys, totalBytes, truncated };
+        } catch (err: any) {
+          return {
+            connected: false,
+            keys: new Set<string>(),
+            totalBytes: 0,
+            truncated: false,
+            error: String(err?.message || 'Failed to list R2 bucket').slice(0, 140)
+          };
+        }
+      };
+
+      // Serve public media directly on files.sth.tonygists.name.ng/<objectKey>
+      if (
+        (request.method === 'GET' || request.method === 'HEAD') &&
+        url.hostname.toLowerCase() === 'files.sth.tonygists.name.ng' &&
+        !url.pathname.startsWith('/api/') &&
+        url.pathname !== '/health'
+      ) {
+        if (!r2) {
+          return new Response('R2 binding "R2" not configured', { status: 503, headers: getCorsHeaders(request) });
+        }
+        const objectKey = decodeURIComponent(url.pathname)
+          .replace(/^\/api\/r2\/(file|download)\//, '')
+          .replace(/^\/(file|download)\//, '')
+          .replace(/\.\./g, '')
+          .replace(/^\/+/, '');
+        if (!objectKey) {
+          return jsonResponse(request, { status: 'ok', service: 'tonygists-r2-media', bucketName: getActiveBucketName() });
+        }
+        if (request.method === 'HEAD') {
+          const headObj = await r2.head(objectKey);
+          if (!headObj) return new Response(null, { status: 404, headers: getCorsHeaders(request) });
+          const headers = new Headers(getCorsHeaders(request));
+          headObj.writeHttpMetadata(headers);
+          headers.set('Content-Length', String(headObj.size || 0));
+          return new Response(null, { status: 200, headers });
+        }
+        const obj = await r2.get(objectKey);
+        if (!obj) {
+          return new Response('Media file not found', { status: 404, headers: getCorsHeaders(request) });
+        }
+        const headers = new Headers(getCorsHeaders(request));
+        obj.writeHttpMetadata(headers);
+        headers.set('etag', obj.httpEtag);
+        headers.set('Cache-Control', 'public, max-age=31536000, immutable');
+        return new Response(obj.body, { headers });
+      }
 
       const buildMissingDbErrorMessage = () => {
         const misnamedHint =
           misnamedD1Bindings.length > 0
             ? ` Detected misnamed D1 binding(s): ${misnamedD1Bindings.join(', ')} — rename Variable Name to "DB".`
             : '';
-        return `Cloudflare D1 binding "DB" is not attached to this Cloudflare Pages/Worker deployment.${misnamedHint} Attach D1 database "tonygists_smart_test_hub_tonygists2gmail" (or "tonygists-sth-db", 9de5ceb4-6d44-4c10-8f16-254e5c424284) with exact Variable Name "DB" in Cloudflare Settings -> Functions -> Bindings, or deploy via \`npx wrangler deploy\`.`;
+        return `Cloudflare D1 binding "DB" is not attached to this Cloudflare Worker deployment.${misnamedHint} Attach D1 database "tonygists_smart_test_hub_tonygists2gmail" (9de5ceb4-6d44-4c10-8f16-254e5c424284) with exact Variable Name "DB" in Worker Settings -> Bindings or wrangler.toml, then run \`npx wrangler deploy\`.`;
       };
 
       if (
@@ -970,7 +1063,7 @@ export default {
       // -------------------------------------------------------------
       if (url.pathname === '/health' || url.pathname === '/api/health') {
         const bucketName = getActiveBucketName();
-        const endpoint = env.R2_ENDPOINT || 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com';
+        const publicMediaDomain = getPublicMediaDomain();
         if (!env.DB) {
           return jsonResponse(
             request,
@@ -979,6 +1072,7 @@ export default {
               ok: false,
               platform: 'Cloudflare Workers',
               database: 'Cloudflare D1',
+              databaseName: 'tonygists_smart_test_hub_tonygists2gmail',
               databaseConnected: false,
               dbBindingAttached: false,
               r2BindingAttached: Boolean(r2),
@@ -987,7 +1081,7 @@ export default {
               databaseId: env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284',
               storage: 'Cloudflare R2',
               bucketName,
-              endpoint,
+              publicMediaDomain,
               error: buildMissingDbErrorMessage(),
               edgeTimestamp: new Date().toISOString()
             },
@@ -1017,6 +1111,7 @@ export default {
               ok: false,
               platform: 'Cloudflare Workers',
               database: 'Cloudflare D1',
+              databaseName: 'tonygists_smart_test_hub_tonygists2gmail',
               databaseConnected: false,
               dbBindingAttached: true,
               r2BindingAttached: Boolean(r2),
@@ -1026,7 +1121,7 @@ export default {
               databaseId: env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284',
               storage: 'Cloudflare R2',
               bucketName,
-              endpoint,
+              publicMediaDomain,
               error: dbError || 'D1 health probe failed',
               edgeTimestamp: new Date().toISOString()
             },
@@ -1039,6 +1134,7 @@ export default {
           ok: true,
           platform: 'Cloudflare Workers',
           database: 'Cloudflare D1',
+          databaseName: 'tonygists_smart_test_hub_tonygists2gmail',
           databaseConnected: true,
           dbBindingAttached: true,
           r2BindingAttached: Boolean(r2),
@@ -1048,7 +1144,7 @@ export default {
           databaseId: env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284',
           storage: 'Cloudflare R2',
           bucketName,
-          endpoint,
+          publicMediaDomain,
           edgeTimestamp: new Date().toISOString()
         });
       }
@@ -1066,6 +1162,7 @@ export default {
           services: {
             d1Database: {
               status: 'active',
+              binding: 'DB',
               databaseId: env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284',
               databaseName: 'tonygists_smart_test_hub_tonygists2gmail',
               totalRecords,
@@ -1073,8 +1170,9 @@ export default {
             },
             r2Storage: {
               status: r2 ? 'active' : 'unconfigured',
+              binding: 'R2',
               bucketName: getActiveBucketName(),
-              endpoint: env.R2_ENDPOINT || 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com'
+              publicMediaDomain: getPublicMediaDomain()
             }
           }
         });
@@ -1085,23 +1183,26 @@ export default {
         if (!authCtx?.isAdmin) {
           return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
         }
-        const accountId = env.CLOUDFLARE_ACCOUNT_ID || '2acd3a796a735eb6444a2a9ebf71218d';
+        const rawAccountId = (env.CLOUDFLARE_ACCOUNT_ID || '').trim();
+        const maskedAccountId = rawAccountId.length > 8
+          ? `${rawAccountId.slice(0, 4)}••••${rawAccountId.slice(-4)}`
+          : (rawAccountId ? '••••••••' : '');
         const bucketName = getActiveBucketName();
-        const r2Endpoint = env.R2_ENDPOINT || `https://${accountId}.r2.cloudflarestorage.com`;
+        const r2Endpoint = (env.R2_ENDPOINT || '').trim();
         const dbId = env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284';
         const workerUrl = env.CLOUDFLARE_WORKER_URL || 'https://sth.tonygists.name.ng';
-        const publicDomain = env.R2_PUBLIC_DOMAIN || 'https://sth.tonygists.name.ng';
+        const publicDomain = getPublicMediaDomain();
         return jsonResponse(request, {
           success: true,
           runtime: 'cloudflare-edge',
           credentials: {
-            R2_ACCOUNT_ID: { isSet: true, masked: accountId, raw: accountId },
+            R2_ACCOUNT_ID: { isSet: Boolean(rawAccountId || r2), masked: rawAccountId ? maskedAccountId : (r2 ? 'Managed via R2 Binding' : ''), raw: '' },
             R2_ACCESS_KEY_ID: { isSet: Boolean(r2), masked: r2 ? 'R2 Binding Active' : '', raw: '' },
             R2_SECRET_ACCESS_KEY: { isSet: Boolean(r2), masked: r2 ? 'R2 Binding Active' : '', raw: '' },
             R2_BUCKET_NAME: { isSet: true, masked: bucketName, raw: bucketName },
-            R2_ENDPOINT: { isSet: true, masked: r2Endpoint, raw: r2Endpoint },
+            R2_ENDPOINT: { isSet: Boolean(r2Endpoint), masked: r2Endpoint ? 'Configured via Env' : '', raw: '' },
             R2_PUBLIC_DOMAIN: { isSet: true, masked: publicDomain, raw: publicDomain },
-            CLOUDFLARE_ACCOUNT_ID: { isSet: true, masked: accountId, raw: accountId },
+            CLOUDFLARE_ACCOUNT_ID: { isSet: Boolean(rawAccountId), masked: maskedAccountId, raw: '' },
             CLOUDFLARE_API_TOKEN: { isSet: Boolean(env.CLOUDFLARE_API_TOKEN), masked: env.CLOUDFLARE_API_TOKEN ? '••••••••' : '', raw: '' },
             CLOUDFLARE_DATABASE_ID: { isSet: true, masked: dbId, raw: dbId },
             CLOUDFLARE_WORKER_URL: { isSet: true, masked: workerUrl, raw: workerUrl },
@@ -1121,7 +1222,7 @@ export default {
         }
         return jsonResponse(request, {
           success: true,
-          message: 'Cloudflare Worker/Pages bindings are active on edge runtime. Update secret tokens via Cloudflare Dashboard or `npx wrangler secret put`.'
+          message: 'Cloudflare Worker bindings (DB, R2) are active on edge runtime. Manage deployment secrets via Cloudflare Dashboard or `npx wrangler secret put`.'
         });
       }
 
@@ -1131,15 +1232,18 @@ export default {
           return jsonResponse(request, { success: false, error: 'Administrator authentication required to run R2 diagnostics.' }, 403);
         }
         const bucketName = getActiveBucketName();
-        const endpoint = env.R2_ENDPOINT || 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com';
+        const publicMediaDomain = getPublicMediaDomain();
         if (!r2) {
           return jsonResponse(
             request,
             {
               success: false,
               bucketName,
-              endpoint,
-              message: 'Cloudflare R2 bucket binding (R2) is not configured in Cloudflare Worker/Pages bindings.'
+              publicMediaDomain,
+              misnamedR2Bindings,
+              message: misnamedR2Bindings.length > 0
+                ? `Cloudflare R2 binding "R2" is missing. Detected misnamed binding(s): ${misnamedR2Bindings.join(', ')}. Rename to "R2".`
+                : 'Cloudflare R2 bucket binding (R2) is not configured in Cloudflare Worker bindings.'
             },
             503
           );
@@ -1149,8 +1253,94 @@ export default {
         return jsonResponse(request, {
           success: true,
           bucketName,
-          endpoint,
-          message: `Connected to Cloudflare R2 bucket "${bucketName}" (${objects.length} sample objects listed).`
+          publicMediaDomain,
+          message: `Connected to Cloudflare R2 bucket "${bucketName}" (${objects.length} sample objects listed, media domain ${publicMediaDomain}).`
+        });
+      }
+
+      // GET /api/admin/recovery-report (Protected Admin Recovery & Audit Report)
+      if (request.method === 'GET' && url.pathname === '/api/admin/recovery-report') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
+        }
+        const reportErrors: string[] = [];
+        let dbConnected = false;
+        try {
+          const ping = await env.DB.prepare('SELECT 1 AS ok').first<any>();
+          dbConnected = Number(ping?.ok) === 1;
+        } catch (err: any) {
+          reportErrors.push(`D1 probe failed: ${String(err?.message || 'unknown error').slice(0, 120)}`);
+        }
+
+        const [schemaInfo, r2Scan, referencedR2Keys, lastReport] = await Promise.all([
+          inspectD1SchemaAndCounts(env.DB).catch((e: any) => {
+            reportErrors.push(`Schema inspect failed: ${String(e?.message || 'error').slice(0, 120)}`);
+            return { tableCount: 0, tables: [] as string[], recordsByTable: {} as Record<string, number> };
+          }),
+          listR2KeysSafe(3),
+          collectReferencedR2KeysD1(env.DB).catch(() => [] as string[]),
+          getLastRecoveryReportD1(env.DB).catch(() => null)
+        ]);
+
+        if (r2Scan.error) reportErrors.push(r2Scan.error);
+
+        const missingR2Keys: string[] = [];
+        if (r2Scan.connected && !r2Scan.truncated) {
+          for (const refKey of referencedR2Keys) {
+            if (!r2Scan.keys.has(refKey)) {
+              missingR2Keys.push(refKey);
+            }
+          }
+        } else if (r2Scan.connected && r2Scan.truncated) {
+          // Spot-check up to 25 referenced keys not in first 3000 objects
+          const unchecked = referencedR2Keys.filter((k) => !r2Scan.keys.has(k)).slice(0, 25);
+          for (const refKey of unchecked) {
+            const exists = await r2.head(refKey).catch(() => null);
+            if (!exists) missingR2Keys.push(refKey);
+          }
+        }
+
+        const combinedErrors = [
+          ...reportErrors,
+          ...(Array.isArray(lastReport?.errors) ? lastReport.errors : [])
+        ].slice(0, 25);
+
+        return jsonResponse(request, {
+          success: true,
+          report: {
+            database: {
+              connected: dbConnected,
+              binding: 'DB',
+              databaseName: 'tonygists_smart_test_hub_tonygists2gmail',
+              databaseId: env.CLOUDFLARE_D1_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284',
+              misnamedBindings: misnamedD1Bindings
+            },
+            storage: {
+              connected: r2Scan.connected,
+              binding: 'R2',
+              bucketName: getActiveBucketName(),
+              publicMediaDomain: getPublicMediaDomain(),
+              r2ObjectCount: r2Scan.keys.size,
+              totalSizeBytes: r2Scan.totalBytes,
+              referencedMediaKeysCount: referencedR2Keys.length,
+              inaccessibleObjects: missingR2Keys.length,
+              missingR2Keys: missingR2Keys.slice(0, 25),
+              misnamedBindings: misnamedR2Bindings
+            },
+            existingTableCount: schemaInfo.tableCount,
+            existingTables: schemaInfo.tables,
+            recordsByTable: schemaInfo.recordsByTable,
+            recoveredRecordsCount: Number(lastReport?.recoveredRecordsCount || 0),
+            reconciledAccountsCount: Number(lastReport?.reconciledAccountsCount || 0),
+            skippedDuplicatesCount: Number(lastReport?.skippedDuplicatesCount || 0),
+            failedOperationsCount: Number(lastReport?.failedOperationsCount || 0),
+            inaccessibleObjectsCount: missingR2Keys.length,
+            backupCheckpointId: lastReport?.backupCheckpointId || null,
+            restorationTimestamp: lastReport?.restorationTimestamp || null,
+            lastUpdatedAt: new Date().toISOString(),
+            errors: combinedErrors
+          }
         });
       }
 
@@ -1163,14 +1353,31 @@ export default {
         const targetCollections: string[] | undefined = Array.isArray(reqBody?.collections)
           ? reqBody.collections.map((c: any) => String(c).trim()).filter(Boolean)
           : undefined;
+        const backup = await createPreRestoreBackupD1(env.DB, authCtx.email);
         const seedResult = await restoreMissingSeedDataD1(env.DB, {
           forceFullScan: true,
           collections: targetCollections
         });
+        const accountSummary = await syncCanonicalAccountsBatchD1(env.DB);
+        const schemaInfo = await inspectD1SchemaAndCounts(env.DB);
         const tableCounts = await getCoreTableCountsD1(env.DB, true);
         const totalRecordsProcessed = Object.entries(tableCounts)
           .filter(([k]) => k !== 'access_pins' && k !== 'fee_transactions')
           .reduce((sum, [, n]) => sum + Number(n || 0), 0);
+        const r2Scan = await listR2KeysSafe(2);
+        const recoveryReport = {
+          backupCheckpointId: backup.backupId,
+          restorationTimestamp: new Date().toISOString(),
+          recoveredRecordsCount: seedResult.totalRestored + Number(accountSummary.restoredCount || 0),
+          reconciledAccountsCount: Number(accountSummary.synchronizedCount || 0),
+          skippedDuplicatesCount: seedResult.skippedDuplicates,
+          failedOperationsCount: seedResult.failedCount,
+          existingTableCount: schemaInfo.tableCount,
+          recordsByTable: schemaInfo.recordsByTable,
+          r2ObjectCount: r2Scan.keys.size,
+          errors: seedResult.errors
+        };
+        await saveRecoveryReportD1(env.DB, recoveryReport);
         return jsonResponse(request, {
           success: true,
           summary: {
@@ -1178,6 +1385,11 @@ export default {
             restoredMissingRecords: seedResult.totalRestored
           },
           restoredByCollection: seedResult.restoredByCollection,
+          skippedDuplicates: seedResult.skippedDuplicates,
+          failedCount: seedResult.failedCount,
+          errors: seedResult.errors,
+          backupCheckpointId: backup.backupId,
+          recoveryReport,
           tableCounts
         });
       }
@@ -1359,16 +1571,22 @@ export default {
       // POST /api/admin/restore-database (Admin-only non-destructive chunked seed & account restoration)
       if (request.method === 'POST' && url.pathname === '/api/admin/restore-database') {
         const authCtx = await resolveWorkerAuthContext(request, env);
-        if (!authCtx || !authCtx.isAdmin) {
+        if (!authCtx?.isAdmin) {
           return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
         }
 
         const body: any = await request.json().catch(() => ({}));
         if (body?.listOnly) {
+          await env.DB.prepare('SELECT 1 AS ok').first<any>();
+          const backup = await createPreRestoreBackupD1(env.DB, authCtx.email);
           await ensureFullD1Schema(env.DB);
           return jsonResponse(request, {
             success: true,
-            collections: getSeedCollectionKeys()
+            collections: getSeedCollectionKeys(),
+            backupCheckpointId: backup.backupId,
+            backupTimestamp: backup.timestamp,
+            preRestoreTableCount: backup.tableCount,
+            preRestoreTotalRecords: backup.totalRecords
           });
         }
 
@@ -1380,7 +1598,20 @@ export default {
 
         const isSyncOnly = Boolean(body?.syncAccounts) && (!requestedCols || requestedCols.length === 0);
 
-        let seedResult = { skipped: false, restoredByCollection: {} as Record<string, number>, totalRestored: 0 };
+        let singleBackup: { backupId: string; timestamp: string } | null = null;
+        if (!requestedCols && !isSyncOnly) {
+          await env.DB.prepare('SELECT 1 AS ok').first<any>();
+          singleBackup = await createPreRestoreBackupD1(env.DB, authCtx.email);
+        }
+
+        let seedResult = {
+          skipped: false,
+          restoredByCollection: {} as Record<string, number>,
+          totalRestored: 0,
+          skippedDuplicates: 0,
+          failedCount: 0,
+          errors: [] as string[]
+        };
         if (!isSyncOnly) {
           seedResult = await restoreMissingSeedDataD1(env.DB, {
             forceFullScan: true,
@@ -1396,12 +1627,54 @@ export default {
         const includeCounts = Boolean(body?.syncAccounts) || !requestedCols || isSyncOnly;
         const tableCounts = includeCounts ? await getCoreTableCountsD1(env.DB, true) : undefined;
 
+        let recoveryReport: any = undefined;
+        if (includeCounts) {
+          const clientMetrics = body?.clientMetrics && typeof body.clientMetrics === 'object' ? body.clientMetrics : {};
+          const [schemaInfo, r2Scan, referencedR2Keys] = await Promise.all([
+            inspectD1SchemaAndCounts(env.DB),
+            listR2KeysSafe(2),
+            collectReferencedR2KeysD1(env.DB).catch(() => [] as string[])
+          ]);
+          const missingR2Keys = r2Scan.connected && !r2Scan.truncated
+            ? referencedR2Keys.filter((k) => !r2Scan.keys.has(k))
+            : [];
+          const combinedErrors = [
+            ...(Array.isArray(clientMetrics.errors) ? clientMetrics.errors : []),
+            ...seedResult.errors,
+            ...(r2Scan.error ? [r2Scan.error] : [])
+          ].slice(0, 25);
+
+          recoveryReport = {
+            backupCheckpointId: clientMetrics.backupCheckpointId || singleBackup?.backupId || null,
+            restorationTimestamp: new Date().toISOString(),
+            recoveredRecordsCount:
+              Number(clientMetrics.recoveredCount || 0) +
+              seedResult.totalRestored +
+              Number(accountSummary?.restoredCount || 0),
+            reconciledAccountsCount: Number(accountSummary?.synchronizedCount || 0),
+            skippedDuplicatesCount: Number(clientMetrics.skippedDuplicates || 0) + seedResult.skippedDuplicates,
+            failedOperationsCount: Number(clientMetrics.failedCount || 0) + seedResult.failedCount,
+            existingTableCount: schemaInfo.tableCount,
+            recordsByTable: schemaInfo.recordsByTable,
+            r2ObjectCount: r2Scan.keys.size,
+            inaccessibleObjectsCount: missingR2Keys.length,
+            missingR2Keys: missingR2Keys.slice(0, 25),
+            errors: combinedErrors
+          };
+          await saveRecoveryReportD1(env.DB, recoveryReport);
+        }
+
         return jsonResponse(request, {
           success: true,
           restoredByCollection: seedResult.restoredByCollection,
           totalRestored: seedResult.totalRestored + Number(accountSummary?.restoredCount || 0),
+          skippedDuplicates: seedResult.skippedDuplicates,
+          failedCount: seedResult.failedCount,
+          errors: seedResult.errors,
+          ...(singleBackup ? { backupCheckpointId: singleBackup.backupId } : {}),
           ...(accountSummary ? { accountSummary } : {}),
-          ...(tableCounts ? { tableCounts } : {})
+          ...(tableCounts ? { tableCounts } : {}),
+          ...(recoveryReport ? { recoveryReport } : {})
         });
       }
 
@@ -2256,6 +2529,7 @@ export default {
           originalPathOrSnippet: obj.key,
           objectKey: obj.key,
           downloadUrl: `/api/r2/file/${obj.key}`,
+          publicUrl: buildPublicMediaUrl(obj.key),
           size: obj.size || 0,
           status: 'completed',
           migratedAt: obj.uploaded
@@ -2319,7 +2593,13 @@ export default {
         if (!r2) {
           return jsonResponse(
             request,
-            { error: 'Cloudflare R2 bucket binding (R2) is not configured.' },
+            {
+              error: misnamedR2Bindings.length > 0
+                ? `Cloudflare R2 bucket binding "R2" is not configured. Detected misnamed binding(s): ${misnamedR2Bindings.join(', ')} — rename Variable Name to "R2".`
+                : 'Cloudflare R2 bucket binding (R2) is not configured.',
+              missingBinding: 'R2',
+              misnamedR2Bindings
+            },
             503
           );
         }
@@ -2335,13 +2615,16 @@ export default {
           return jsonResponse(request, {
             uploadUrl: '/api/r2/upload',
             objectKey: rawKey,
-            bucketName: getActiveBucketName()
+            bucketName: getActiveBucketName(),
+            publicDomain: getPublicMediaDomain()
           });
         }
         return jsonResponse(request, {
           url: `/api/r2/file/${rawKey}`,
+          publicUrl: buildPublicMediaUrl(rawKey),
           objectKey: rawKey,
-          bucketName: getActiveBucketName()
+          bucketName: getActiveBucketName(),
+          publicDomain: getPublicMediaDomain()
         });
       }
 
@@ -2352,22 +2635,24 @@ export default {
           return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
         }
         const prefix = url.searchParams.get('prefix') || undefined;
-        const listed = r2 ? await r2.list({ prefix, limit: 100 }) : { objects: [] };
+        const listed = r2 ? await r2.list({ prefix, limit: 1000 }) : { objects: [] };
         const items = (listed?.objects || []).map((obj: any) => ({
           key: obj.key,
           size: obj.size || 0,
           etag: obj.etag,
-          lastModified: obj.uploaded
+          lastModified: obj.uploaded,
+          publicUrl: buildPublicMediaUrl(obj.key)
         }));
         const totalSizeBytes = items.reduce((acc: number, it: any) => acc + (it.size || 0), 0);
         return jsonResponse(request, {
           configured: true,
           provider: 'cloudflare-r2',
+          binding: 'R2',
           bucketName: getActiveBucketName(),
-          endpointMasked: env.R2_ENDPOINT || 'https://2acd3a796a735eb6444a2a9ebf71218d.r2.cloudflarestorage.com',
+          publicMediaDomain: getPublicMediaDomain(),
           totalFiles: items.length,
           totalSizeBytes,
-          items
+          items: items.slice(0, 100)
         });
       }
 
@@ -2459,7 +2744,9 @@ export default {
           contentType: mimeType,
           size: fileBuffer.byteLength,
           uploadedAt,
-          downloadUrl
+          downloadUrl,
+          publicUrl: buildPublicMediaUrl(objectKey),
+          publicMediaDomain: getPublicMediaDomain()
         });
       }
 
