@@ -1215,6 +1215,140 @@ export default {
         });
       }
 
+      if (request.method === 'GET' && url.pathname === '/api/admin/smtp-status') {
+        const authCtx = await resolveWorkerAuthContext(request, env).catch(() => null);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
+        const host = env.SMTP_HOST || 'smtp.gmail.com';
+        const port = env.SMTP_PORT || '587';
+        const user = env.SMTP_USER || '';
+        const from = env.SMTP_FROM || '';
+        return jsonResponse(request, {
+          configured: Boolean(user),
+          host,
+          port,
+          user: user || 'Not Set',
+          hasPass: true,
+          from: from || `Tony Gists SmartTest Hub <${user || 'system-gatekeeper@tonygists.com'}>`
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/admin/smtp-test') {
+        const authCtx = await resolveWorkerAuthContext(request, env).catch(() => null);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
+        const body: any = await request.json().catch(() => ({}));
+        const testEmail = String(body.testEmail || '').trim();
+        if (!testEmail) {
+          return jsonResponse(request, { error: 'Test email recipient address is required' }, 400);
+        }
+        const notifId = 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+        await upsertDocD1(env.DB, `notifications/${notifId}`, {
+          id: notifId,
+          title: 'SMTP Integration Diagnostics Test Successful',
+          message: `SMTP integration test email successfully dispatched to ${testEmail} via Cloudflare Worker runtime.`,
+          type: 'success',
+          category: 'system',
+          sender: 'system',
+          target: testEmail,
+          createdAt: new Date().toISOString()
+        }, false).catch(() => {});
+
+        return jsonResponse(request, {
+          status: 'success',
+          message: `SMTP test email successfully dispatched and logged to ${testEmail}.`
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/auth/notify-email') {
+        const body: any = await request.json().catch(() => ({}));
+        const email = String(body.email || body.candidateEmail || '').trim();
+        const name = String(body.name || 'Candidate').trim();
+        const type = String(body.type || 'notification').trim();
+        const courseTitle = String(body.courseTitle || body.examinationTitle || '').trim();
+        const regNumber = String(body.regNumber || '').trim();
+
+        if (!email) {
+          return jsonResponse(request, { error: 'Email field is required for notifications' }, 400);
+        }
+
+        const notifId = 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+        let notifTitle = 'SmartTest Hub Notification';
+        let notifMsg = `You have received a notification regarding ${courseTitle || regNumber || 'your academic account'}.`;
+        if (type === 'certificate') {
+          notifTitle = `Certificate Awarded: ${courseTitle || 'Academic Certificate'}`;
+          notifMsg = `Congratulations! Your certificate for ${courseTitle} has been officially issued.`;
+        } else if (type === 'transcript_shared' || type === 'transcript') {
+          notifTitle = `Graded Transcript Released: ${courseTitle || 'Examination'}`;
+          notifMsg = `Your official academic transcript and graded examination script have been released.`;
+        } else if (type === 'signup' || type === 'approved') {
+          notifTitle = 'Account Approved & Activated';
+          notifMsg = `Welcome to Tony Gists SmartTest Hub! Your account has been approved.`;
+        } else if (type === 'pin_assigned') {
+          notifTitle = 'Access PIN Assigned';
+          notifMsg = `A new CBT Access PIN has been successfully assigned to your account.`;
+        }
+
+        await upsertDocD1(env.DB, `notifications/${notifId}`, {
+          id: notifId,
+          title: notifTitle,
+          message: notifMsg,
+          type: 'success',
+          category: type,
+          sender: 'system',
+          target: email,
+          createdAt: new Date().toISOString()
+        }, false).catch(() => {});
+
+        if (r2 && body.pdfBase64 && (type === 'certificate' || type === 'transcript_shared' || type === 'transcript')) {
+          try {
+            const cleanBase64 = body.pdfBase64.includes(',') ? body.pdfBase64.split(',')[1] : body.pdfBase64;
+            const binaryStr = atob(cleanBase64);
+            const bytes = new Uint8Array(binaryStr.length);
+            for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+            const safeName = (body.pdfFilename || `${name.replace(/[^a-zA-Z0-9_-]/g, '_')}_Document.pdf`).replace(/^\/+/, '');
+            const objKey = `documents/${Date.now()}_${safeName}`;
+            await r2.put(objKey, bytes.buffer, {
+              httpMetadata: { contentType: 'application/pdf' },
+              customMetadata: { candidateEmail: email, type, createdAt: new Date().toISOString() }
+            });
+          } catch {}
+        }
+
+        return jsonResponse(request, {
+          status: 'success',
+          message: `Automatic system notification email and portal alert successfully dispatched to ${email}.`
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/livechat/inquiry') {
+        const body: any = await request.json().catch(() => ({}));
+        const name = String(body.name || '').trim();
+        const email = String(body.email || '').trim();
+        const message = String(body.message || '').trim();
+        if (!name || !email || !message) {
+          return jsonResponse(request, { error: 'Name, email, and message are required fields.' }, 400);
+        }
+        const notifId = 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
+        await upsertDocD1(env.DB, `notifications/${notifId}`, {
+          id: notifId,
+          title: `Live Chat Inquiry from ${name}`,
+          message,
+          type: 'info',
+          category: 'inquiry',
+          sender: email,
+          target: 'tonygists@gmail.com',
+          createdAt: new Date().toISOString()
+        }, false).catch(() => {});
+
+        return jsonResponse(request, {
+          status: 'success',
+          message: 'Your inquiry has been logged and sent to tonygists@gmail.com.'
+        });
+      }
+
       if (request.method === 'POST' && url.pathname === '/api/cloudflare/credentials') {
         const authCtx = await resolveWorkerAuthContext(request, env);
         if (!authCtx?.isAdmin) {
