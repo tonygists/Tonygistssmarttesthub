@@ -167,9 +167,10 @@ export async function getLoginAlertTemplateFromR2(): Promise<{
 export function createSmtpTransporter() {
   const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
   const port = parseInt(process.env.SMTP_PORT || '587', 10) || 587;
-  const user = (process.env.SMTP_USER || process.env.SMTP_EMAIL || '').trim();
+  const user = (process.env.SMTP_USER || process.env.SMTP_EMAIL || process.env.GMAIL_USER || '').trim();
   const rawPass = process.env.SMTP_PASSWORD || process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '';
-  const pass = rawPass.trim();
+  const isGmail = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
+  const pass = isGmail ? rawPass.replace(/\s+/g, '') : rawPass.trim();
 
   if (!user || !user.includes('@') || !pass) {
     return {

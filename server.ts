@@ -274,24 +274,31 @@ function getNodeSmtpConfig() {
     process.env.SMTP_USER ||
     process.env.SMTP_USERNAME ||
     process.env.SMTP_EMAIL ||
+    process.env.SMTP_ADDRESS ||
     process.env.EMAIL_USER ||
+    process.env.EMAIL_FROM ||
     process.env.MAIL_USER ||
     process.env.GMAIL_USER ||
+    process.env.GMAIL_EMAIL ||
+    process.env.SENDER_EMAIL ||
+    process.env.FROM_EMAIL ||
     process.env.SMTP_SENDER ||
     extractedFrom ||
     ''
   ).trim();
 
-  const pass = (
+  const rawPass = (
     process.env.SMTP_PASS ||
     process.env.SMTP_PASSWORD ||
     process.env.MAIL_PASS ||
     process.env.GMAIL_APP_PASSWORD ||
+    process.env.GMAIL_PASS ||
     ''
   ).trim();
 
   const from = safeFromRaw || (user ? `Tonygists Forms <${user}>` : '');
   const isGmail = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
+  const pass = isGmail ? rawPass.replace(/\s+/g, '') : rawPass;
   const finalFrom = isGmail && user ? `Tonygists Forms <${user}>` : from;
 
   return { host, port, user, pass, from: finalFrom };

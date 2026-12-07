@@ -12803,8 +12803,18 @@ Answer: A`}
                             </div>
 
                             {smtpStatus.error && (
-                              <div className="p-2 bg-rose-50 border border-rose-200 rounded-lg text-[10px] text-rose-800 font-medium">
-                                {smtpStatus.error}
+                              <div className="p-2.5 bg-rose-50 border border-rose-200 rounded-lg text-[10px] text-rose-800 font-medium space-y-1.5">
+                                <p>{smtpStatus.error}</p>
+                                {!smtpStatus.configured && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setShowSmtpConfigEditor(true)}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded bg-rose-700 hover:bg-rose-800 text-white font-bold text-[10px] cursor-pointer"
+                                  >
+                                    <Settings className="h-3 w-3" />
+                                    <span>{smtpStatus.hasPass && !smtpStatus.user ? 'Add Sender Gmail (SMTP_USER)' : 'Configure SMTP'}</span>
+                                  </button>
+                                )}
                               </div>
                             )}
 
@@ -12867,9 +12877,25 @@ Answer: A`}
                                 : (testEmailResult.error || testEmailResult.message || 'SMTP delivery failed.')}
                             </p>
                             {testEmailResult.status !== 'success' && (
-                              <div className="mt-2 p-2 bg-white/70 rounded border border-current/20 text-[9px] leading-normal font-sans">
+                              <div className="mt-2 p-2.5 bg-white/80 rounded border border-current/20 text-[10px] leading-normal font-sans space-y-1.5">
                                 <strong className="block">💡 Gmail SMTP Checklist:</strong>
-                                - Click <strong>Configure SMTP</strong> above (or Cloudflare Worker Variables) to enter your verified Gmail address (<strong>SMTP_USER</strong>) and 16-character <strong>Google App Password</strong> (with 2-Step Verification active).
+                                {smtpStatus?.hasPass && !smtpStatus?.user ? (
+                                  <p>
+                                    Your <strong>SMTP_PASS</strong> is already installed in Cloudflare, but <strong>SMTP_USER</strong> (your Gmail sender address) is not set yet. Add <code className="px-1 bg-slate-100 rounded font-mono">SMTP_USER</code> in Cloudflare Pages/Worker Variables, or set it immediately below:
+                                  </p>
+                                ) : (
+                                  <p>
+                                    Enter your verified Gmail address (<strong>SMTP_USER</strong>) and 16-character <strong>Google App Password</strong> (with 2-Step Verification active) in Cloudflare Variables or via Configure SMTP.
+                                  </p>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => setShowSmtpConfigEditor(true)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[10px] cursor-pointer"
+                                >
+                                  <Settings className="h-3 w-3" />
+                                  <span>{smtpStatus?.hasPass && !smtpStatus?.user ? 'Enter Sender Gmail (SMTP_USER) Now' : 'Open Configure SMTP'}</span>
+                                </button>
                               </div>
                             )}
                           </div>

@@ -107,14 +107,34 @@ export interface Env {
   SMTP_USER?: string;
   SMTP_USERNAME?: string;
   SMTP_EMAIL?: string;
+  SMTP_ADDRESS?: string;
+  SMTP_ACCOUNT?: string;
+  SMTP_LOGIN?: string;
   EMAIL_USER?: string;
+  EMAIL_FROM?: string;
+  EMAIL_SENDER?: string;
+  EMAIL_ADDRESS?: string;
   MAIL_USER?: string;
+  MAIL_FROM?: string;
+  MAIL_SENDER?: string;
   GMAIL_USER?: string;
+  GMAIL_EMAIL?: string;
+  GMAIL_ADDRESS?: string;
+  GMAIL_SENDER?: string;
+  SENDER_EMAIL?: string;
+  FROM_EMAIL?: string;
   SMTP_SENDER?: string;
   SMTP_PASS?: string;
   SMTP_PASSWORD?: string;
+  SMTP_SECRET?: string;
+  EMAIL_PASS?: string;
+  EMAIL_PASSWORD?: string;
   MAIL_PASS?: string;
+  MAIL_PASSWORD?: string;
   GMAIL_APP_PASSWORD?: string;
+  GMAIL_PASS?: string;
+  GMAIL_PASSWORD?: string;
+  APP_PASSWORD?: string;
   SMTP_FROM?: string;
   RESEND_API_KEY?: string;
 }
@@ -1259,33 +1279,62 @@ export default {
           env.SMTP_USER ||
           env.SMTP_USERNAME ||
           env.SMTP_EMAIL ||
-          env.EMAIL_USER ||
-          env.MAIL_USER ||
-          env.GMAIL_USER ||
+          env.SMTP_ADDRESS ||
+          env.SMTP_ACCOUNT ||
+          env.SMTP_LOGIN ||
           env.SMTP_SENDER ||
+          env.EMAIL_USER ||
+          env.EMAIL_FROM ||
+          env.EMAIL_SENDER ||
+          env.EMAIL_ADDRESS ||
+          env.MAIL_USER ||
+          env.MAIL_FROM ||
+          env.MAIL_SENDER ||
+          env.GMAIL_USER ||
+          env.GMAIL_EMAIL ||
+          env.GMAIL_ADDRESS ||
+          env.GMAIL_SENDER ||
+          env.SENDER_EMAIL ||
+          env.FROM_EMAIL ||
           stored.SMTP_USER ||
           stored.SMTP_USERNAME ||
           stored.SMTP_EMAIL ||
+          stored.SMTP_ADDRESS ||
+          stored.SMTP_ACCOUNT ||
+          stored.SMTP_LOGIN ||
+          stored.SMTP_SENDER ||
           stored.EMAIL_USER ||
+          stored.EMAIL_FROM ||
           stored.MAIL_USER ||
           stored.GMAIL_USER ||
-          stored.SMTP_SENDER ||
+          stored.GMAIL_EMAIL ||
+          stored.SENDER_EMAIL ||
           usableFromFallback ||
           ''
         ).trim();
 
-        const pass = (
+        const rawPass = (
           env.SMTP_PASS ||
           env.SMTP_PASSWORD ||
+          env.SMTP_SECRET ||
+          env.EMAIL_PASS ||
+          env.EMAIL_PASSWORD ||
           env.MAIL_PASS ||
+          env.MAIL_PASSWORD ||
           env.GMAIL_APP_PASSWORD ||
+          env.GMAIL_PASS ||
+          env.GMAIL_PASSWORD ||
+          env.APP_PASSWORD ||
           stored.SMTP_PASS ||
           stored.SMTP_PASSWORD ||
+          stored.SMTP_SECRET ||
           stored.MAIL_PASS ||
           stored.GMAIL_APP_PASSWORD ||
           ''
         ).trim();
 
+        const isGmailHost = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
+        const pass = isGmailHost ? rawPass.replace(/\s+/g, '') : rawPass;
         const resendApiKey = (env.RESEND_API_KEY || stored.RESEND_API_KEY || '').trim();
         const from = rawFrom || (user ? `Tonygists Forms <${user}>` : '');
         return { host, port, user, pass, from, resendApiKey };
@@ -1485,7 +1534,9 @@ export default {
             host: smtpCfg.host || 'smtp.gmail.com',
             port: smtpCfg.port || 587,
             error: !smtpCfg.user || !smtpCfg.user.includes('@')
-              ? 'SENDER NOT CONFIGURED: Sender Gmail address (SMTP_USER) is missing.'
+              ? (smtpCfg.pass
+                  ? 'SENDER NOT CONFIGURED: Auth Secret (SMTP_PASS) is installed, but Sender Gmail address (SMTP_USER) is missing in Cloudflare Variables & Secrets or Configure SMTP.'
+                  : 'SENDER NOT CONFIGURED: Sender Gmail address (SMTP_USER) is missing in Cloudflare Variables & Secrets or Configure SMTP.')
               : 'SMTP_PASS (Google App Password) is not set.'
           };
         }

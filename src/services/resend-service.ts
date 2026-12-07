@@ -119,15 +119,16 @@ export function getResendStatus(): {
 let smtpTransporter: any = null;
 function getSmtpFallbackTransporter() {
   if (!smtpTransporter) {
-    const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-    const port = parseInt(process.env.SMTP_PORT || '587');
-    const user = process.env.SMTP_USER;
-    const pass = process.env.SMTP_PASS;
+    const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+    const port = parseInt(process.env.SMTP_PORT || '587', 10) || 587;
+    const user = (process.env.SMTP_USER || process.env.GMAIL_USER || '').trim();
+    const rawPass = (process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '').trim();
+    const isGmail = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
+    const pass = isGmail ? rawPass.replace(/\s+/g, '') : rawPass;
 
     if (!user || !pass) {
       smtpTransporter = null;
     } else {
-      const isGmail = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
       smtpTransporter = nodemailer.createTransport(
         isGmail
           ? {

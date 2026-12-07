@@ -283,7 +283,9 @@ async function executeSmtpTransaction(
       throw new SmtpAuthError(`SMTP username rejected (${user}): ${userRes}`);
     }
 
-    const normalizedPass = host.toLowerCase().includes('gmail') ? pass.replace(/\s+/g, '') : pass;
+    const normalizedPass = (host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com'))
+      ? pass.replace(/\s+/g, '')
+      : pass;
     const passRes = await sendCommand(encodeUtf8Base64(normalizedPass));
     if (!passRes.startsWith('235')) {
       throw new SmtpAuthError(
@@ -650,7 +652,9 @@ export async function verifySmtpCredentials(config: SmtpConfig): Promise<SmtpVer
         };
       }
 
-      const normalizedPass = host.toLowerCase().includes('gmail') ? pass.replace(/\s+/g, '') : pass;
+      const normalizedPass = (host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com'))
+        ? pass.replace(/\s+/g, '')
+        : pass;
       const passRes = await sendCmd(encodeUtf8Base64(normalizedPass));
       if (!passRes.startsWith('235')) {
         return {
