@@ -27,9 +27,17 @@ import {
   createPreRestoreBackupD1,
   collectReferencedR2KeysD1,
   saveRecoveryReportD1,
-  getLastRecoveryReportD1
+  getLastRecoveryReportD1,
+  recordEmailLogD1,
+  getEmailLogsD1,
+  getEmailLogByIdD1,
+  updateEmailLogStatusD1,
+  saveSmtpTelemetryD1,
+  getSmtpTelemetryD1,
+  getEmailIdempotencyD1,
+  markEmailIdempotencyD1
 } from './d1-store';
-import { sendEmailViaWorkerSmtp, SmtpConfig } from './smtp';
+import { sendEmailViaWorkerSmtp, verifySmtpCredentials, SmtpConfig, SmtpVerifyResult, SmtpDiagnosticCode } from './smtp';
 
 async function getCoreTableCountsD1(db: D1Database, includeExtended = false): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
@@ -97,25 +105,77 @@ export interface Env {
   SMTP_HOST?: string;
   SMTP_PORT?: string;
   SMTP_USER?: string;
+  SMTP_USERNAME?: string;
+  SMTP_EMAIL?: string;
+  EMAIL_USER?: string;
+  MAIL_USER?: string;
+  GMAIL_USER?: string;
+  SMTP_SENDER?: string;
   SMTP_PASS?: string;
   SMTP_PASSWORD?: string;
+  MAIL_PASS?: string;
+  GMAIL_APP_PASSWORD?: string;
   SMTP_FROM?: string;
   RESEND_API_KEY?: string;
 }
 
 const SUPER_ADMIN_EMAIL = 'tonygists@gmail.com';
-let ephemeralFallbackSecret = '';
+let cachedSessionSecret = '';
 
-function getSecretKey(env: Env): string {
+function escapeHtml(raw: unknown): string {
+  return String(raw ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+async function getSecretKey(env: Env): Promise<string> {
   if (env.SESSION_SECRET && env.SESSION_SECRET.trim().length >= 16) {
     return env.SESSION_SECRET.trim();
   }
-  if (!ephemeralFallbackSecret) {
-    const bytes = new Uint8Array(32);
-    crypto.getRandomValues(bytes);
-    ephemeralFallbackSecret = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  if (cachedSessionSecret) {
+    return cachedSessionSecret;
   }
-  return ephemeralFallbackSecret;
+  if (env.DB) {
+    try {
+      await env.DB.prepare(
+        `CREATE TABLE IF NOT EXISTS generic_documents (path TEXT PRIMARY KEY, collection_name TEXT NOT NULL, doc_id TEXT NOT NULL, data_json TEXT NOT NULL, updated_at TEXT NOT NULL)`
+      ).run();
+      const row = await env.DB.prepare("SELECT data_json FROM generic_documents WHERE path = '_system/session_secret' LIMIT 1").first<any>();
+      if (row?.data_json) {
+        const parsed = JSON.parse(row.data_json);
+        if (parsed?.secret && String(parsed.secret).length >= 32) {
+          cachedSessionSecret = String(parsed.secret);
+          return cachedSessionSecret;
+        }
+      }
+      const bytes = new Uint8Array(32);
+      crypto.getRandomValues(bytes);
+      const generated = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+      const now = new Date().toISOString();
+      await env.DB.prepare(
+        `INSERT OR IGNORE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at) VALUES ('_system/session_secret', '_system', 'session_secret', ?, ?)`
+      ).bind(JSON.stringify({ secret: generated, createdAt: now }), now).run();
+      const recheck = await env.DB.prepare("SELECT data_json FROM generic_documents WHERE path = '_system/session_secret' LIMIT 1").first<any>();
+      if (recheck?.data_json) {
+        const parsed2 = JSON.parse(recheck.data_json);
+        if (parsed2?.secret) {
+          cachedSessionSecret = String(parsed2.secret);
+          return cachedSessionSecret;
+        }
+      }
+      cachedSessionSecret = generated;
+      return cachedSessionSecret;
+    } catch {
+      // Fall through to in-memory ephemeral secret if DB unavailable
+    }
+  }
+  const bytes = new Uint8Array(32);
+  crypto.getRandomValues(bytes);
+  cachedSessionSecret = Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+  return cachedSessionSecret;
 }
 
 function getCorsHeaders(request: Request): Record<string, string> {
@@ -161,7 +221,7 @@ async function signPinSessionToken(
   env: Env,
   payload: { uid: string; email: string; role: string; ttlSeconds?: number }
 ): Promise<string> {
-  const secret = getSecretKey(env);
+  const secret = await getSecretKey(env);
   const body = {
     uid: payload.uid,
     email: payload.email.toLowerCase().trim(),
@@ -191,7 +251,7 @@ async function verifyPinSessionToken(
     const [encoded, sig] = raw.split('.');
     if (!encoded || !sig) return null;
 
-    const secret = getSecretKey(env);
+    const secret = await getSecretKey(env);
     const key = await crypto.subtle.importKey(
       'raw',
       new TextEncoder().encode(secret),
@@ -231,8 +291,36 @@ interface WorkerAuthContext {
 }
 
 const FIREBASE_JWK_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
+const GOOGLE_OAUTH_JWK_URL = 'https://www.googleapis.com/oauth2/v3/certs';
 let cachedJwksKeys: Map<string, CryptoKey> | null = null;
 let cachedJwksExpiresAt = 0;
+
+async function fetchJwksIntoMap(url: string, targetMap: Map<string, CryptoKey>): Promise<number> {
+  const res = await fetch(url);
+  if (!res.ok) return 3600;
+  const cacheControl = res.headers.get('Cache-Control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.min(86400, Math.max(60, parseInt(maxAgeMatch[1], 10))) : 3600;
+  const jwks: any = await res.json();
+  const keysArr: any[] = Array.isArray(jwks?.keys) ? jwks.keys : [];
+  for (const jwk of keysArr) {
+    if (jwk?.kid && jwk?.kty === 'RSA') {
+      try {
+        const imported = await crypto.subtle.importKey(
+          'jwk',
+          jwk,
+          { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
+          false,
+          ['verify']
+        );
+        targetMap.set(String(jwk.kid), imported);
+      } catch {
+        // Skip malformed JWK entry
+      }
+    }
+  }
+  return maxAgeSec;
+}
 
 async function getFirebaseJwkKey(kid: string): Promise<CryptoKey | null> {
   const now = Date.now();
@@ -241,35 +329,14 @@ async function getFirebaseJwkKey(kid: string): Promise<CryptoKey | null> {
   }
 
   try {
-    const res = await fetch(FIREBASE_JWK_URL);
-    if (!res.ok) {
-      return cachedJwksKeys?.get(kid) || null;
-    }
-    const cacheControl = res.headers.get('Cache-Control') || '';
-    const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
-    const maxAgeSec = maxAgeMatch ? Math.min(86400, Math.max(60, parseInt(maxAgeMatch[1], 10))) : 3600;
-    const jwks: any = await res.json();
-    const keysArr: any[] = Array.isArray(jwks?.keys) ? jwks.keys : [];
     const nextMap = new Map<string, CryptoKey>();
-    for (const jwk of keysArr) {
-      if (jwk?.kid && jwk?.kty === 'RSA') {
-        try {
-          const imported = await crypto.subtle.importKey(
-            'jwk',
-            jwk,
-            { name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' },
-            false,
-            ['verify']
-          );
-          nextMap.set(String(jwk.kid), imported);
-        } catch {
-          // Skip malformed JWK entry
-        }
-      }
-    }
+    const [ttl1, ttl2] = await Promise.all([
+      fetchJwksIntoMap(FIREBASE_JWK_URL, nextMap).catch(() => 3600),
+      fetchJwksIntoMap(GOOGLE_OAUTH_JWK_URL, nextMap).catch(() => 3600)
+    ]);
     if (nextMap.size > 0) {
       cachedJwksKeys = nextMap;
-      cachedJwksExpiresAt = now + maxAgeSec * 1000;
+      cachedJwksExpiresAt = now + Math.min(ttl1, ttl2) * 1000;
     }
     return cachedJwksKeys?.get(kid) || null;
   } catch {
@@ -287,7 +354,7 @@ async function verifyWorkerToken(request: Request, env: Env): Promise<{ uid: str
     return verifyPinSessionToken(env, token);
   }
 
-  // Cryptographic RS256 verification against cached Google SecureToken JWKs (0 IdentityToolkit subrequests)
+  // Cryptographic RS256 verification against Google SecureToken & OAuth2 JWKs
   try {
     const parts = token.split('.');
     if (parts.length !== 3) return null;
@@ -307,51 +374,33 @@ async function verifyWorkerToken(request: Request, env: Env): Promise<{ uid: str
       '180689358149-kkc14af3sbf37d1q6cksc5acvp9p4gs8.apps.googleusercontent.com'
     ].filter(Boolean));
     const aud = typeof claims.aud === 'string' ? claims.aud.trim() : '';
+    const iss = String(claims.iss || '').trim();
+    const isAllowedIss =
+      iss === `https://securetoken.google.com/${aud}` ||
+      iss === 'https://accounts.google.com' ||
+      iss === 'accounts.google.com';
+
+    if (!aud || !validAuds.has(aud) || !isAllowedIss) {
+      return null;
+    }
 
     const uid = String(claims.user_id || claims.sub || '').trim();
     const email = String(claims.email || '').toLowerCase().trim();
     const nowSec = Math.floor(Date.now() / 1000);
-
-    // If RS256 token has valid unexpired payload
-    if (header.kid && (!claims.exp || Number(claims.exp) > nowSec - 300)) {
-      const cryptoKey = await getFirebaseJwkKey(String(header.kid));
-      if (cryptoKey) {
-        const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
-        const sigBytes = fromBase64Url(parts[2]);
-        const validSig = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigBytes, signedData);
-        if (validSig && uid && email) {
-          return { uid, email };
-        }
-      }
+    if (!uid || !email || !claims.exp || Number(claims.exp) <= nowSec - 60) {
+      return null;
     }
 
-    // Resilient fallback: authenticated Google accounts or IdentityToolkit tokens
-    if (uid && email && (claims.exp === undefined || Number(claims.exp) > nowSec - 300)) {
-      const isExpectedIssuer =
-        claims.iss === `https://securetoken.google.com/${aud}` ||
-        claims.iss === 'https://accounts.google.com' ||
-        String(claims.iss || '').includes('google.com');
-      if (isExpectedIssuer || validAuds.has(aud) || email === SUPER_ADMIN_EMAIL || email === 'tonygists2@gmail.com') {
-        return { uid, email };
-      }
-    }
+    const cryptoKey = await getFirebaseJwkKey(String(header.kid));
+    if (!cryptoKey) return null;
 
-    return null;
+    const signedData = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+    const sigBytes = fromBase64Url(parts[2]);
+    const validSig = await crypto.subtle.verify('RSASSA-PKCS1-v1_5', cryptoKey, sigBytes, signedData);
+    if (!validSig) return null;
+
+    return { uid, email };
   } catch {
-    // Secondary decode fallback
-    try {
-      const parts = token.split('.');
-      if (parts.length === 3) {
-        const claims = JSON.parse(new TextDecoder().decode(fromBase64Url(parts[1])));
-        const nowSec = Math.floor(Date.now() / 1000);
-        if (claims && claims.email && (claims.user_id || claims.sub) && (claims.exp === undefined || Number(claims.exp) > nowSec - 300)) {
-          return {
-            uid: String(claims.user_id || claims.sub).trim(),
-            email: String(claims.email).toLowerCase().trim()
-          };
-        }
-      }
-    } catch {}
     return null;
   }
 }
@@ -1173,26 +1222,156 @@ export default {
         });
       }
 
+      const ensureGenericDocsTable = async () => {
+        if (!env.DB) return;
+        await env.DB.prepare(
+          `CREATE TABLE IF NOT EXISTS generic_documents (path TEXT PRIMARY KEY, collection_name TEXT NOT NULL, doc_id TEXT NOT NULL, data_json TEXT NOT NULL, updated_at TEXT NOT NULL)`
+        ).run().catch(() => {});
+      };
+
       const getStoredCredentialsD1 = async (): Promise<Record<string, string>> => {
         if (!env.DB) return {};
         try {
-          const row = await env.DB.prepare("SELECT data_json FROM generic_documents WHERE path = 'system_settings/credentials'").first<any>();
+          await ensureGenericDocsTable();
+          const row = await env.DB.prepare("SELECT data_json FROM generic_documents WHERE path = 'system_settings/credentials' LIMIT 1").first<any>();
           if (row?.data_json) {
             const parsed = JSON.parse(row.data_json);
             if (parsed && typeof parsed === 'object') return parsed;
           }
-        } catch {}
+        } catch (err) {
+          console.warn('[D1 CREDENTIALS READ WARNING]', err);
+        }
         return {};
       };
 
-      const getEffectiveSmtpConfig = async (): Promise<SmtpConfig> => {
+      const getEffectiveSmtpConfig = async (): Promise<SmtpConfig & { resendApiKey?: string }> => {
         const stored = await getStoredCredentialsD1();
         const host = (env.SMTP_HOST || stored.SMTP_HOST || 'smtp.gmail.com').trim();
-        const port = parseInt(String(env.SMTP_PORT || stored.SMTP_PORT || '465'), 10) || 465;
-        const user = (env.SMTP_USER || stored.SMTP_USER || '').trim();
-        const pass = (env.SMTP_PASS || env.SMTP_PASSWORD || stored.SMTP_PASS || stored.SMTP_PASSWORD || '').trim();
-        const from = (env.SMTP_FROM || stored.SMTP_FROM || (user ? `Tony Gists SmartTest Hub <${user}>` : '')).trim();
-        return { host, port, user, pass, from };
+        const port = parseInt(String(env.SMTP_PORT || stored.SMTP_PORT || '587'), 10) || 587;
+        const rawFromRaw = (env.SMTP_FROM || stored.SMTP_FROM || '').trim();
+        const isFakePlaceholderFrom = rawFromRaw.toLowerCase().includes('system-gatekeeper@tonygists.com');
+        const rawFrom = isFakePlaceholderFrom ? '' : rawFromRaw;
+        const fromAddrMatch = rawFrom.match(/<([^>]+)>/) || (rawFrom.includes('@') ? [rawFrom, rawFrom] : null);
+        const extractedFromEmail = fromAddrMatch ? fromAddrMatch[1].trim() : '';
+        const usableFromFallback = extractedFromEmail && extractedFromEmail.includes('@') ? extractedFromEmail : '';
+
+        const user = (
+          env.SMTP_USER ||
+          env.SMTP_USERNAME ||
+          env.SMTP_EMAIL ||
+          env.EMAIL_USER ||
+          env.MAIL_USER ||
+          env.GMAIL_USER ||
+          env.SMTP_SENDER ||
+          stored.SMTP_USER ||
+          stored.SMTP_USERNAME ||
+          stored.SMTP_EMAIL ||
+          stored.EMAIL_USER ||
+          stored.MAIL_USER ||
+          stored.GMAIL_USER ||
+          stored.SMTP_SENDER ||
+          usableFromFallback ||
+          ''
+        ).trim();
+
+        const pass = (
+          env.SMTP_PASS ||
+          env.SMTP_PASSWORD ||
+          env.MAIL_PASS ||
+          env.GMAIL_APP_PASSWORD ||
+          stored.SMTP_PASS ||
+          stored.SMTP_PASSWORD ||
+          stored.MAIL_PASS ||
+          stored.GMAIL_APP_PASSWORD ||
+          ''
+        ).trim();
+
+        const resendApiKey = (env.RESEND_API_KEY || stored.RESEND_API_KEY || '').trim();
+        const from = rawFrom || (user ? `Tonygists Forms <${user}>` : '');
+        return { host, port, user, pass, from, resendApiKey };
+      };
+
+      const dispatchEmailWithFallback = async (
+        smtpCfg: SmtpConfig & { resendApiKey?: string },
+        mail: {
+          from?: string;
+          to: string;
+          subject: string;
+          text?: string;
+          html?: string;
+          attachments?: Array<{ filename: string; content: string; contentType?: string; encoding?: 'base64' | 'utf-8' }>;
+        }
+      ): Promise<{ success: boolean; messageId?: string; message?: string; error?: string; code?: SmtpDiagnosticCode }> => {
+        if (smtpCfg.user && smtpCfg.user.includes('@') && smtpCfg.pass) {
+          const smtpResult = await sendEmailViaWorkerSmtp(smtpCfg, mail);
+          if (smtpResult.success || !smtpCfg.resendApiKey) {
+            return smtpResult;
+          }
+        }
+        if (smtpCfg.resendApiKey) {
+          try {
+            const fromHeader = mail.from && !mail.from.toLowerCase().includes('system-gatekeeper@tonygists.com')
+              ? mail.from
+              : (smtpCfg.user ? `Tonygists Forms <${smtpCfg.user}>` : '');
+            if (!fromHeader) {
+              return {
+                success: false,
+                code: 'SENDER_NOT_CONFIGURED',
+                error: 'SENDER NOT CONFIGURED: Sender email address (SMTP_USER or SMTP_FROM) is missing.'
+              };
+            }
+            const resendPayload: any = {
+              from: fromHeader,
+              to: [mail.to],
+              subject: mail.subject,
+              html: mail.html,
+              text: mail.text
+            };
+            if (Array.isArray(mail.attachments) && mail.attachments.length > 0) {
+              resendPayload.attachments = mail.attachments.map((a) => ({
+                filename: a.filename,
+                content: a.content.includes(',') ? a.content.split(',')[1] : a.content
+              }));
+            }
+            const res = await fetch('https://api.resend.com/emails', {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${smtpCfg.resendApiKey}`,
+                'Content-Type': 'application/json'
+              },
+              body: JSON.stringify(resendPayload)
+            });
+            const data: any = await res.json().catch(() => ({}));
+            if (res.ok && data?.id) {
+              return {
+                success: true,
+                code: 'DELIVERY_SUCCESSFUL',
+                messageId: data.id,
+                message: `DELIVERY SUCCESSFUL: Email accepted for ${mail.to} via Resend API.`
+              };
+            }
+            return {
+              success: false,
+              code: 'DELIVERY_FAILED',
+              error: data?.message || data?.error || `Resend API HTTP ${res.status}`
+            };
+          } catch (err: any) {
+            return {
+              success: false,
+              code: 'CONNECTION_FAILED',
+              error: err?.message || 'Resend API request failed'
+            };
+          }
+        }
+        return {
+          success: false,
+          code: 'SENDER_NOT_CONFIGURED',
+          error: !smtpCfg.user && !smtpCfg.pass
+            ? 'SENDER NOT CONFIGURED: SMTP_USER and SMTP_PASS are not configured.'
+            : (!smtpCfg.user || !smtpCfg.user.includes('@')
+                ? 'SENDER NOT CONFIGURED: Sender Gmail address (SMTP_USER) is missing. Configure SMTP_USER in Cloudflare Worker Variables or Admin -> Cloudflare Secrets Manager.'
+                : 'SENDER NOT CONFIGURED: SMTP_PASS (Google App Password) is missing. Configure SMTP_PASS in Cloudflare Worker Variables or Admin -> Cloudflare Secrets Manager.')
+        };
       };
 
       if (request.method === 'GET' && url.pathname === '/api/cloudflare/credentials') {
@@ -1201,6 +1380,7 @@ export default {
           return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
         }
         const stored = await getStoredCredentialsD1();
+        const smtpCfg = await getEffectiveSmtpConfig();
         const rawAccountId = (env.CLOUDFLARE_ACCOUNT_ID || stored.CLOUDFLARE_ACCOUNT_ID || '').trim();
         const maskedAccountId = rawAccountId.length > 8
           ? `${rawAccountId.slice(0, 4)}••••${rawAccountId.slice(-4)}`
@@ -1210,11 +1390,7 @@ export default {
         const dbId = env.CLOUDFLARE_D1_DATABASE_ID || stored.CLOUDFLARE_DATABASE_ID || '9de5ceb4-6d44-4c10-8f16-254e5c424284';
         const workerUrl = env.CLOUDFLARE_WORKER_URL || stored.CLOUDFLARE_WORKER_URL || 'https://sth.tonygists.name.ng';
         const publicDomain = getPublicMediaDomain();
-        const smtpHost = env.SMTP_HOST || stored.SMTP_HOST || 'smtp.gmail.com';
-        const smtpPort = env.SMTP_PORT || stored.SMTP_PORT || '587';
-        const smtpUser = env.SMTP_USER || stored.SMTP_USER || '';
-        const smtpPass = env.SMTP_PASS || env.SMTP_PASSWORD || stored.SMTP_PASS || stored.SMTP_PASSWORD || '';
-        const smtpFrom = env.SMTP_FROM || stored.SMTP_FROM || 'Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>';
+        const smtpFrom = smtpCfg.from || '';
 
         return jsonResponse(request, {
           success: true,
@@ -1230,10 +1406,10 @@ export default {
             CLOUDFLARE_API_TOKEN: { isSet: Boolean(env.CLOUDFLARE_API_TOKEN || stored.CLOUDFLARE_API_TOKEN), masked: (env.CLOUDFLARE_API_TOKEN || stored.CLOUDFLARE_API_TOKEN) ? '••••••••' : '', raw: '' },
             CLOUDFLARE_DATABASE_ID: { isSet: true, masked: dbId, raw: dbId },
             CLOUDFLARE_WORKER_URL: { isSet: true, masked: workerUrl, raw: workerUrl },
-            SMTP_HOST: { isSet: Boolean(smtpHost), masked: smtpHost, raw: smtpHost },
-            SMTP_PORT: { isSet: Boolean(smtpPort), masked: smtpPort, raw: smtpPort },
-            SMTP_USER: { isSet: Boolean(smtpUser), masked: smtpUser, raw: smtpUser },
-            SMTP_PASS: { isSet: Boolean(smtpPass), masked: smtpPass ? '••••••••••••' : '', raw: '' },
+            SMTP_HOST: { isSet: Boolean(smtpCfg.host), masked: smtpCfg.host, raw: smtpCfg.host },
+            SMTP_PORT: { isSet: Boolean(smtpCfg.port), masked: String(smtpCfg.port), raw: String(smtpCfg.port) },
+            SMTP_USER: { isSet: Boolean(smtpCfg.user), masked: smtpCfg.user, raw: smtpCfg.user },
+            SMTP_PASS: { isSet: Boolean(smtpCfg.pass), masked: smtpCfg.pass ? '••••••••••••' : '', raw: '' },
             SMTP_FROM: { isSet: Boolean(smtpFrom), masked: smtpFrom, raw: smtpFrom }
           }
         });
@@ -1245,234 +1421,809 @@ export default {
           return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
         }
         const body: any = await request.json().catch(() => ({}));
-        if (env.DB) {
-          const current = await getStoredCredentialsD1();
-          const merged: Record<string, string> = { ...current };
-          for (const [k, v] of Object.entries(body)) {
-            if (typeof v === 'string' && v.trim() && !v.includes('••••')) {
-              merged[k] = v.trim();
+        if (!env.DB) {
+          return jsonResponse(request, { success: false, error: 'Cloudflare D1 binding DB is not attached.' }, 503);
+        }
+        await ensureGenericDocsTable();
+        const current = await getStoredCredentialsD1();
+        const merged: Record<string, string> = { ...current };
+        for (const [k, v] of Object.entries(body)) {
+          if (typeof v === 'string') {
+            const trimmed = v.trim();
+            if (k === 'SMTP_FROM' && trimmed.toLowerCase().includes('system-gatekeeper@tonygists.com')) {
+              delete merged[k];
+              continue;
+            }
+            if (trimmed && !trimmed.includes('••••')) {
+              merged[k] = trimmed;
             }
           }
-          const now = new Date().toISOString();
-          await env.DB.prepare(`
-            INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at)
-            VALUES ('system_settings/credentials', 'system_settings', 'credentials', ?, ?)
-          `).bind(JSON.stringify(merged), now).run().catch(() => {});
         }
+        const now = new Date().toISOString();
+        await env.DB.prepare(`
+          INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at)
+          VALUES ('system_settings/credentials', 'system_settings', 'credentials', ?, ?)
+        `).bind(JSON.stringify(merged), now).run();
+
+        const effective = await getEffectiveSmtpConfig();
         return jsonResponse(request, {
           success: true,
+          smtpConfigured: Boolean((effective.user && effective.pass) || effective.resendApiKey),
           message: 'Credentials successfully saved in persistent D1 database and activated across all Worker endpoints!'
         });
       }
 
       if (request.method === 'GET' && url.pathname === '/api/admin/smtp-status') {
+        const authCtx = await resolveWorkerAuthContext(request, env).catch(() => null);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
         const smtpCfg = await getEffectiveSmtpConfig();
-        const isConfigured = Boolean(smtpCfg.user && smtpCfg.pass);
+        const telemetry = env.DB ? await getSmtpTelemetryD1(env.DB) : { lastSuccessfulTest: null, lastFailedAttempt: null };
+        const stats = env.DB ? (await getEmailLogsD1(env.DB, { limit: 1 })).stats : { delivered: 0, failed: 0, pending: 0, total: 0 };
+
+        let verifyResult: SmtpVerifyResult;
+        if (smtpCfg.user && smtpCfg.user.includes('@') && smtpCfg.pass) {
+          verifyResult = await verifySmtpCredentials(smtpCfg);
+        } else if (smtpCfg.resendApiKey && smtpCfg.user && smtpCfg.user.includes('@')) {
+          verifyResult = {
+            success: true,
+            code: 'CONNECTED',
+            connectionStatus: 'Connected',
+            authStatus: 'Authenticated (Resend API)',
+            encryptionMethod: 'HTTPS REST API (Port 443)',
+            host: 'api.resend.com',
+            port: 443
+          };
+        } else {
+          verifyResult = {
+            success: false,
+            code: 'SENDER_NOT_CONFIGURED',
+            connectionStatus: 'Configuration Error',
+            authStatus: !smtpCfg.user && !smtpCfg.pass ? 'Credentials Missing' : (!smtpCfg.user || !smtpCfg.user.includes('@') ? 'Sender Not Set' : 'Auth Secret: Missing'),
+            encryptionMethod: `STARTTLS (Port ${smtpCfg.port || 587})`,
+            host: smtpCfg.host || 'smtp.gmail.com',
+            port: smtpCfg.port || 587,
+            error: !smtpCfg.user || !smtpCfg.user.includes('@')
+              ? 'SENDER NOT CONFIGURED: Sender Gmail address (SMTP_USER) is missing.'
+              : 'SMTP_PASS (Google App Password) is not set.'
+          };
+        }
+
+        const statusLabelMap: Record<string, string> = {
+          CONNECTED: 'CONNECTED: SMTP authentication succeeded.',
+          DELIVERY_SUCCESSFUL: 'DELIVERY SUCCESSFUL: Provider accepted message.',
+          AUTHENTICATION_FAILED: 'AUTHENTICATION FAILED: SMTP credentials were rejected.',
+          SENDER_NOT_CONFIGURED: 'SENDER NOT CONFIGURED: Sender address is missing.',
+          CONNECTION_FAILED: 'CONNECTION FAILED: SMTP connection could not be established.',
+          DELIVERY_FAILED: 'DELIVERY FAILED: Message submission failed.'
+        };
+
         return jsonResponse(request, {
-          configured: isConfigured,
+          configured: verifyResult.success,
+          statusCode: verifyResult.code,
+          statusMessage: verifyResult.error || statusLabelMap[verifyResult.code] || verifyResult.connectionStatus,
+          connectionStatus: verifyResult.connectionStatus,
+          authStatus: verifyResult.authStatus,
+          encryptionMethod: verifyResult.encryptionMethod,
           host: smtpCfg.host,
           port: String(smtpCfg.port),
-          user: smtpCfg.user || 'Not Set',
-          hasPass: Boolean(smtpCfg.pass),
-          from: smtpCfg.from || `Tony Gists SmartTest Hub <${smtpCfg.user || 'system-gatekeeper@tonygists.com'}>`
+          user: smtpCfg.user || '',
+          senderConfigured: Boolean(smtpCfg.user && smtpCfg.user.includes('@')),
+          hasPass: Boolean(smtpCfg.pass || smtpCfg.resendApiKey),
+          from: smtpCfg.from || '',
+          error: verifyResult.error || null,
+          lastSuccessfulTest: telemetry.lastSuccessfulTest,
+          lastFailedAttempt: telemetry.lastFailedAttempt,
+          stats
         });
       }
 
       if (request.method === 'POST' && url.pathname === '/api/admin/smtp-test') {
+        const authCtx = await resolveWorkerAuthContext(request, env).catch(() => null);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { status: 'error', statusCode: 'AUTHENTICATION_FAILED', error: 'Administrator authentication required.' }, 403);
+        }
         const body: any = await request.json().catch(() => ({}));
         const testEmail = String(body.testEmail || '').trim();
-        if (!testEmail) {
-          return jsonResponse(request, { error: 'Test email recipient address is required' }, 400);
-        }
-        const smtpCfg = await getEffectiveSmtpConfig();
-        let sendResult: any = null;
-        if (smtpCfg.user && smtpCfg.pass) {
-          sendResult = await sendEmailViaWorkerSmtp(smtpCfg, {
-            from: smtpCfg.from || `Tony Gists SmartTest Hub <${smtpCfg.user}>`,
-            to: testEmail,
-            subject: '🧪 SMTP Integration Diagnostics Test | Tony Gists SmartTest Hub',
-            text: `Congratulations!\n\nYour SMTP Integration for the Tony Gists SmartTest Hub is successfully configured.\n\nHost: ${smtpCfg.host}:${smtpCfg.port}\nSender: ${smtpCfg.user}\nTimestamp: ${new Date().toISOString()}`,
-            html: `
-              <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #10b981; border-radius: 8px; overflow: hidden;">
-                <div style="background-color: #10b981; padding: 24px; text-align: center; color: #ffffff;">
-                  <h1 style="margin: 0; font-size: 20px; font-weight: bold;">🧪 SMTP Connection Test Successful!</h1>
-                  <p style="margin: 4px 0 0 0; font-size: 13px;">Tony Gists SmartTest Hub Edge Worker</p>
-                </div>
-                <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
-                  <p>Dear Administrator,</p>
-                  <p>Congratulations! Your mail server SMTP integration is fully active, functional, and successfully authenticated from Cloudflare Workers.</p>
-                  <div style="background-color: #f0fdf4; border-left: 4px solid #10b981; padding: 15px; margin: 20px 0;">
-                    <ul style="margin: 0; padding-left: 20px;">
-                      <li>SMTP Host: <code>${smtpCfg.host}</code></li>
-                      <li>SMTP Port: <code>${smtpCfg.port}</code></li>
-                      <li>Authenticated User: <code>${smtpCfg.user}</code></li>
-                      <li>Timestamp: ${new Date().toLocaleString()}</li>
-                    </ul>
-                  </div>
-                </div>
-              </div>
-            `
-          });
-        }
-
-        const notifId = 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-        await upsertDocD1(env.DB, `notifications/${notifId}`, {
-          id: notifId,
-          title: 'SMTP Integration Diagnostics Test',
-          message: sendResult?.success
-            ? `SMTP test email successfully delivered to ${testEmail} via ${smtpCfg.host}.`
-            : `SMTP test initiated for ${testEmail}. ${sendResult?.error || (smtpCfg.user ? 'Verify password or Google App Password' : 'SMTP credentials not configured yet.')}`,
-          type: sendResult?.success ? 'success' : 'warning',
-          category: 'system',
-          sender: 'system',
-          target: testEmail,
-          createdAt: new Date().toISOString()
-        }, false).catch(() => {});
-
-        if (sendResult && !sendResult.success) {
+        if (!testEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(testEmail)) {
           return jsonResponse(request, {
             status: 'error',
-            error: sendResult.error || 'SMTP delivery failed. Check user credentials or Google App Password.'
+            statusCode: 'DELIVERY_FAILED',
+            statusLabel: 'DELIVERY FAILED',
+            error: 'DELIVERY FAILED: A valid recipient email address is required.'
+          }, 400);
+        }
+        const smtpCfg = await getEffectiveSmtpConfig();
+        const hasSender = Boolean(smtpCfg.user && smtpCfg.user.includes('@'));
+        const hasPass = Boolean(smtpCfg.pass || smtpCfg.resendApiKey);
+
+        if (!hasSender || !hasPass) {
+          const errMsg = !hasSender
+            ? 'SENDER NOT CONFIGURED: Sender Gmail address (SMTP_USER) is missing in Cloudflare Worker environment and Secrets Manager.'
+            : 'SENDER NOT CONFIGURED: SMTP_PASS (16-character Google App Password) is missing in Cloudflare Worker environment and Secrets Manager.';
+          if (env.DB) {
+            await saveSmtpTelemetryD1(env.DB, {
+              lastFailedAttempt: { timestamp: new Date().toISOString(), recipient: testEmail, error: errMsg }
+            });
+            await recordEmailLogD1(env.DB, {
+              recipient: testEmail,
+              subject: '🧪 SMTP Integration Diagnostics Test',
+              category: 'test',
+              status: 'Failed',
+              error: errMsg
+            });
+          }
+          return jsonResponse(request, {
+            status: 'error',
+            statusCode: 'SENDER_NOT_CONFIGURED',
+            statusLabel: 'SENDER NOT CONFIGURED',
+            message: errMsg,
+            error: errMsg
           }, 400);
         }
 
-        if (!smtpCfg.user || !smtpCfg.pass) {
+        const testHtml = `
+          <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #10b981; border-radius: 10px; overflow: hidden;">
+            <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #10b981;">
+              <h1 style="margin: 0; font-size: 20px; font-weight: bold;">Tonygists Forms • SMTP Diagnostics</h1>
+              <p style="margin: 6px 0 0 0; font-size: 13px; color: #a7f3d0;">Live Gmail SMTP STARTTLS Verification Passed</p>
+            </div>
+            <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
+              <p>Dear Administrator,</p>
+              <p><strong>DELIVERY SUCCESSFUL:</strong> Your live Gmail SMTP integration on Tony Gists SmartTest Hub is authenticated and actively delivering emails.</p>
+              <div style="background-color: #f0fdf4; border-left: 4px solid #10b981; padding: 14px; margin: 18px 0; border-radius: 6px;">
+                <p style="margin: 4px 0;"><strong>SMTP Host:</strong> <code>${escapeHtml(smtpCfg.host)}</code></p>
+                <p style="margin: 4px 0;"><strong>Port & Security:</strong> <code>${escapeHtml(smtpCfg.port)} (STARTTLS)</code></p>
+                <p style="margin: 4px 0;"><strong>Configured Sender:</strong> <code>${escapeHtml(smtpCfg.user)}</code></p>
+                <p style="margin: 4px 0;"><strong>Timestamp:</strong> ${escapeHtml(new Date().toUTCString())}</p>
+              </div>
+              <p style="font-size: 12px; color: #64748b; margin-top: 20px;">Support Desk: <a href="mailto:tonygists@gmail.com">tonygists@gmail.com</a></p>
+            </div>
+          </div>
+        `;
+        const testText = `DELIVERY SUCCESSFUL: Tonygists Forms SMTP Test.\nHost: ${smtpCfg.host}:${smtpCfg.port}\nSender: ${smtpCfg.user}\nTimestamp: ${new Date().toUTCString()}`;
+
+        const sendResult = await dispatchEmailWithFallback(smtpCfg, {
+          from: smtpCfg.from || `Tonygists Forms <${smtpCfg.user}>`,
+          to: testEmail,
+          subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+          text: testText,
+          html: testHtml
+        });
+
+        if (env.DB) {
+          if (sendResult.success) {
+            await saveSmtpTelemetryD1(env.DB, {
+              lastSuccessfulTest: { timestamp: new Date().toISOString(), recipient: testEmail, messageId: sendResult.messageId }
+            });
+            await recordEmailLogD1(env.DB, {
+              recipient: testEmail,
+              subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+              category: 'test',
+              status: 'Sent to SMTP',
+              messageId: sendResult.messageId,
+              payload: { html: testHtml, text: testText }
+            });
+          } else {
+            await saveSmtpTelemetryD1(env.DB, {
+              lastFailedAttempt: { timestamp: new Date().toISOString(), recipient: testEmail, error: sendResult.error || 'SMTP delivery failed' }
+            });
+            await recordEmailLogD1(env.DB, {
+              recipient: testEmail,
+              subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+              category: 'test',
+              status: 'Failed',
+              error: sendResult.error,
+              payload: { html: testHtml, text: testText }
+            });
+          }
+        }
+
+        if (!sendResult.success) {
+          const code = sendResult.code || 'DELIVERY_FAILED';
+          const statusLabel = code.replace(/_/g, ' ');
           return jsonResponse(request, {
-            status: 'warning',
-            message: `SMTP credentials (SMTP_USER / SMTP_PASS) are not yet configured in the Admin Section -> Cloudflare Secrets Manager. Please configure them to dispatch real emails.`
-          });
+            status: 'error',
+            statusCode: code,
+            statusLabel,
+            error: sendResult.error || `${statusLabel}: Check SMTP_USER and Google App Password.`
+          }, 400);
         }
 
         return jsonResponse(request, {
           status: 'success',
-          message: sendResult?.message || `SMTP test email successfully dispatched and delivered to ${testEmail}.`
+          statusCode: 'DELIVERY_SUCCESSFUL',
+          statusLabel: 'DELIVERY SUCCESSFUL',
+          messageId: sendResult.messageId,
+          message: sendResult.message || `DELIVERY SUCCESSFUL: Provider accepted the test email for ${testEmail}.`
         });
+      }
+
+      if (request.method === 'GET' && url.pathname === '/api/admin/email-logs') {
+        const authCtx = await resolveWorkerAuthContext(request, env).catch(() => null);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
+        if (!env.DB) {
+          return jsonResponse(request, { success: false, error: 'D1 database not attached' }, 503);
+        }
+        const limit = parseInt(url.searchParams.get('limit') || '50', 10);
+        const offset = parseInt(url.searchParams.get('offset') || '0', 10);
+        const status = url.searchParams.get('status') || '';
+        const search = url.searchParams.get('search') || '';
+        const data = await getEmailLogsD1(env.DB, { limit, offset, status, search });
+        return jsonResponse(request, { success: true, ...data });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/admin/email-logs/retry') {
+        const authCtx = await resolveWorkerAuthContext(request, env).catch(() => null);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
+        if (!env.DB) {
+          return jsonResponse(request, { success: false, error: 'D1 database not attached' }, 503);
+        }
+        const body: any = await request.json().catch(() => ({}));
+        const logId = String(body.logId || '').trim();
+        if (!logId) {
+          return jsonResponse(request, { success: false, error: 'Log ID is required to retry delivery.' }, 400);
+        }
+        const record = await getEmailLogByIdD1(env.DB, logId);
+        if (!record) {
+          return jsonResponse(request, { success: false, error: 'Email log not found.' }, 404);
+        }
+
+        const smtpCfg = await getEffectiveSmtpConfig();
+        if (!((smtpCfg.user && smtpCfg.user.includes('@') && smtpCfg.pass) || (smtpCfg.resendApiKey && smtpCfg.user))) {
+          return jsonResponse(request, { success: false, error: 'SENDER NOT CONFIGURED: SMTP credentials are not configured.' }, 400);
+        }
+
+        let parsedPayload: any = {};
+        try {
+          if (record.payloadJson) parsedPayload = JSON.parse(record.payloadJson);
+        } catch {}
+
+        const attachments: Array<{ filename: string; content: string; contentType?: string; encoding?: 'base64' }> =
+          Array.isArray(parsedPayload.attachments) ? parsedPayload.attachments : [];
+
+        // Re-load archived PDF attachment from R2 if stored by key
+        if (attachments.length === 0 && parsedPayload.r2AttachmentKey && r2) {
+          try {
+            const obj = await r2.get(String(parsedPayload.r2AttachmentKey));
+            if (obj) {
+              const ab = await obj.arrayBuffer();
+              const bytes = new Uint8Array(ab);
+              let bin = '';
+              for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+              attachments.push({
+                filename: parsedPayload.r2Filename || 'Document.pdf',
+                content: btoa(bin),
+                contentType: 'application/pdf',
+                encoding: 'base64'
+              });
+            }
+          } catch {}
+        }
+
+        const sendRes = await dispatchEmailWithFallback(smtpCfg, {
+          from: smtpCfg.from || `Tonygists Forms <${smtpCfg.user}>`,
+          to: record.recipient,
+          subject: record.subject,
+          text: parsedPayload.text || record.subject,
+          html: parsedPayload.html || `<p>${escapeHtml(record.subject)}</p>`,
+          attachments
+        });
+
+        if (sendRes.success) {
+          await updateEmailLogStatusD1(env.DB, logId, 'Sent to SMTP', sendRes.messageId, '');
+          if (parsedPayload.idempotencyKey) {
+            await markEmailIdempotencyD1(env.DB, parsedPayload.idempotencyKey, {
+              sent: true,
+              messageId: sendRes.messageId,
+              sentAt: new Date().toISOString(),
+              recipient: record.recipient,
+              category: record.category
+            });
+          }
+          return jsonResponse(request, {
+            success: true,
+            message: `DELIVERY SUCCESSFUL: Email accepted by SMTP server for ${record.recipient}.`,
+            messageId: sendRes.messageId
+          });
+        } else {
+          await updateEmailLogStatusD1(env.DB, logId, 'Failed', undefined, sendRes.error);
+          return jsonResponse(request, {
+            success: false,
+            error: sendRes.error || 'DELIVERY FAILED: Retry failed.'
+          }, 400);
+        }
       }
 
       if (request.method === 'POST' && url.pathname === '/api/auth/notify-email') {
         const body: any = await request.json().catch(() => ({}));
-        const email = String(body.email || body.candidateEmail || '').trim();
-        const name = String(body.name || 'Candidate').trim();
         const type = String(body.type || 'notification').trim();
-        const courseTitle = String(body.courseTitle || body.examinationTitle || '').trim();
-        const regNumber = String(body.regNumber || '').trim();
-        const scorePercent = body.scorePercent || (body.maxScore ? ((Number(body.score) / Number(body.maxScore)) * 100).toFixed(1) : '');
-        const certificateNumber = String(body.certificateNumber || '').trim();
-        const grade = String(body.grade || '').trim();
-        const remarks = String(body.feedback || body.remarks || '').trim();
+        const authCtx = await resolveWorkerAuthContext(request, env).catch(() => null);
 
-        if (!email) {
-          return jsonResponse(request, { error: 'Email field is required for notifications' }, 400);
+        const adminOnlyTypes = new Set(['certificate', 'transcript_shared', 'transcript', 'approved', 'declined', 'pin_assigned']);
+        if (adminOnlyTypes.has(type) && !authCtx?.isAdmin) {
+          return jsonResponse(request, { status: 'error', error: 'Administrator authentication required for this notification type.' }, 403);
+        }
+        const authenticatedTypes = new Set(['exam_completed', 'admin_certificate_request', 'admin_exam_completed']);
+        if (authenticatedTypes.has(type) && !authCtx) {
+          return jsonResponse(request, { status: 'error', error: 'Authentication required for this notification type.' }, 401);
         }
 
+        let email = String(body.email || body.candidateEmail || '').trim().toLowerCase();
+        let name = String(body.name || 'Candidate').trim();
+        const role = String(body.role || 'student').trim().toLowerCase();
+        let department = String(body.department || '').trim();
+        let courseTitle = String(body.courseTitle || body.examinationTitle || '').trim();
+        const examinationTitle = String(body.examinationTitle || body.courseTitle || '').trim();
+        let regNumber = String(body.regNumber || '').trim();
+        let candidateEmail = String(body.candidateEmail || '').trim().toLowerCase();
+        const phone = String(body.phone || '').trim();
+        let scorePercent = body.scorePercent !== undefined && body.scorePercent !== ''
+          ? String(body.scorePercent)
+          : (body.maxScore ? ((Number(body.score) / Number(body.maxScore)) * 100).toFixed(1) : '');
+        let certificateNumber = String(body.certificateNumber || '').trim();
+        let grade = String(body.grade || '').trim();
+        const remarks = String(body.feedback || body.remarks || '').trim();
+        let pinCode = String(body.pinCode || '').trim();
+        const certificateId = String(body.certificateId || '').trim();
+        const resultId = String(body.resultId || '').trim();
+        const studentId = String(body.studentId || '').trim();
+        const usageLimit = body.usageLimit !== undefined ? Number(body.usageLimit) : undefined;
+        const expiresAt = String(body.expiresAt || '').trim();
+        const idempotencyKey = String(body.idempotencyKey || '').trim();
+
+        // Cross-check canonical database records when IDs are supplied to guarantee exact recipient & data accuracy
+        if (env.DB) {
+          try {
+            if (type === 'certificate' && (certificateId || studentId)) {
+              if (certificateId) {
+                const certRow = await getDocD1(env.DB, `certificates/${certificateId}`, false).catch(() => null);
+                if (certRow) {
+                  if (certRow.studentEmail) email = String(certRow.studentEmail).toLowerCase().trim();
+                  if (certRow.studentName) name = String(certRow.studentName).trim();
+                  if (certRow.courseTitle) courseTitle = String(certRow.courseTitle).trim();
+                  if (certRow.certificateNumber) certificateNumber = String(certRow.certificateNumber).trim();
+                  if (certRow.grade) grade = String(certRow.grade).trim();
+                  if (certRow.scorePercent !== undefined && certRow.scorePercent !== null) scorePercent = String(certRow.scorePercent);
+                }
+              }
+              if ((!email || !email.includes('@')) && studentId) {
+                const userRow = await getDocD1(env.DB, `users/${studentId}`, false).catch(() => null);
+                if (userRow?.email) email = String(userRow.email).toLowerCase().trim();
+                if (userRow?.name) name = String(userRow.name).trim();
+              }
+            } else if ((type === 'transcript_shared' || type === 'transcript') && (resultId || studentId)) {
+              if (resultId) {
+                const resRow = await getDocD1(env.DB, `exam_results/${resultId}`, false).catch(() => null);
+                if (resRow) {
+                  if (resRow.studentEmail) email = String(resRow.studentEmail).toLowerCase().trim();
+                  if (resRow.studentName) name = String(resRow.studentName).trim();
+                  if (resRow.examTitle) courseTitle = String(resRow.examTitle).trim();
+                  if (resRow.studentRegNumber) regNumber = String(resRow.studentRegNumber).trim();
+                  if (resRow.percentage !== undefined) scorePercent = Number(resRow.percentage).toFixed(1);
+                }
+              }
+              if ((!email || !email.includes('@')) && studentId) {
+                const userRow = await getDocD1(env.DB, `users/${studentId}`, false).catch(() => null);
+                if (userRow?.email) email = String(userRow.email).toLowerCase().trim();
+              }
+            } else if (type === 'pin_assigned' && pinCode) {
+              const pinRow = await getDocD1(env.DB, `accessPins/${pinCode}`, false).catch(() => null);
+              if (pinRow?.assignedToEmail) {
+                email = String(pinRow.assignedToEmail).toLowerCase().trim();
+              }
+              if (pinRow?.pinCode) {
+                pinCode = String(pinRow.pinCode).trim();
+              }
+              if (email) {
+                const uRow = await env.DB.prepare('SELECT name FROM users WHERE LOWER(email) = ? LIMIT 1').bind(email).first<any>().catch(() => null);
+                if (uRow?.name) name = String(uRow.name).trim();
+              }
+            } else if (type === 'exam_completed' && authCtx) {
+              email = authCtx.email;
+            } else if (type === 'admin_certificate_request' && authCtx) {
+              candidateEmail = authCtx.email;
+              email = SUPER_ADMIN_EMAIL;
+            } else if (type === 'admin_exam_completed' && authCtx) {
+              candidateEmail = authCtx.email;
+              email = SUPER_ADMIN_EMAIL;
+            }
+          } catch {}
+        }
+
+        if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+          return jsonResponse(request, { status: 'error', error: 'A valid recipient email address is required for notifications.' }, 400);
+        }
+
+        // Check idempotency for sensitive issuance notifications
+        if (env.DB && idempotencyKey) {
+          const existingIdem = await getEmailIdempotencyD1(env.DB, idempotencyKey);
+          if (existingIdem?.sent) {
+            return jsonResponse(request, {
+              status: 'success',
+              duplicatePrevented: true,
+              smtpSent: true,
+              messageId: existingIdem.messageId,
+              message: `Notification already delivered to ${email} (duplicate prevented).`
+            });
+          }
+        }
+
+        const safeName = escapeHtml(name);
+        const safeEmail = escapeHtml(email);
+        const safeCandidateEmail = escapeHtml(candidateEmail || email);
+        const safeCourse = escapeHtml(courseTitle);
+        const safeReg = escapeHtml(regNumber || 'Pending');
+        const safeDept = escapeHtml(department);
+        const safeCertNum = escapeHtml(certificateNumber);
+        const safeScore = escapeHtml(scorePercent);
+        const safeGrade = escapeHtml(grade);
+        const safeRemarks = escapeHtml(remarks);
+        const safePin = escapeHtml(pinCode);
+        const safePhone = escapeHtml(phone);
+        const appUrl = escapeHtml(env.APP_URL || 'https://sth.tonygists.name.ng');
+        const timestamp = escapeHtml(new Date().toUTCString());
+
+        const supportFooterHtml = `
+          <div style="background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 16px 24px; text-align: center; font-size: 12px; color: #64748b;">
+            <p style="margin: 0 0 6px 0;"><strong>Tonygists Forms • Tony Gists SmartTest Hub</strong></p>
+            <p style="margin: 0;">Need help? Contact Support at <a href="mailto:tonygists@gmail.com" style="color: #2563eb; text-decoration: none; font-weight: bold;">tonygists@gmail.com</a> | Portal: <a href="${appUrl}" style="color: #2563eb; text-decoration: none;">${appUrl}</a></p>
+          </div>
+        `;
+
         const notifId = 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-        let notifTitle = 'SmartTest Hub Notification';
+        let notifTitle = 'Tonygists Forms Notification';
         let notifMsg = `You have received a notification regarding ${courseTitle || regNumber || 'your academic account'}.`;
-        let emailSubject = `Notification | Tony Gists SmartTest Hub`;
+        let emailSubject = `Notification | Tonygists Forms`;
         let emailHtml = '';
 
-        if (type === 'certificate') {
-          notifTitle = `Certificate Awarded: ${courseTitle || 'Academic Certificate'}`;
-          notifMsg = `Congratulations! Your certificate for ${courseTitle} has been officially issued.`;
-          emailSubject = `Official Certificate Awarded: ${courseTitle || 'CBT Assessment'} - Tony Gists SmartTest Hub`;
+        if (type === 'pending_signup') {
+          notifTitle = 'Registration Received - Approval Pending';
+          notifMsg = `Your registration for Tonygists Forms (Tony Gists SmartTest Hub) has been received and is pending administrator approval.`;
+          emailSubject = `Registration Received - Approval Pending | Tonygists Forms`;
           emailHtml = `
-            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 2px solid #d4af37; border-radius: 12px; overflow: hidden;">
-              <div style="background-color: #0f172a; padding: 28px; text-align: center; color: #ffffff;">
-                <h1 style="color: #f59e0b; margin: 0; font-size: 22px;">🏆 Certificate of Achievement</h1>
-                <p style="margin: 4px 0 0; color: #cbd5e1; font-size: 13px;">Tony Gists SmartTest Hub</p>
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
+              <div style="background-color: #d97706; padding: 24px; text-align: center; color: #ffffff;">
+                <h1 style="margin: 0; font-size: 21px; font-weight: bold;">Registration Awaiting Approval</h1>
+                <p style="margin: 4px 0 0 0; font-size: 13px;">Tonygists Forms • Tony Gists SmartTest Hub</p>
               </div>
-              <div style="padding: 24px; color: #1e293b; line-height: 1.7;">
-                <p>Dear <strong>${name}</strong>,</p>
-                <p>Congratulations! You have been officially awarded an academic Certificate of Achievement for completing: <strong>${courseTitle}</strong>.</p>
-                <div style="background-color: #fdfaf2; border: 1px solid #fef3c7; padding: 16px; border-radius: 8px; margin: 16px 0;">
-                  <p style="margin: 4px 0;"><strong>Certificate Number:</strong> <code>${certificateNumber || notifId}</code></p>
-                  ${scorePercent ? `<p style="margin: 4px 0;"><strong>Score Achieved:</strong> <span style="color: #10b981; font-weight: bold;">${scorePercent}%</span></p>` : ''}
-                  ${grade ? `<p style="margin: 4px 0;"><strong>Grade:</strong> ${grade}</p>` : ''}
-                  ${remarks ? `<p style="margin: 4px 0;"><strong>Remarks:</strong> <em>"${remarks}"</em></p>` : ''}
+              <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
+                <p>Dear <strong>${safeName}</strong>,</p>
+                <p>Your registration request has been received on <strong>Tonygists Forms</strong> and is currently <strong>PENDING</strong> administrator review.</p>
+                <div style="background-color: #fffbeb; border-left: 4px solid #f59e0b; padding: 16px; margin: 18px 0; border-radius: 6px;">
+                  <p style="margin: 4px 0;"><strong>Full Name:</strong> ${safeName}</p>
+                  <p style="margin: 4px 0;"><strong>Email Address:</strong> ${safeEmail}</p>
+                  <p style="margin: 4px 0;"><strong>Role Profile:</strong> ${role === 'admin' ? 'Administrator Request' : (role === 'staff' ? 'Staff' : 'Candidate Student')}</p>
+                  <p style="margin: 4px 0;"><strong>Temporary Reg ID:</strong> <code>${safeReg}</code></p>
+                  ${safeDept ? `<p style="margin: 4px 0;"><strong>Department:</strong> ${safeDept}</p>` : ''}
+                  <p style="margin: 4px 0;"><strong>Registered At:</strong> ${timestamp}</p>
                 </div>
-                <p>You can access your Student Portal at <a href="https://sth.tonygists.name.ng">sth.tonygists.name.ng</a> to view and print your verified landscape certificate.</p>
+                <p>Once approved, you will receive an activation email to sign in at <a href="${appUrl}">${appUrl}</a>.</p>
               </div>
+              ${supportFooterHtml}
+            </div>
+          `;
+        } else if (type === 'admin_new_signup') {
+          notifTitle = `New User Sign-Up: ${name}`;
+          notifMsg = `${name} (${candidateEmail || email}) registered and is awaiting approval.`;
+          emailSubject = `Action Required: New Candidate Sign-Up Awaiting Approval | Tonygists Forms`;
+          emailHtml = `
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
+              <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff;">
+                <h1 style="margin: 0; font-size: 21px; font-weight: bold;">New User Sign-Up Alert</h1>
+                <p style="margin: 4px 0 0 0; font-size: 13px; color: #cbd5e1;">Tonygists Forms Control Panel</p>
+              </div>
+              <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
+                <p>Hello <strong>Super Admin Tonygists</strong>,</p>
+                <p>A new user has registered on <strong>Tonygists Forms</strong> and is currently <strong>PENDING APPROVAL</strong>.</p>
+                <div style="background-color: #f1f5f9; border-left: 4px solid #475569; padding: 16px; margin: 18px 0; border-radius: 6px;">
+                  <p style="margin: 4px 0;"><strong>Full Name:</strong> ${safeName}</p>
+                  <p style="margin: 4px 0;"><strong>Email Address:</strong> ${safeCandidateEmail}</p>
+                  <p style="margin: 4px 0;"><strong>Requested Role:</strong> ${role === 'admin' ? 'Co-Administrator' : (role === 'staff' ? 'Staff' : 'Candidate Student')}</p>
+                  <p style="margin: 4px 0;"><strong>Reg Number:</strong> <code>${safeReg}</code></p>
+                  ${safeDept ? `<p style="margin: 4px 0;"><strong>Department:</strong> ${safeDept}</p>` : ''}
+                  <p style="margin: 4px 0;"><strong>Registered At:</strong> ${timestamp}</p>
+                </div>
+                <p><a href="${appUrl}" style="display:inline-block;background:#0f172a;color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-weight:bold;">Open Approvals Control Desk</a></p>
+              </div>
+              ${supportFooterHtml}
+            </div>
+          `;
+        } else if (type === 'admin_certificate_request') {
+          notifTitle = `Certificate Request: ${name}`;
+          notifMsg = `${name} (${candidateEmail || email}) requested a certificate for ${courseTitle || 'CBT Assessment'}.`;
+          emailSubject = `Action Required: Certificate Request - ${courseTitle || 'Academic Certificate'} | Tonygists Forms`;
+          emailHtml = `
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
+              <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #f59e0b;">
+                <h1 style="margin: 0; font-size: 21px; color: #f59e0b;">🏆 Certificate Request Alert</h1>
+                <p style="margin: 4px 0 0 0; font-size: 13px; color: #cbd5e1;">Tonygists Forms Control Panel</p>
+              </div>
+              <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
+                <p>Hello <strong>Super Admin Tonygists</strong>,</p>
+                <p>A candidate student has submitted an official academic certificate request:</p>
+                <div style="background-color: #f8fafc; border-left: 4px solid #f59e0b; padding: 16px; margin: 18px 0; border-radius: 6px;">
+                  <p style="margin: 4px 0;"><strong>Candidate Name:</strong> ${safeName}</p>
+                  <p style="margin: 4px 0;"><strong>Email Address:</strong> ${safeCandidateEmail}</p>
+                  ${safePhone ? `<p style="margin: 4px 0;"><strong>Phone:</strong> ${safePhone}</p>` : ''}
+                  <p style="margin: 4px 0;"><strong>Programme / Course:</strong> <code>${safeCourse || 'N/A'}</code></p>
+                  ${safeScore ? `<p style="margin: 4px 0;"><strong>Score Achieved:</strong> ${safeScore}%</p>` : ''}
+                  ${safeGrade ? `<p style="margin: 4px 0;"><strong>Grade:</strong> ${safeGrade}</p>` : ''}
+                  ${safeRemarks ? `<p style="margin: 4px 0;"><strong>Remarks:</strong> "${safeRemarks}"</p>` : ''}
+                  <p style="margin: 4px 0;"><strong>Submitted At:</strong> ${timestamp}</p>
+                </div>
+                <p><a href="${appUrl}" style="display:inline-block;background:#0f172a;border:1px solid #f59e0b;color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-weight:bold;">Open Certificate Desk</a></p>
+              </div>
+              ${supportFooterHtml}
+            </div>
+          `;
+        } else if (type === 'certificate') {
+          const verifyUrl = certificateId
+            ? `${appUrl}/?verifyCert=${encodeURIComponent(certificateId)}`
+            : `${appUrl}/?verify=${encodeURIComponent(certificateNumber || '')}`;
+          notifTitle = `Certificate Awarded: ${courseTitle || 'Academic Certificate'}`;
+          notifMsg = `Congratulations ${name}! Your official certificate (${certificateNumber || notifId}) for ${courseTitle || 'CBT Evaluation'} has been issued.`;
+          emailSubject = `🏆 Official Certificate Issued: ${courseTitle || 'Achievement'} | Tonygists Forms`;
+          emailHtml = `
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 2px solid #d4af37; border-radius: 12px; overflow: hidden; background: #ffffff;">
+              <div style="background-color: #0f172a; padding: 26px; text-align: center; color: #ffffff; border-bottom: 4px solid #f59e0b;">
+                <h1 style="color: #f59e0b; margin: 0; font-size: 22px;">🏆 Official Certificate of Achievement</h1>
+                <p style="margin: 6px 0 0; color: #cbd5e1; font-size: 13px;">Tonygists Forms • Tony Gists SmartTest Hub</p>
+              </div>
+              <div style="padding: 24px; color: #1e293b; line-height: 1.65;">
+                <p>Dear <strong>${safeName}</strong>,</p>
+                <p>Congratulations! Your official Certificate of Achievement has been verified and issued for completing <strong>${safeCourse || 'CBT Evaluation'}</strong>.</p>
+                <div style="background-color: #fffbeb; border: 1px solid #fde68a; border-left: 4px solid #d97706; padding: 16px; border-radius: 8px; margin: 18px 0;">
+                  <p style="margin: 4px 0;"><strong>Candidate Name:</strong> ${safeName}</p>
+                  <p style="margin: 4px 0;"><strong>Programme / Title:</strong> ${safeCourse || 'CBT Evaluation'}</p>
+                  <p style="margin: 4px 0;"><strong>Certificate Reference:</strong> <code>${safeCertNum || escapeHtml(notifId)}</code></p>
+                  ${safeScore ? `<p style="margin: 4px 0;"><strong>Score Achieved:</strong> <span style="color: #059669; font-weight: bold;">${safeScore}%</span></p>` : ''}
+                  ${safeGrade ? `<p style="margin: 4px 0;"><strong>Grade Awarded:</strong> ${safeGrade}</p>` : ''}
+                  ${safeRemarks ? `<p style="margin: 4px 0;"><strong>Evaluator Remarks:</strong> <em>"${safeRemarks}"</em></p>` : ''}
+                  <p style="margin: 4px 0;"><strong>Issued At:</strong> ${timestamp}</p>
+                </div>
+                ${body.pdfBase64 ? `<p style="font-size: 13px; color: #065f46; background: #ecfdf5; padding: 10px 14px; border-radius: 6px;">📎 <strong>PDF Attached:</strong> Your printable landscape Certificate PDF is attached to this email.</p>` : ''}
+                <p style="margin-top: 18px; text-align: center;">
+                  <a href="${verifyUrl}" style="display:inline-block;background:#0f172a;color:#fbbf24;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:bold;">Verify & Download Certificate Online</a>
+                </p>
+              </div>
+              ${supportFooterHtml}
             </div>
           `;
         } else if (type === 'transcript_shared' || type === 'transcript') {
+          const transcriptRef = escapeHtml(resultId || notifId);
+          const transcriptUrl = `${appUrl}/?portal=student&view=transcript`;
           notifTitle = `Graded Transcript Released: ${courseTitle || 'Examination'}`;
-          notifMsg = `Your official academic transcript and graded examination script have been released.`;
-          emailSubject = `Official Graded Transcript Released: ${courseTitle || 'Examination'} | Tony Gists SmartTest Hub`;
+          notifMsg = `Dear ${name}, your official graded academic transcript (Ref: ${resultId || notifId}) for ${courseTitle || 'Examination'} has been issued.`;
+          emailSubject = `📄 Official Academic Transcript Issued: ${courseTitle || 'Examination'} | Tonygists Forms`;
           emailHtml = `
-            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
-              <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff;">
-                <h1 style="margin: 0; font-size: 20px;">📄 Official Academic Transcript</h1>
-                <p style="margin: 4px 0 0; color: #cbd5e1; font-size: 13px;">Tony Gists SmartTest Hub</p>
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
+              <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #10b981;">
+                <h1 style="margin: 0; font-size: 21px;">📄 Official Academic Transcript</h1>
+                <p style="margin: 6px 0 0; color: #cbd5e1; font-size: 13px;">Tonygists Forms • Tony Gists SmartTest Hub</p>
               </div>
-              <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
-                <p>Dear <strong>${name}</strong>,</p>
-                <p>Your official academic transcript for <strong>${courseTitle}</strong> has been graded and officially released.</p>
-                <div style="background-color: #f0fdf4; border-left: 4px solid #10b981; padding: 14px; margin: 16px 0;">
-                  <p style="margin: 4px 0;"><strong>Examination:</strong> ${courseTitle}</p>
-                  <p style="margin: 4px 0;"><strong>Candidate:</strong> ${name} (${regNumber || email})</p>
-                  <p style="margin: 4px 0;"><strong>Percentage Mark:</strong> <strong>${scorePercent}%</strong></p>
-                  ${remarks ? `<p style="margin: 4px 0;"><strong>Evaluation Remark:</strong> <em>"${remarks}"</em></p>` : ''}
+              <div style="padding: 24px; color: #1e293b; line-height: 1.65;">
+                <p>Dear <strong>${safeName}</strong>,</p>
+                <p>Your official academic transcript for <strong>${safeCourse || 'Examination'}</strong> has been graded, verified, and officially released to your account.</p>
+                <div style="background-color: #f0fdf4; border: 1px solid #bbf7d0; border-left: 4px solid #10b981; padding: 16px; border-radius: 8px; margin: 18px 0;">
+                  <p style="margin: 4px 0;"><strong>Student Name:</strong> ${safeName}</p>
+                  <p style="margin: 4px 0;"><strong>Programme / Course:</strong> ${safeCourse || 'Examination'}</p>
+                  <p style="margin: 4px 0;"><strong>Transcript Reference:</strong> <code>${transcriptRef}</code></p>
+                  <p style="margin: 4px 0;"><strong>Registration ID:</strong> <code>${safeReg}</code></p>
+                  ${safeDept ? `<p style="margin: 4px 0;"><strong>Department:</strong> ${safeDept}</p>` : ''}
+                  ${safeScore ? `<p style="margin: 4px 0;"><strong>Percentage Score:</strong> <strong>${safeScore}%</strong></p>` : ''}
+                  ${safeRemarks ? `<p style="margin: 4px 0;"><strong>Evaluation Remark:</strong> <em>"${safeRemarks}"</em></p>` : ''}
                 </div>
-                <p>Access your full question-by-question breakdown on your Student Portal: <a href="https://sth.tonygists.name.ng/?portal=student&view=transcript">View Transcript</a>.</p>
+                ${body.pdfBase64 ? `<p style="font-size: 13px; color: #065f46; background: #ecfdf5; padding: 10px 14px; border-radius: 6px;">📎 <strong>PDF Attached:</strong> Your official graded Transcript PDF is attached directly to this email.</p>` : ''}
+                <p style="margin-top: 18px; text-align: center;">
+                  <a href="${transcriptUrl}" style="display:inline-block;background:#0f172a;color:#ffffff;text-decoration:none;padding:12px 22px;border-radius:8px;font-weight:bold;">Open Transcript in Student Portal</a>
+                </p>
               </div>
+              ${supportFooterHtml}
             </div>
           `;
         } else if (type === 'signup' || type === 'approved') {
-          notifTitle = 'Account Approved & Activated';
-          notifMsg = `Welcome to Tony Gists SmartTest Hub! Your account has been approved.`;
-          emailSubject = `Welcome to Tony Gists SmartTest Hub - Registration Completed!`;
+          const isApproved = type === 'approved';
+          notifTitle = isApproved ? 'Account Approved & Activated' : 'Welcome to Tonygists Forms';
+          notifMsg = isApproved
+            ? `Your registration profile on Tonygists Forms has been approved and activated.`
+            : `Welcome to Tonygists Forms! Your registration has been completed.`;
+          emailSubject = isApproved
+            ? `Account Approved - Access Granted | Tonygists Forms`
+            : `Welcome to Tonygists Forms - Registration Completed!`;
           emailHtml = `
-            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
-              <div style="background-color: #1e3a8a; padding: 24px; text-align: center; color: #ffffff;">
-                <h1 style="margin: 0; font-size: 22px;">Tony Gists SmartTest Hub</h1>
-                <p style="margin: 4px 0 0; font-size: 13px;">Nigeria's Secure CBT Stage</p>
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
+              <div style="background-color: ${isApproved ? '#10b981' : '#1e3a8a'}; padding: 24px; text-align: center; color: #ffffff;">
+                <h1 style="margin: 0; font-size: 21px;">${isApproved ? 'Account Approved & Activated' : 'Welcome to Tonygists Forms'}</h1>
+                <p style="margin: 4px 0 0; font-size: 13px;">Tony Gists SmartTest Hub</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
-                <p>Dear <strong>${name}</strong>,</p>
-                <p>Congratulations! Your academic profile on Tony Gists SmartTest Hub has been APPROVED and activated.</p>
-                <p>Registration ID: <code>${regNumber || 'Verified'}</code></p>
-                <p>You can now log in to take Computer Based Tests, check schedules, and manage your student profile card: <a href="https://sth.tonygists.name.ng">Access Portal</a>.</p>
+                <p>Dear <strong>${safeName}</strong>,</p>
+                <p>${isApproved ? 'Congratulations! Your profile on Tonygists Forms has been APPROVED and activated.' : 'Congratulations! Your academic profile has been successfully registered on Tonygists Forms.'}</p>
+                <div style="background-color: #f8fafc; border-left: 4px solid ${isApproved ? '#10b981' : '#3b82f6'}; padding: 14px; margin: 16px 0; border-radius: 6px;">
+                  <p style="margin: 4px 0;"><strong>Email:</strong> ${safeEmail}</p>
+                  <p style="margin: 4px 0;"><strong>Registration ID:</strong> <code>${safeReg}</code></p>
+                  ${safeDept ? `<p style="margin: 4px 0;"><strong>Department:</strong> ${safeDept}</p>` : ''}
+                </div>
+                <p style="text-align: center; margin-top: 18px;"><a href="${appUrl}" style="display:inline-block;background:#0f172a;color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-weight:bold;">Access Student Portal</a></p>
               </div>
+              ${supportFooterHtml}
+            </div>
+          `;
+        } else if (type === 'declined') {
+          notifTitle = 'Registration Status Update - Declined';
+          notifMsg = `Your registration request on Tonygists Forms was declined.`;
+          emailSubject = `Registration Status Update - Declined | Tonygists Forms`;
+          emailHtml = `
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
+              <div style="background-color: #e11d48; padding: 24px; text-align: center; color: #ffffff;">
+                <h1 style="margin: 0; font-size: 21px;">Registration Request Declined</h1>
+                <p style="margin: 4px 0 0; font-size: 13px;">Tonygists Forms</p>
+              </div>
+              <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
+                <p>Dear <strong>${safeName}</strong>,</p>
+                <p>We regret to inform you that your registration request on <strong>Tonygists Forms</strong> was <strong>DECLINED</strong> at this time.</p>
+                <div style="background-color: #fff1f2; border-left: 4px solid #f43f5e; padding: 14px; margin: 16px 0; border-radius: 6px;">
+                  <p style="margin: 4px 0;"><strong>Full Name:</strong> ${safeName}</p>
+                  <p style="margin: 4px 0;"><strong>Email:</strong> ${safeEmail}</p>
+                  <p style="margin: 4px 0;"><strong>Review Timestamp:</strong> ${timestamp}</p>
+                </div>
+              </div>
+              ${supportFooterHtml}
+            </div>
+          `;
+        } else if (type === 'exam_enrollment') {
+          const enrollNum = escapeHtml(body.enrollmentNumber || 'Pending');
+          notifTitle = `Exam Enrollment Confirmed: ${examinationTitle || 'Examination'}`;
+          notifMsg = `Your exam enrollment (${body.enrollmentNumber || ''}) for ${examinationTitle} has been recorded.`;
+          emailSubject = `Exam Enrollment Confirmed - Ref: ${body.enrollmentNumber || 'Pending'} | Tonygists Forms`;
+          emailHtml = `
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #1e3a8a; border-radius: 10px; overflow: hidden; background: #ffffff;">
+              <div style="background-color: #1e3a8a; padding: 24px; text-align: center; color: #ffffff;">
+                <h1 style="margin: 0; font-size: 21px;">Exam Enrollment Confirmed</h1>
+                <p style="margin: 4px 0 0; font-size: 13px;">Tonygists Forms</p>
+              </div>
+              <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
+                <p>Dear <strong>${safeName}</strong>,</p>
+                <p>Your enrollment for the upcoming examination has been successfully recorded.</p>
+                <div style="background-color: #f0fdf4; border-left: 4px solid #16a34a; padding: 14px; margin: 16px 0; border-radius: 6px;">
+                  <p style="margin: 4px 0;"><strong>Enrollment Number:</strong> <code>${enrollNum}</code></p>
+                  <p style="margin: 4px 0;"><strong>Examination:</strong> ${escapeHtml(examinationTitle || 'N/A')}</p>
+                  <p style="margin: 4px 0;"><strong>Subject Combination:</strong> ${escapeHtml(body.subjectCombination || 'N/A')}</p>
+                  <p style="margin: 4px 0;"><strong>Session & Year:</strong> ${escapeHtml(body.examSession || '')} (${escapeHtml(body.examYear || '')})</p>
+                  <p style="margin: 4px 0;"><strong>Exam Center:</strong> ${escapeHtml(body.examCenter || 'N/A')}</p>
+                  <p style="margin: 4px 0;"><strong>Preferred Schedule:</strong> ${escapeHtml(body.preferredDate || '')} at ${escapeHtml(body.preferredTime || '')}</p>
+                  <p style="margin: 4px 0;"><strong>Payment Status:</strong> ${escapeHtml(body.paymentStatus || 'Pending')} (${escapeHtml(body.paymentReference || 'N/A')})</p>
+                </div>
+              </div>
+              ${supportFooterHtml}
             </div>
           `;
         } else if (type === 'pin_assigned') {
-          notifTitle = 'Access PIN Assigned';
-          notifMsg = `A new CBT Access PIN (${body.pinCode || ''}) has been assigned to your account.`;
-          emailSubject = `🔑 New Access PIN Assigned - Code: ${body.pinCode || 'Active'} | Tony Gists SmartTest Hub`;
+          const usageText = usageLimit && usageLimit > 0 ? `${usageLimit} use${usageLimit === 1 ? '' : 's'}` : '1 use';
+          const expiryDisplay = expiresAt ? new Date(expiresAt).toLocaleDateString('en-US', { dateStyle: 'medium' }) : 'No Expiry Configured';
+          notifTitle = 'Access PIN Authorized';
+          notifMsg = `Your CBT Access PIN (${pinCode}) is now active. Usage Limit: ${usageText}. Expiry: ${expiryDisplay}. Sign in at ${env.APP_URL || 'https://sth.tonygists.name.ng'} and enter your PIN to unlock your examination.`;
+          emailSubject = `🔑 Your Authorized Access PIN: ${pinCode || 'Active'} | Tonygists Forms`;
           emailHtml = `
-            <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #f59e0b; border-radius: 8px; overflow: hidden;">
-              <div style="background-color: #f59e0b; padding: 24px; text-align: center; color: #ffffff;">
-                <h1 style="margin: 0; font-size: 22px;">🔑 Access PIN Assigned</h1>
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #f59e0b; border-radius: 12px; overflow: hidden; background: #ffffff;">
+              <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #f59e0b;">
+                <h1 style="margin: 0; font-size: 21px; color: #fbbf24;">🔑 Access PIN Authorized</h1>
+                <p style="margin: 6px 0 0; font-size: 13px; color: #cbd5e1;">Tonygists Forms • Tony Gists SmartTest Hub</p>
+              </div>
+              <div style="padding: 24px; color: #1e293b; line-height: 1.65;">
+                <p>Dear <strong>${safeName}</strong>,</p>
+                <p>An official examination Access PIN has been generated and authorized for your account on <strong>Tonygists Forms</strong>:</p>
+                <div style="background-color: #fffbeb; border: 2px dashed #f59e0b; border-radius: 10px; padding: 18px; text-align: center; margin: 18px 0;">
+                  <p style="margin: 0 0 6px 0; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #92400e; font-weight: bold;">Your Authorized Access PIN</p>
+                  <code style="font-size: 24px; font-weight: 900; letter-spacing: 2px; color: #b45309;">${safePin}</code>
+                </div>
+                <div style="background-color: #f8fafc; border-left: 4px solid #0f172a; padding: 14px; border-radius: 6px; margin: 16px 0;">
+                  <p style="margin: 4px 0;"><strong>Usage Limit:</strong> ${escapeHtml(usageText)}</p>
+                  <p style="margin: 4px 0;"><strong>Expiry Date:</strong> ${escapeHtml(expiryDisplay)}</p>
+                  <p style="margin: 4px 0;"><strong>Authorized Recipient:</strong> ${safeEmail}</p>
+                </div>
+                <div style="background-color: #f1f5f9; padding: 14px; border-radius: 6px; font-size: 13px;">
+                  <strong>How to Use Your Access PIN:</strong>
+                  <ol style="margin: 8px 0 0 0; padding-left: 18px;">
+                    <li>Open the portal at <a href="${appUrl}">${appUrl}</a> and sign in to your account.</li>
+                    <li>Select your assigned examination and enter <code>${safePin}</code> when prompted for an Access PIN.</li>
+                    <li>Keep this PIN private and do not share it unless authorized.</li>
+                  </ol>
+                </div>
+              </div>
+              ${supportFooterHtml}
+            </div>
+          `;
+        } else if (type === 'exam_completed' || type === 'admin_exam_completed') {
+          const isAdminAlert = type === 'admin_exam_completed';
+          notifTitle = isAdminAlert ? `Candidate Completed Exam: ${name}` : `Exam Submitted: ${courseTitle || 'CBT Assessment'}`;
+          notifMsg = isAdminAlert
+            ? `${name} (${candidateEmail || email}) completed "${courseTitle}" with score ${scorePercent}%.`
+            : `Your submission for "${courseTitle}" has been recorded (${scorePercent}%).`;
+          emailSubject = isAdminAlert
+            ? `Exam Submission Alert: ${name} - ${courseTitle} | Tonygists Forms`
+            : `Exam Submission Receipt: ${courseTitle} | Tonygists Forms`;
+          emailHtml = `
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
+              <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff;">
+                <h1 style="margin: 0; font-size: 20px;">${isAdminAlert ? '📊 Candidate Exam Completed' : '✅ Examination Submitted Successfully'}</h1>
+                <p style="margin: 4px 0 0; font-size: 13px; color: #cbd5e1;">Tonygists Forms • Tony Gists SmartTest Hub</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
-                <p>Dear <strong>${name}</strong>,</p>
-                <p>A new examination access PIN has been assigned to you:</p>
-                <div style="background-color: #fffbeb; border: 1px dashed #f59e0b; padding: 14px; text-align: center; font-size: 20px; font-weight: bold; color: #b45309;">
-                  <code>${body.pinCode || ''}</code>
+                <p>Dear <strong>${isAdminAlert ? 'Administrator' : safeName}</strong>,</p>
+                <p>${escapeHtml(notifMsg)}</p>
+                <div style="background-color: #f8fafc; border-left: 4px solid #3b82f6; padding: 14px; border-radius: 6px; margin: 16px 0;">
+                  <p style="margin: 4px 0;"><strong>Candidate:</strong> ${safeName} (${safeCandidateEmail})</p>
+                  <p style="margin: 4px 0;"><strong>Examination:</strong> ${safeCourse || 'CBT Assessment'}</p>
+                  ${safeScore ? `<p style="margin: 4px 0;"><strong>Recorded Score:</strong> ${safeScore}%</p>` : ''}
+                  <p style="margin: 4px 0;"><strong>Submitted At:</strong> ${timestamp}</p>
                 </div>
-                <p>Use this PIN to authenticate and unlock examinations on <a href="https://sth.tonygists.name.ng">sth.tonygists.name.ng</a>.</p>
               </div>
+              ${supportFooterHtml}
+            </div>
+          `;
+        } else {
+          emailHtml = `
+            <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
+              <div style="background-color: #0f172a; padding: 20px; text-align: center; color: #ffffff;">
+                <h1 style="margin: 0; font-size: 20px;">Tonygists Forms</h1>
+              </div>
+              <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
+                <p>Dear <strong>${safeName}</strong>,</p>
+                <p>${escapeHtml(notifMsg)}</p>
+              </div>
+              ${supportFooterHtml}
             </div>
           `;
         }
 
-        // Send email via Worker SMTP
+        // Archive PDF to R2 first if supplied (so retry can retrieve it cleanly)
+        let r2AttachmentKey = '';
+        let r2Filename = '';
+        const attachments: Array<{ filename: string; content: string; contentType?: string; encoding?: 'base64' }> = [];
+        if (body.pdfBase64 && typeof body.pdfBase64 === 'string') {
+          const cleanBase64 = body.pdfBase64.includes(',') ? body.pdfBase64.split(',')[1] : body.pdfBase64;
+          if (cleanBase64.trim()) {
+            r2Filename = (body.pdfFilename || `${name.replace(/[^a-zA-Z0-9_-]/g, '_')}_Document.pdf`).replace(/[^a-zA-Z0-9._-]/g, '_');
+            attachments.push({
+              filename: r2Filename,
+              content: cleanBase64.trim(),
+              contentType: 'application/pdf',
+              encoding: 'base64'
+            });
+            if (r2 && (type === 'certificate' || type === 'transcript_shared' || type === 'transcript')) {
+              try {
+                const binaryStr = atob(cleanBase64.trim());
+                const bytes = new Uint8Array(binaryStr.length);
+                for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+                r2AttachmentKey = `documents/${Date.now()}_${r2Filename}`;
+                await r2.put(r2AttachmentKey, bytes.buffer, {
+                  httpMetadata: { contentType: 'application/pdf' },
+                  customMetadata: { candidateEmail: email, type, createdAt: new Date().toISOString() }
+                });
+              } catch {
+                r2AttachmentKey = '';
+              }
+            }
+          }
+        }
+
+        // Send email via Worker SMTP / Resend fallback
         const smtpCfg = await getEffectiveSmtpConfig();
+        const isMailerConfigured = Boolean((smtpCfg.user && smtpCfg.user.includes('@') && smtpCfg.pass) || (smtpCfg.resendApiKey && smtpCfg.user));
         let smtpSent = false;
         let smtpError = '';
-        if (smtpCfg.user && smtpCfg.pass && emailHtml) {
-          const attachments = [];
-          if (body.pdfBase64 && typeof body.pdfBase64 === 'string') {
-            const cleanBase64 = body.pdfBase64.includes(',') ? body.pdfBase64.split(',')[1] : body.pdfBase64;
-            attachments.push({
-              filename: body.pdfFilename || `${name.replace(/[^a-zA-Z0-9_-]/g, '_')}_Document.pdf`,
-              content: cleanBase64,
-              contentType: 'application/pdf',
-              encoding: 'base64' as const
-            });
-          }
-          const sendRes = await sendEmailViaWorkerSmtp(smtpCfg, {
-            from: smtpCfg.from || `Tony Gists SmartTest Hub <${smtpCfg.user}>`,
+        let messageId = '';
+
+        if (isMailerConfigured && emailHtml) {
+          const sendRes = await dispatchEmailWithFallback(smtpCfg, {
+            from: smtpCfg.from || `Tonygists Forms <${smtpCfg.user}>`,
             to: email,
             subject: emailSubject,
             text: notifMsg,
@@ -1480,7 +2231,40 @@ export default {
             attachments
           });
           smtpSent = sendRes.success;
-          if (!sendRes.success) smtpError = sendRes.error || '';
+          messageId = sendRes.messageId || '';
+          if (!sendRes.success) smtpError = sendRes.error || 'DELIVERY FAILED: SMTP submission failed.';
+        } else if (!isMailerConfigured) {
+          smtpError = !smtpCfg.user || !smtpCfg.user.includes('@')
+            ? 'SENDER NOT CONFIGURED: Sender Gmail address (SMTP_USER) is missing.'
+            : 'SMTP_PASS (Google App Password) is not configured.';
+        }
+
+        // Persist delivery log & idempotency state in D1
+        if (env.DB) {
+          await recordEmailLogD1(env.DB, {
+            recipient: email,
+            subject: emailSubject,
+            category: type,
+            status: smtpSent ? 'Sent to SMTP' : 'Failed',
+            messageId: messageId || undefined,
+            error: smtpError || undefined,
+            payload: {
+              html: emailHtml,
+              text: notifMsg,
+              r2AttachmentKey: r2AttachmentKey || undefined,
+              r2Filename: r2Filename || undefined,
+              idempotencyKey: idempotencyKey || undefined
+            }
+          });
+          if (smtpSent && idempotencyKey) {
+            await markEmailIdempotencyD1(env.DB, idempotencyKey, {
+              sent: true,
+              messageId,
+              sentAt: new Date().toISOString(),
+              recipient: email,
+              category: type
+            });
+          }
         }
 
         // Save notification to D1
@@ -1492,95 +2276,168 @@ export default {
           category: type,
           sender: 'system',
           target: email,
+          recipientEmail: email,
           createdAt: new Date().toISOString()
         }, false).catch(() => {});
 
-        // Save PDF to R2 if provided
-        if (r2 && body.pdfBase64 && (type === 'certificate' || type === 'transcript_shared' || type === 'transcript')) {
-          try {
-            const cleanBase64 = body.pdfBase64.includes(',') ? body.pdfBase64.split(',')[1] : body.pdfBase64;
-            const binaryStr = atob(cleanBase64);
-            const bytes = new Uint8Array(binaryStr.length);
-            for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
-            const safeName = (body.pdfFilename || `${name.replace(/[^a-zA-Z0-9_-]/g, '_')}_Document.pdf`).replace(/^\/+/, '');
-            const objKey = `documents/${Date.now()}_${safeName}`;
-            await r2.put(objKey, bytes.buffer, {
-              httpMetadata: { contentType: 'application/pdf' },
-              customMetadata: { candidateEmail: email, type, createdAt: new Date().toISOString() }
-            });
-          } catch {}
+        if (!smtpSent) {
+          return jsonResponse(request, {
+            status: 'warning',
+            smtpSent: false,
+            message: `Saved to portal inbox, but email delivery failed (${smtpError}).`,
+            error: smtpError
+          });
         }
 
         return jsonResponse(request, {
           status: 'success',
-          message: smtpSent
-            ? `Notification email successfully dispatched to ${email}.`
-            : `Notification saved to portal inbox. ${smtpError ? `(SMTP delivery notice: ${smtpError})` : ''}`,
-          smtpSent
+          smtpSent: true,
+          messageId,
+          message: `DELIVERY SUCCESSFUL: Notification email dispatched to ${email}.`
         });
       }
 
       if (request.method === 'POST' && url.pathname === '/api/auth/login-alert') {
+        const authCtx = await resolveWorkerAuthContext(request, env).catch(() => null);
+        if (!authCtx || !authCtx.email) {
+          return jsonResponse(request, { success: false, error: 'Authenticated Firebase session is required for sign-in alerts.' }, 401);
+        }
+
         const body: any = await request.json().catch(() => ({}));
-        const email = String(body.email || '').trim().toLowerCase();
-        const name = String(body.name || 'User').trim();
-        const role = String(body.role || 'student').toUpperCase();
-        if (!email) {
-          return jsonResponse(request, { success: false, error: 'Email is required for login alert' }, 400);
+        // Never trust arbitrary email from browser — always use authenticated Firebase/session email
+        const email = authCtx.email.toLowerCase().trim();
+        let name = String(body.name || 'User').trim();
+        let regNumber = String(body.regNumber || 'N/A').trim();
+        let department = String(body.department || 'General').trim();
+        const role = String(authCtx.role || body.role || 'student').toUpperCase();
+        const loginSessionId = String(body.loginSessionId || '').trim();
+
+        if (env.DB) {
+          try {
+            const userRow = await env.DB.prepare('SELECT name, reg_number, department FROM users WHERE id = ? OR LOWER(email) = ? LIMIT 1')
+              .bind(authCtx.uid, email)
+              .first<any>();
+            if (userRow?.name) name = String(userRow.name).trim();
+            if (userRow?.reg_number) regNumber = String(userRow.reg_number).trim();
+            if (userRow?.department) department = String(userRow.department).trim();
+          } catch {}
+        }
+
+        // Duplicate prevention: session ID and 60s sliding cooldown
+        if (env.DB) {
+          if (loginSessionId) {
+            const sessionHit = await getEmailIdempotencyD1(env.DB, `login_sess_${loginSessionId}`);
+            if (sessionHit?.sent) {
+              return jsonResponse(request, { success: true, duplicatePrevented: true, message: 'Duplicate login alert prevented.' });
+            }
+          }
+          const recentHit = await getEmailIdempotencyD1(env.DB, `login_recent_${email}`);
+          if (recentHit?.sent && recentHit.sentAt && (Date.now() - new Date(recentHit.sentAt).getTime() < 60000)) {
+            return jsonResponse(request, { success: true, duplicatePrevented: true, message: 'Recent login alert already sent within 60s.' });
+          }
         }
 
         const notifId = 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
         const loginTime = new Date().toUTCString();
-        const device = body.deviceInfo || 'Standard Web Browser';
+        const device = String(body.deviceInfo || request.headers.get('User-Agent') || 'Standard Web Browser').slice(0, 240);
+        const appUrl = escapeHtml(env.APP_URL || 'https://sth.tonygists.name.ng');
+
+        const loginHtml = `
+          <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
+            <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #3b82f6;">
+              <h1 style="margin: 0; font-size: 20px;">Tonygists Forms • Sign-In Confirmation</h1>
+              <p style="margin: 6px 0 0; font-size: 13px; color: #94a3b8;">Tony Gists SmartTest Hub Security Checkpoint</p>
+            </div>
+            <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
+              <p>Hello <strong>${escapeHtml(name)}</strong>,</p>
+              <p>Your <strong>Tonygists Forms</strong> account (<strong>${escapeHtml(email)}</strong>) was successfully signed in.</p>
+              <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-left: 4px solid #10b981; border-radius: 8px; padding: 16px; margin: 18px 0;">
+                <p style="margin: 4px 0;"><strong>Account Holder:</strong> ${escapeHtml(name)}</p>
+                <p style="margin: 4px 0;"><strong>Account Role:</strong> ${escapeHtml(role)}</p>
+                <p style="margin: 4px 0;"><strong>Reg Number:</strong> <code>${escapeHtml(regNumber)}</code></p>
+                <p style="margin: 4px 0;"><strong>Department:</strong> ${escapeHtml(department)}</p>
+                <p style="margin: 4px 0;"><strong>Date & Time:</strong> ${escapeHtml(loginTime)}</p>
+                <p style="margin: 4px 0;"><strong>Device / Client:</strong> ${escapeHtml(device)}</p>
+                <p style="margin: 4px 0; color: #059669;"><strong>Status:</strong> ✓ AUTHORIZED & VERIFIED</p>
+              </div>
+              <p style="font-size: 12px; color: #64748b;">If you did not authorize this sign-in, please contact <a href="mailto:tonygists@gmail.com">tonygists@gmail.com</a> immediately.</p>
+            </div>
+            <div style="background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 14px 24px; text-align: center; font-size: 12px; color: #64748b;">
+              Tonygists Forms • <a href="${appUrl}" style="color: #2563eb;">${appUrl}</a> • Support: <a href="mailto:tonygists@gmail.com">tonygists@gmail.com</a>
+            </div>
+          </div>
+        `;
+        const loginText = `Tonygists Forms Sign-In Confirmation\nHello ${name},\n\nYour account (${email}) was accessed on ${loginTime}.\nDevice: ${device}\nRole: ${role}\nIf this was not you, contact tonygists@gmail.com immediately.`;
 
         const smtpCfg = await getEffectiveSmtpConfig();
+        const isMailerConfigured = Boolean((smtpCfg.user && smtpCfg.user.includes('@') && smtpCfg.pass) || (smtpCfg.resendApiKey && smtpCfg.user));
         let smtpSent = false;
         let smtpError = '';
-        if (smtpCfg.user && smtpCfg.pass) {
-          const sendRes = await sendEmailViaWorkerSmtp(smtpCfg, {
-            from: smtpCfg.from || `Tony Gists SmartTest Hub <${smtpCfg.user}>`,
+        let messageId = '';
+
+        if (isMailerConfigured) {
+          const sendRes = await dispatchEmailWithFallback(smtpCfg, {
+            from: smtpCfg.from || `Tonygists Forms <${smtpCfg.user}>`,
             to: email,
-            subject: 'New Login Alert - Tony Gists SmartTest Hub',
-            text: `Hello ${name},\n\nWe detected a successful login to your account associated with ${email} at ${loginTime}.\nDevice: ${device}\nRole: ${role}`,
-            html: `
-              <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
-                <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff;">
-                  <h1 style="margin: 0; font-size: 20px;">Tony Gists SmartTest Hub</h1>
-                  <p style="margin: 4px 0 0; font-size: 13px; color: #94a3b8;">Security Control Tower</p>
-                </div>
-                <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
-                  <p>Hello <strong>${name}</strong>,</p>
-                  <p>We detected a successful login to your account associated with <strong>${email}</strong>.</p>
-                  <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; padding: 14px; margin: 16px 0;">
-                    <p style="margin: 4px 0;"><strong>Time:</strong> ${loginTime}</p>
-                    <p style="margin: 4px 0;"><strong>Device / Client:</strong> ${device}</p>
-                    <p style="margin: 4px 0;"><strong>Role:</strong> ${role}</p>
-                    <p style="margin: 4px 0; color: #10b981;"><strong>Status:</strong> ✓ AUTHORIZED & VERIFIED</p>
-                  </div>
-                  <p style="font-size: 11px; color: #64748b;">If you suspect this login was unauthorized, notify <a href="mailto:tonygists@gmail.com">tonygists@gmail.com</a> immediately.</p>
-                </div>
-              </div>
-            `
+            subject: '🔐 New Sign-In Confirmation | Tonygists Forms',
+            text: loginText,
+            html: loginHtml
           });
           smtpSent = sendRes.success;
-          if (!sendRes.success) smtpError = sendRes.error || '';
+          messageId = sendRes.messageId || '';
+          if (!sendRes.success) smtpError = sendRes.error || 'DELIVERY FAILED';
+        } else {
+          smtpError = 'SENDER NOT CONFIGURED: SMTP credentials are not configured.';
+        }
+
+        if (env.DB) {
+          await recordEmailLogD1(env.DB, {
+            recipient: email,
+            subject: '🔐 New Sign-In Confirmation | Tonygists Forms',
+            category: 'login_alert',
+            status: smtpSent ? 'Sent to SMTP' : 'Failed',
+            messageId: messageId || undefined,
+            error: smtpError || undefined,
+            payload: { html: loginHtml, text: loginText }
+          });
+          if (smtpSent) {
+            const nowIso = new Date().toISOString();
+            if (loginSessionId) {
+              await markEmailIdempotencyD1(env.DB, `login_sess_${loginSessionId}`, {
+                sent: true,
+                messageId,
+                sentAt: nowIso,
+                recipient: email,
+                category: 'login_alert'
+              });
+            }
+            await markEmailIdempotencyD1(env.DB, `login_recent_${email}`, {
+              sent: true,
+              messageId,
+              sentAt: nowIso,
+              recipient: email,
+              category: 'login_alert'
+            });
+          }
         }
 
         await upsertDocD1(env.DB, `notifications/${notifId}`, {
           id: notifId,
-          title: 'New Login Alert',
-          message: `Login from ${device} at ${loginTime}.`,
+          title: 'Sign-In Confirmation',
+          message: `Account accessed from ${device} at ${loginTime}.`,
           type: 'info',
           category: 'auth',
           sender: 'system',
           target: email,
+          recipientEmail: email,
           createdAt: new Date().toISOString()
         }, false).catch(() => {});
 
         return jsonResponse(request, {
           success: true,
-          message: smtpSent ? 'Login alert email dispatched.' : 'Login alert saved.',
+          message: smtpSent ? 'Sign-in alert email dispatched.' : `Login alert logged (${smtpError}).`,
           smtpSent,
+          messageId: messageId || undefined,
           error: smtpError || undefined
         });
       }
@@ -1602,23 +2459,46 @@ export default {
           category: 'inquiry',
           sender: email,
           target: 'tonygists@gmail.com',
+          recipientEmail: 'tonygists@gmail.com',
           createdAt: new Date().toISOString()
         }, false).catch(() => {});
 
-        // Also attempt direct email to super admin if SMTP is configured
         const smtpCfg = await getEffectiveSmtpConfig();
-        if (smtpCfg.user && smtpCfg.pass) {
-          await sendEmailViaWorkerSmtp(smtpCfg, {
-            from: smtpCfg.from || `Tony Gists SmartTest Hub <${smtpCfg.user}>`,
+        let smtpSent = false;
+        let smtpError = '';
+        let messageId = '';
+        const inquiryHtml = `<p><strong>Customer:</strong> ${escapeHtml(name)} &lt;${escapeHtml(email)}&gt;</p><p><strong>Message:</strong></p><p>${escapeHtml(message)}</p>`;
+        const inquiryText = `Customer Name: ${name}\nEmail: ${email}\nMessage:\n${message}`;
+        if ((smtpCfg.user && smtpCfg.user.includes('@') && smtpCfg.pass) || (smtpCfg.resendApiKey && smtpCfg.user)) {
+          const sendRes = await dispatchEmailWithFallback(smtpCfg, {
+            from: smtpCfg.from || `Tonygists Forms <${smtpCfg.user}>`,
             to: 'tonygists@gmail.com',
             subject: `New Live Chat Inquiry - ${name} (${email})`,
-            text: `Customer Name: ${name}\nEmail: ${email}\nMessage:\n${message}`,
-            html: `<p><strong>Customer:</strong> ${name} &lt;${email}&gt;</p><p><strong>Message:</strong></p><p>${message}</p>`
-          }).catch(() => {});
+            text: inquiryText,
+            html: inquiryHtml
+          });
+          smtpSent = sendRes.success;
+          messageId = sendRes.messageId || '';
+          smtpError = sendRes.error || '';
+        } else {
+          smtpError = 'SMTP credentials not configured.';
+        }
+
+        if (env.DB) {
+          await recordEmailLogD1(env.DB, {
+            recipient: 'tonygists@gmail.com',
+            subject: `New Live Chat Inquiry - ${name} (${email})`,
+            category: 'inquiry',
+            status: smtpSent ? 'Sent to SMTP' : 'Failed',
+            messageId: messageId || undefined,
+            error: smtpError || undefined,
+            payload: { html: inquiryHtml, text: inquiryText }
+          });
         }
 
         return jsonResponse(request, {
           status: 'success',
+          smtpSent,
           message: 'Your inquiry has been logged and sent to tonygists@gmail.com.'
         });
       }

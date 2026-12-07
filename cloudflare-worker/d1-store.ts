@@ -79,7 +79,24 @@ export async function ensureSupportTables(db: D1Database): Promise<void> {
           updated_at TEXT NOT NULL,
           metadata_json TEXT
         )
-      `)
+      `),
+      db.prepare(`
+        CREATE TABLE IF NOT EXISTS email_delivery_logs (
+          id TEXT PRIMARY KEY,
+          message_id TEXT DEFAULT '',
+          recipient TEXT NOT NULL,
+          subject TEXT NOT NULL,
+          category TEXT NOT NULL,
+          status TEXT NOT NULL,
+          error TEXT DEFAULT '',
+          retry_count INTEGER DEFAULT 0,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          payload_json TEXT DEFAULT '{}'
+        )
+      `),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_email_logs_status ON email_delivery_logs(status)`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_email_logs_created ON email_delivery_logs(created_at)`)
     ];
 
     if (typeof db.batch === 'function') {
@@ -678,6 +695,7 @@ const SINGLE_TABLE_DDL: Record<string, string> = {
   account_deletions: `CREATE TABLE IF NOT EXISTS account_deletions (id TEXT PRIMARY KEY, email TEXT NOT NULL DEFAULT '', role TEXT DEFAULT '', deleted_by TEXT DEFAULT '', deleted_at TEXT NOT NULL, reason TEXT DEFAULT 'admin_deleted', metadata_json TEXT)`,
   fee_transactions: `CREATE TABLE IF NOT EXISTS fee_transactions (id TEXT PRIMARY KEY, reference TEXT UNIQUE NOT NULL, receipt_number TEXT DEFAULT '', student_id TEXT DEFAULT '', student_email TEXT NOT NULL DEFAULT '', student_name TEXT DEFAULT '', school_id TEXT DEFAULT '', school_name TEXT DEFAULT '', academic_session TEXT DEFAULT '', term TEXT DEFAULT '', amount REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'NGN', status TEXT NOT NULL DEFAULT 'PAID', payment_method TEXT DEFAULT '', paid_at TEXT NOT NULL, r2_object_key TEXT DEFAULT '', items_json TEXT DEFAULT '[]', metadata_json TEXT)`,
   fee_structures: `CREATE TABLE IF NOT EXISTS fee_structures (id TEXT PRIMARY KEY, school_id TEXT DEFAULT '', school_name TEXT DEFAULT '', class_level TEXT DEFAULT '', academic_session TEXT DEFAULT '', term TEXT DEFAULT '', total_amount REAL NOT NULL DEFAULT 0, currency TEXT NOT NULL DEFAULT 'NGN', items_json TEXT DEFAULT '[]', active INTEGER NOT NULL DEFAULT 1, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, metadata_json TEXT)`,
+  email_delivery_logs: `CREATE TABLE IF NOT EXISTS email_delivery_logs (id TEXT PRIMARY KEY, message_id TEXT DEFAULT '', recipient TEXT NOT NULL, subject TEXT NOT NULL, category TEXT NOT NULL, status TEXT NOT NULL, error TEXT DEFAULT '', retry_count INTEGER DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, payload_json TEXT DEFAULT '{}')`,
   generic_documents: `CREATE TABLE IF NOT EXISTS generic_documents (path TEXT PRIMARY KEY, collection_name TEXT NOT NULL, doc_id TEXT NOT NULL, data_json TEXT NOT NULL, updated_at TEXT NOT NULL)`
 };
 
@@ -3280,6 +3298,271 @@ export async function getLastRecoveryReportD1(db: D1Database): Promise<Record<st
     return null;
   }
 }
+
+export interface EmailDeliveryRecord {
+  id: string;
+  messageId?: string;
+  recipient: string;
+  subject: string;
+  category: string;
+  status: 'Sent to SMTP' | 'Failed' | 'Pending' | 'Retry Scheduled';
+  error?: string;
+  retryCount?: number;
+  createdAt: string;
+  updatedAt: string;
+  payloadJson?: string;
+}
+
+export async function recordEmailLogD1(
+  db: D1Database,
+  entry: {
+    recipient: string;
+    subject: string;
+    category: string;
+    status: 'Sent to SMTP' | 'Failed' | 'Pending' | 'Retry Scheduled';
+    messageId?: string;
+    error?: string;
+    payload?: any;
+  }
+): Promise<string> {
+  await ensureSupportTables(db);
+  const id = 'eml_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
+  const now = new Date().toISOString();
+  const payloadJson = entry.payload ? JSON.stringify(entry.payload) : '{}';
+
+  try {
+    await db
+      .prepare(
+        `INSERT INTO email_delivery_logs (id, message_id, recipient, subject, category, status, error, retry_count, created_at, updated_at, payload_json)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?)`
+      )
+      .bind(
+        id,
+        entry.messageId || '',
+        entry.recipient.toLowerCase().trim(),
+        entry.subject,
+        entry.category || 'general',
+        entry.status,
+        entry.error || '',
+        now,
+        now,
+        payloadJson
+      )
+      .run();
+  } catch (err) {
+    console.warn('[D1 EMAIL LOG INSERT WARNING]', err);
+  }
+  return id;
+}
+
+export async function getEmailLogsD1(
+  db: D1Database,
+  options: { limit?: number; offset?: number; status?: string; search?: string } = {}
+): Promise<{
+  logs: EmailDeliveryRecord[];
+  stats: { delivered: number; failed: number; pending: number; total: number };
+}> {
+  await ensureSupportTables(db);
+  const limit = Math.min(100, Math.max(1, options.limit || 50));
+  const offset = Math.max(0, options.offset || 0);
+
+  let delivered = 0;
+  let failed = 0;
+  let pending = 0;
+  let total = 0;
+
+  try {
+    const statsRes = await db
+      .prepare(
+        `SELECT
+          COUNT(*) AS total,
+          SUM(CASE WHEN status = 'Sent to SMTP' THEN 1 ELSE 0 END) AS delivered,
+          SUM(CASE WHEN status = 'Failed' THEN 1 ELSE 0 END) AS failed,
+          SUM(CASE WHEN status = 'Pending' OR status = 'Retry Scheduled' THEN 1 ELSE 0 END) AS pending
+         FROM email_delivery_logs`
+      )
+      .first<any>();
+    if (statsRes) {
+      total = Number(statsRes.total || 0);
+      delivered = Number(statsRes.delivered || 0);
+      failed = Number(statsRes.failed || 0);
+      pending = Number(statsRes.pending || 0);
+    }
+  } catch {}
+
+  const conds: string[] = [];
+  const params: any[] = [];
+
+  if (options.status && options.status !== 'all') {
+    conds.push('status = ?');
+    params.push(options.status);
+  }
+  if (options.search && options.search.trim()) {
+    const q = `%${options.search.trim().toLowerCase()}%`;
+    conds.push('(LOWER(recipient) LIKE ? OR LOWER(subject) LIKE ? OR LOWER(category) LIKE ?)');
+    params.push(q, q, q);
+  }
+
+  const whereClause = conds.length > 0 ? `WHERE ${conds.join(' AND ')}` : '';
+  const query = `SELECT id, message_id, recipient, subject, category, status, error, retry_count, created_at, updated_at, payload_json
+                 FROM email_delivery_logs ${whereClause}
+                 ORDER BY created_at DESC LIMIT ? OFFSET ?`;
+  params.push(limit, offset);
+
+  const logs: EmailDeliveryRecord[] = [];
+  try {
+    const res = await db.prepare(query).bind(...params).all<any>();
+    for (const r of res.results || []) {
+      logs.push({
+        id: r.id,
+        messageId: r.message_id || '',
+        recipient: r.recipient,
+        subject: r.subject,
+        category: r.category,
+        status: r.status,
+        error: r.error || '',
+        retryCount: Number(r.retry_count || 0),
+        createdAt: r.created_at,
+        updatedAt: r.updated_at,
+        payloadJson: r.payload_json
+      });
+    }
+  } catch (err) {
+    console.warn('[D1 EMAIL LOG QUERY WARNING]', err);
+  }
+
+  return {
+    logs,
+    stats: { delivered, failed, pending, total }
+  };
+}
+
+export async function getEmailLogByIdD1(db: D1Database, id: string): Promise<EmailDeliveryRecord | null> {
+  await ensureSupportTables(db);
+  try {
+    const r = await db.prepare(`SELECT * FROM email_delivery_logs WHERE id = ? LIMIT 1`).bind(id).first<any>();
+    if (!r) return null;
+    return {
+      id: r.id,
+      messageId: r.message_id || '',
+      recipient: r.recipient,
+      subject: r.subject,
+      category: r.category,
+      status: r.status,
+      error: r.error || '',
+      retryCount: Number(r.retry_count || 0),
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+      payloadJson: r.payload_json
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function updateEmailLogStatusD1(
+  db: D1Database,
+  id: string,
+  status: 'Sent to SMTP' | 'Failed' | 'Pending' | 'Retry Scheduled',
+  messageId?: string,
+  error?: string
+): Promise<void> {
+  await ensureSupportTables(db);
+  const now = new Date().toISOString();
+  try {
+    await db
+      .prepare(
+        `UPDATE email_delivery_logs
+         SET status = ?, message_id = COALESCE(?, message_id), error = ?, retry_count = retry_count + 1, updated_at = ?
+         WHERE id = ?`
+      )
+      .bind(status, messageId || null, error || '', now, id)
+      .run();
+  } catch (err) {
+    console.warn('[D1 EMAIL LOG UPDATE WARNING]', err);
+  }
+}
+
+export async function saveSmtpTelemetryD1(
+  db: D1Database,
+  telemetry: {
+    lastSuccessfulTest?: { timestamp: string; recipient: string; messageId?: string } | null;
+    lastFailedAttempt?: { timestamp: string; recipient: string; error: string } | null;
+    lastProbeStatus?: string;
+  }
+): Promise<void> {
+  await ensureSupportTables(db);
+  const now = new Date().toISOString();
+  try {
+    const existingRow = await db.prepare("SELECT data_json FROM generic_documents WHERE path = '_system/smtp_telemetry' LIMIT 1").first<any>();
+    const existing = existingRow?.data_json ? safeJsonParse(existingRow.data_json, {}) : {};
+    const merged = { ...existing, ...telemetry, updatedAt: now };
+    await db
+      .prepare(
+        `INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at)
+         VALUES ('_system/smtp_telemetry', '_system', 'smtp_telemetry', ?, ?)`
+      )
+      .bind(JSON.stringify(merged), now)
+      .run();
+  } catch {}
+}
+
+export async function getSmtpTelemetryD1(db: D1Database): Promise<{
+  lastSuccessfulTest: { timestamp: string; recipient: string; messageId?: string } | null;
+  lastFailedAttempt: { timestamp: string; recipient: string; error: string } | null;
+}> {
+  await ensureSupportTables(db);
+  try {
+    const row = await db.prepare("SELECT data_json FROM generic_documents WHERE path = '_system/smtp_telemetry' LIMIT 1").first<any>();
+    if (row?.data_json) {
+      const parsed = safeJsonParse(row.data_json, {});
+      return {
+        lastSuccessfulTest: parsed.lastSuccessfulTest || null,
+        lastFailedAttempt: parsed.lastFailedAttempt || null
+      };
+    }
+  } catch {}
+  return { lastSuccessfulTest: null, lastFailedAttempt: null };
+}
+
+export async function getEmailIdempotencyD1(
+  db: D1Database,
+  key: string
+): Promise<{ sent: boolean; messageId?: string; sentAt?: string; recipient?: string } | null> {
+  if (!key) return null;
+  await ensureSupportTables(db);
+  try {
+    const cleanKey = `_email_idempotency/${key.replace(/[^a-zA-Z0-9_.:@-]/g, '_')}`;
+    const row = await db.prepare('SELECT data_json FROM generic_documents WHERE path = ? LIMIT 1').bind(cleanKey).first<any>();
+    if (row?.data_json) {
+      return safeJsonParse(row.data_json, null);
+    }
+  } catch {}
+  return null;
+}
+
+export async function markEmailIdempotencyD1(
+  db: D1Database,
+  key: string,
+  value: { sent: boolean; messageId?: string; sentAt: string; recipient: string; category?: string }
+): Promise<void> {
+  if (!key) return;
+  await ensureSupportTables(db);
+  try {
+    const cleanId = key.replace(/[^a-zA-Z0-9_.:@-]/g, '_');
+    const cleanPath = `_email_idempotency/${cleanId}`;
+    await db
+      .prepare(
+        `INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at)
+         VALUES (?, '_email_idempotency', ?, ?, ?)`
+      )
+      .bind(cleanPath, cleanId, JSON.stringify(value), value.sentAt)
+      .run();
+  } catch (err) {
+    console.warn('[D1 IDEMPOTENCY SAVE WARNING]', err);
+  }
+}
+
 
 
 

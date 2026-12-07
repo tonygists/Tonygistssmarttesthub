@@ -11,6 +11,9 @@ export const auth = getAuth(app);
 
 setAuthTokenProvider(async () => {
   try {
+    if (typeof (auth as any).authStateReady === 'function') {
+      await (auth as any).authStateReady().catch(() => {});
+    }
     if (auth.currentUser) {
       return await auth.currentUser.getIdToken();
     }

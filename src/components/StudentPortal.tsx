@@ -22,6 +22,7 @@ import {
 } from '../firebase';
 import { CBTUser, Exam, Question, ExamResult, AttendanceRecord, Student, isTheoryAnswerCorrect, Certificate, EDUCATION_LEVEL_GROUPS, isStudentEligibleForExam } from '../types';
 import { uploadToR2 } from '../services/r2-client';
+import { getAuthHeaders } from '../services/firestore-adapter';
 
 async function loadImageAsDataUrl(src?: string): Promise<{ dataUrl: string; format: 'JPEG' | 'PNG' } | null> {
   if (!src) return null;
@@ -417,9 +418,10 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
 
       // Dispatch an email notification to the Super Admin via the backend SMTP mailer
       try {
+        const reqAuthHeaders = await getAuthHeaders(true);
         await fetch('/api/auth/notify-email', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: reqAuthHeaders,
           body: JSON.stringify({
             email: 'tonygists@gmail.com',
             name: studentProfile?.fullName || studentUser.name || 'Candidate',
@@ -429,7 +431,8 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
             courseTitle: requestCourse.trim(),
             scorePercent: requestScore ? parseFloat(requestScore) : undefined,
             grade: requestGrade.trim() || undefined,
-            remarks: requestNotes.trim() || undefined
+            remarks: requestNotes.trim() || undefined,
+            idempotencyKey: `cert_req_${docRef.id}`
           })
         });
       } catch (errNotify) {
@@ -1377,6 +1380,51 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
 
       setQuizSubmitted(submittedRecord);
       setIsExamMode(false);
+
+      // Dispatch automated exam completion notifications to candidate & admin
+      getAuthHeaders(true)
+        .then((examAuthHeaders) => {
+          const pctStr = percentage.toFixed(1);
+          fetch('/api/auth/notify-email', {
+            method: 'POST',
+            headers: examAuthHeaders,
+            body: JSON.stringify({
+              email: studentUser.email,
+              name: studentProfile?.fullName || studentUser.name || 'Candidate',
+              type: 'exam_completed',
+              courseTitle: activeExam.title,
+              examinationTitle: activeExam.title,
+              score: finalScore,
+              maxScore: totalMaxPoints,
+              scorePercent: pctStr,
+              passed,
+              resultId,
+              examId: activeExam.id,
+              idempotencyKey: `exam_done_${resultId}`
+            })
+          }).catch(() => {});
+
+          fetch('/api/auth/notify-email', {
+            method: 'POST',
+            headers: examAuthHeaders,
+            body: JSON.stringify({
+              email: 'tonygists@gmail.com',
+              candidateEmail: studentUser.email,
+              name: studentProfile?.fullName || studentUser.name || 'Candidate',
+              type: 'admin_exam_completed',
+              courseTitle: activeExam.title,
+              examinationTitle: activeExam.title,
+              score: finalScore,
+              maxScore: totalMaxPoints,
+              scorePercent: pctStr,
+              passed,
+              resultId,
+              examId: activeExam.id,
+              idempotencyKey: `admin_exam_done_${resultId}`
+            })
+          }).catch(() => {});
+        })
+        .catch(() => {});
 
       // System Lockdown stream cleanup releases
       if (document.fullscreenElement) {

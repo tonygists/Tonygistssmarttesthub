@@ -331,11 +331,9 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
           const userEmailRes = notifyResults[0].status === 'fulfilled' ? notifyResults[0].value : null;
           const adminEmailRes = notifyResults[1].status === 'fulfilled' ? notifyResults[1].value : null;
 
-          if (userEmailRes?.isMock || adminEmailRes?.isMock) {
-            emailStatusWarning = "\n\n⚠️ Note: SMTP mail credentials are not configured in environment variables, so emails are simulated in the server console (Mock Demo Mode).";
-          } else if (userEmailRes?.status === 'warning' || adminEmailRes?.status === 'warning') {
-            const errDetails = userEmailRes?.error || adminEmailRes?.error || "Mail transmission error";
-            emailStatusWarning = `\n\n⚠️ Mail Server Warning: Delivery failed (${errDetails}). Please ask the administrator to verify their SMTP host, credentials, or Google App Passwords configurations in AI Studio secrets.`;
+          if (userEmailRes?.status === 'warning' || adminEmailRes?.status === 'warning' || userEmailRes?.status === 'error' || adminEmailRes?.status === 'error') {
+            const errDetails = userEmailRes?.error || adminEmailRes?.error || "SMTP delivery failed";
+            emailStatusWarning = `\n\n⚠️ Email Delivery Warning: (${errDetails}). Please ask the administrator to verify the Gmail SMTP sender settings.`;
           }
         } catch (errNotify) {
           console.error("Failed to complete email notify request handshakes:", errNotify);

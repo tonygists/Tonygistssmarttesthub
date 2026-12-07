@@ -15,6 +15,7 @@ import { ClassroomJoinScreen } from './components/classroom/ClassroomJoinScreen'
 import { RefreshCw } from 'lucide-react';
 import { parseRoute, navigateTo } from './utils/router';
 import { getCanonicalUser, canAccessStaff } from './utils/staffUtils';
+import { getAuthHeaders } from './services/firestore-adapter';
 import { ErrorBoundary } from './components/ErrorBoundary';
 
 export default function App() {
@@ -365,6 +366,77 @@ export default function App() {
     localStorage.setItem('cbt_user', JSON.stringify(userData));
     setCurrentUser(userData);
 
+    const isSignup = userData.joinedAt ? (new Date().getTime() - new Date(userData.joinedAt).getTime() < 30000) : false;
+
+    if (isSignup) {
+      // Dispatch Welcome / Signup Email
+      getAuthHeaders(true)
+        .then((headers) =>
+          fetch('/api/auth/notify-email', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({
+              email: userData.email,
+              name: userData.name,
+              type: 'signup',
+              regNumber: userData.regNumber || 'N/A',
+              role: userData.role,
+              department: userData.department || '',
+              idempotencyKey: `signup_${userData.uid}`
+            })
+          })
+        )
+        .catch((e) => console.error("Error triggering AuthSuccess signup notification email:", e));
+
+      addDoc(collection(db, 'notifications'), {
+        title: "🎉 Welcome to Tony Gists SmartTest Hub!",
+        message: `Welcome ${userData.name}! Your academic profile has been successfully compiled and registered. Your assigned Reg Number is ${userData.regNumber || 'Pending'}.`,
+        recipientId: userData.uid,
+        recipientName: userData.name,
+        recipientEmail: userData.email,
+        senderId: 'system-gatekeeper',
+        senderEmail: 'tonygists@gmail.com',
+        createdAt: new Date().toISOString(),
+        readBy: []
+      }).catch((e) => console.error("Error creating in-app custom event notification:", e));
+    } else {
+      // Verified Successful User Login: Check session-level deduplication to prevent duplicate alerts
+      const sessionDedupKey = `sth_login_alert_${userData.uid}`;
+      const existingSessionAlert = sessionStorage.getItem(sessionDedupKey);
+
+      if (!existingSessionAlert) {
+        const loginSessionId = `login_${userData.uid}_${Date.now()}`;
+        sessionStorage.setItem(sessionDedupKey, loginSessionId);
+
+        getAuthHeaders(true)
+          .then((headers) =>
+            fetch('/api/auth/login-alert', {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                email: userData.email,
+                name: userData.name,
+                role: userData.role,
+                loginTime: new Date().toISOString(),
+                loginSessionId,
+                deviceInfo: `${navigator.userAgent || 'Web Browser'}`,
+                regNumber: userData.regNumber || 'N/A',
+                department: userData.department || 'N/A'
+              })
+            })
+          )
+          .then(async (res) => {
+            const data = await res.json().catch(() => ({}));
+            if (data.duplicatePrevented) {
+              console.info('[AUTH LOGIN ALERT] Duplicate alert prevented by backend cache.');
+            } else if (data.success) {
+              console.log('[AUTH LOGIN ALERT] New login alert dispatched via SMTP:', data.message);
+            }
+          })
+          .catch((e) => console.error("Error triggering login-alert email:", e));
+      }
+    }
+
     // Check if there is a pending classroom or other redirect saved before auth
     const authRedirect = localStorage.getItem('tg_auth_redirect');
     if (authRedirect) {
@@ -384,67 +456,6 @@ export default function App() {
       navigateTo('/staff/dashboard');
     } else if (userData.role === 'student' && route.portal !== 'student') {
       navigateTo('/student/dashboard');
-    }
-
-    const isSignup = userData.joinedAt ? (new Date().getTime() - new Date(userData.joinedAt).getTime() < 30000) : false;
-    
-    if (isSignup) {
-      // Dispatch Welcome / Signup Email
-      fetch('/api/auth/notify-email', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          email: userData.email,
-          name: userData.name,
-          type: 'signup',
-          regNumber: userData.regNumber || 'N/A',
-          role: userData.role,
-          department: userData.department || ''
-        })
-      }).catch((e) => console.error("Error triggering AuthSuccess signup notification email:", e));
-
-      addDoc(collection(db, 'notifications'), {
-        title: "🎉 Welcome to Tony Gists SmartTest Hub!",
-        message: `Welcome ${userData.name}! Your academic profile has been successfully compiled and registered. Your assigned Reg Number is ${userData.regNumber || 'Pending'}.`,
-        recipientId: userData.uid,
-        recipientName: userData.name,
-        recipientEmail: userData.email,
-        senderId: 'system-gatekeeper',
-        senderEmail: 'system-gatekeeper@tonygists.com',
-        createdAt: new Date().toISOString(),
-        readBy: []
-      }).catch((e) => console.error("Error creating in-app custom event notification:", e));
-    } else {
-      // Verified Successful User Login: Check session-level deduplication to prevent duplicate alerts
-      const sessionDedupKey = `sth_login_alert_${userData.uid}`;
-      const existingSessionAlert = sessionStorage.getItem(sessionDedupKey);
-
-      if (!existingSessionAlert) {
-        const loginSessionId = `login_${userData.uid}_${Date.now()}`;
-        sessionStorage.setItem(sessionDedupKey, loginSessionId);
-
-        fetch('/api/auth/login-alert', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: userData.email,
-            name: userData.name,
-            role: userData.role,
-            loginTime: new Date().toISOString(),
-            loginSessionId,
-            deviceInfo: `${navigator.userAgent || 'Web Browser'}`,
-            regNumber: userData.regNumber || 'N/A',
-            department: userData.department || 'N/A'
-          })
-        }).then(async (res) => {
-          const data = await res.json().catch(() => ({}));
-          if (data.duplicatePrevented) {
-            console.info('[AUTH LOGIN ALERT] Duplicate alert prevented by backend cache.');
-          } else if (data.success) {
-            console.log('[AUTH LOGIN ALERT] New login alert dispatched via SMTP:', data.message);
-          }
-        }).catch((e) => console.error("Error triggering login-alert email:", e));
-      }
     }
   };
 

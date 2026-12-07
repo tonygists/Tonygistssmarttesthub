@@ -16,28 +16,8 @@ import {
   Check
 } from 'lucide-react';
 
-import { auth } from '../../firebase';
-
-async function getAdminAuthHeaders(includeJson = false): Promise<Record<string, string>> {
-  const headers: Record<string, string> = {};
-  if (includeJson) headers['Content-Type'] = 'application/json';
-  try {
-    if (auth.currentUser) {
-      const token = await auth.currentUser.getIdToken();
-      if (token) {
-        headers['Authorization'] = `Bearer ${token}`;
-        return headers;
-      }
-    }
-    if (typeof window !== 'undefined') {
-      const pinToken = localStorage.getItem('cbt_pin_session_token');
-      if (pinToken) headers['Authorization'] = `Bearer ${pinToken}`;
-    }
-  } catch {
-    // Best-effort auth header
-  }
-  return headers;
-}
+import { getAuthHeaders as getAdminAuthHeaders } from '../../services/firestore-adapter';
+import { clearApiCache } from '../../utils/apiCache';
 
 async function safeParseJson(res: Response): Promise<{ ok: boolean; status: number; data: any; rawText: string }> {
   const rawText = await res.text().catch(() => '');
@@ -86,7 +66,7 @@ export const CloudflareSecretsManager: React.FC = () => {
     SMTP_PORT: '587',
     SMTP_USER: '',
     SMTP_PASS: '',
-    SMTP_FROM: 'Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>'
+    SMTP_FROM: ''
   });
 
   const [maskedStatus, setMaskedStatus] = useState<Record<string, { isSet: boolean; masked: string; raw: string }>>({});
@@ -119,9 +99,11 @@ export const CloudflareSecretsManager: React.FC = () => {
           CLOUDFLARE_WORKER_URL: data.credentials.CLOUDFLARE_WORKER_URL?.raw || prev.CLOUDFLARE_WORKER_URL,
           SMTP_HOST: data.credentials.SMTP_HOST?.raw || prev.SMTP_HOST,
           SMTP_PORT: data.credentials.SMTP_PORT?.raw || prev.SMTP_PORT,
-          SMTP_USER: data.credentials.SMTP_USER?.raw || prev.SMTP_USER,
+          SMTP_USER: data.credentials.SMTP_USER?.raw ?? prev.SMTP_USER,
           SMTP_PASS: data.credentials.SMTP_PASS?.raw || prev.SMTP_PASS,
-          SMTP_FROM: data.credentials.SMTP_FROM?.raw || prev.SMTP_FROM,
+          SMTP_FROM: (data.credentials.SMTP_FROM?.raw || '').toLowerCase().includes('system-gatekeeper@tonygists.com')
+            ? ''
+            : (data.credentials.SMTP_FROM?.raw ?? ''),
         }));
       }
     } catch (err: any) {
@@ -156,9 +138,10 @@ export const CloudflareSecretsManager: React.FC = () => {
       });
       const { ok, status, data } = await safeParseJson(res);
       if (ok && data?.success) {
+        clearApiCache('/api/admin/smtp-status');
         setSaveMessage({
           type: 'success',
-          text: data.message || 'Credentials successfully saved and activated in runtime memory!'
+          text: data.message || 'Credentials successfully saved and activated!'
         });
         await fetchCredentials();
       } else {
@@ -215,7 +198,7 @@ export const CloudflareSecretsManager: React.FC = () => {
             </h3>
           </div>
           <p className="text-xs text-slate-300 mt-1 max-w-2xl leading-relaxed">
-            Enter your Cloudflare account keys, R2 tokens, and SMTP credentials below. Values are saved directly to <code>/.env</code> in your root workspace and activated in runtime memory without restarting.
+            Enter your Cloudflare account keys, R2 tokens, and SMTP credentials below. Values are securely persisted in the server/Cloudflare D1 database and activated immediately across all endpoints.
           </p>
         </div>
 
@@ -550,7 +533,7 @@ export const CloudflareSecretsManager: React.FC = () => {
               </label>
               <input
                 type="text"
-                placeholder='Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>'
+                placeholder="Tonygists Forms <tonygists2@gmail.com>"
                 value={formData.SMTP_FROM}
                 onChange={e => handleChange('SMTP_FROM', e.target.value)}
                 className="w-full px-3 py-2 text-xs font-mono rounded-xl border border-slate-200 focus:outline-none focus:ring-2 focus:ring-emerald-500/20 focus:border-emerald-500 bg-slate-50/50"
@@ -564,7 +547,7 @@ export const CloudflareSecretsManager: React.FC = () => {
           <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
             <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
             <span>
-              Credentials written to <code>/.env</code> in project root and active in server memory.
+              Credentials are persisted securely on the server / Cloudflare D1 and active immediately.
             </span>
           </div>
 
@@ -574,7 +557,7 @@ export const CloudflareSecretsManager: React.FC = () => {
             className="px-5 py-2.5 rounded-xl text-xs font-black bg-gradient-to-r from-indigo-600 to-indigo-700 hover:from-indigo-700 hover:to-indigo-800 text-white shadow-md transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
           >
             <Save className="w-4 h-4" />
-            <span>{saving ? 'Saving to .env...' : 'Save & Activate Credentials'}</span>
+            <span>{saving ? 'Saving & Activating...' : 'Save & Activate Credentials'}</span>
           </button>
         </div>
       </form>

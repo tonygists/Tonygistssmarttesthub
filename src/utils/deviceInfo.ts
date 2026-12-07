@@ -2,6 +2,7 @@
  * Utility for capturing client-side browser and device telemetry
  * for secure login alert emails.
  */
+import { getAuthHeaders } from '../services/firestore-adapter';
 
 export interface ClientDeviceInfo {
   browser: string;
@@ -118,9 +119,10 @@ export async function sendLoginAlertEmail(params: {
       timeZone: deviceInfo.timezone || undefined
     });
 
+    const authHeaders = await getAuthHeaders(true);
     const response = await fetch('/api/auth/login-alert', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: authHeaders,
       body: JSON.stringify({
         email: params.email.trim().toLowerCase(),
         name: params.name || 'User',

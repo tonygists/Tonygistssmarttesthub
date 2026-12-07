@@ -165,32 +165,32 @@ export async function getLoginAlertTemplateFromR2(): Promise<{
  * Configures the real SMTP transporter using server-side configuration
  */
 export function createSmtpTransporter() {
-  const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-  const port = parseInt(process.env.SMTP_PORT || '587', 10);
-  const user = process.env.SMTP_USER || '';
-  const rawPass = process.env.SMTP_PASSWORD || process.env.SMTP_PASS || '';
+  const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+  const port = parseInt(process.env.SMTP_PORT || '587', 10) || 587;
+  const user = (process.env.SMTP_USER || process.env.SMTP_EMAIL || '').trim();
+  const rawPass = process.env.SMTP_PASSWORD || process.env.SMTP_PASS || process.env.GMAIL_APP_PASSWORD || '';
   const pass = rawPass.trim();
 
-  if (!user || !pass) {
+  if (!user || !user.includes('@') || !pass) {
     return {
       transporter: null,
-      error: 'SMTP credentials missing (SMTP_USER / SMTP_PASSWORD not configured)'
+      error: !user || !user.includes('@')
+        ? 'SENDER NOT CONFIGURED: Sender Gmail address (SMTP_USER) is missing.'
+        : 'SENDER NOT CONFIGURED: SMTP_PASS (Google App Password) is missing.'
     };
   }
 
-  // Determine TLS mode based on port: port 465 uses direct SSL/TLS; port 587 uses STARTTLS
+  // Port 465 uses direct SSL/TLS; port 587 uses STARTTLS
   const secure = port === 465;
 
   const transporter = nodemailer.createTransport({
     host,
     port,
     secure,
+    requireTLS: !secure,
     auth: {
       user,
       pass
-    },
-    tls: {
-      rejectUnauthorized: false
     }
   });
 
@@ -214,6 +214,17 @@ export async function sendLoginAlertEmail(params: LoginAlertParams): Promise<Log
     };
   }
 
+  const dedupKey = params.loginSessionId ? `sess:${params.loginSessionId}` : `email:${normalizedEmail}`;
+  const existingDedup = recentLoginAlerts.get(dedupKey) || recentLoginAlerts.get(`email:${normalizedEmail}`);
+  if (existingDedup && Date.now() - existingDedup.timestamp < DEDUPLICATION_WINDOW_MS) {
+    return {
+      success: true,
+      duplicatePrevented: true,
+      templateSource: 'fallback-builtin',
+      message: 'Login notification already dispatched for this active sign-in session.'
+    };
+  }
+
   // 2. Retrieve template from Cloudflare R2
   const { html: rawTemplate, source: templateSource } = await getLoginAlertTemplateFromR2();
 
@@ -225,7 +236,7 @@ export async function sendLoginAlertEmail(params: LoginAlertParams): Promise<Log
   const parsedDevice = (params.browser && params.os) ? `${params.browser} on ${params.os}` : (params.deviceInfo || parseUserAgentString(params.userAgent));
   const ipDisplay = params.ip || 'Remote IP Protected';
   const roleDisplay = (params.role || 'Student / Candidate').toUpperCase();
-  const supportEmail = process.env.SMTP_USER || 'tonygists2@gmail.com';
+  const supportEmail = 'tonygists@gmail.com';
 
   const suspiciousLoginMailto = 'mailto:tonygists@gmail.com?subject=Smart%20Test%20Hub%20-%20Suspicious%20Login%20Report';
 
@@ -249,19 +260,16 @@ export async function sendLoginAlertEmail(params: LoginAlertParams): Promise<Log
     )
     .join('');
 
-  const textContent = `New Login Alert - Tony Gists SmartTest Hub\n\n` +
+  const textContent = `Sign-In Notification - Tonygists Forms (Tony Gists SmartTest Hub)\n\n` +
     `Hello ${userName},\n\n` +
-    `We detected a successful login to your account associated with ${normalizedEmail}.\n\n` +
+    `Your account (${normalizedEmail}) was signed in.\n\n` +
     `Login Event Details:\n` +
     `- Account: ${normalizedEmail}\n` +
+    `- Role: ${roleDisplay}\n` +
     `- Date & Time: ${loginTimeDisplay}\n` +
     `- Device / Browser: ${parsedDevice}\n` +
-    `- Network / IP: ${ipDisplay}\n` +
-    `- Account Role: ${roleDisplay}\n\n` +
-    `SECURITY WARNING:\n` +
-    `If you did not initiate this login, your credentials may be compromised.\n` +
-    `Please immediately secure your account, change your password, and report this activity to support at ${supportEmail}.\n\n` +
-    `Tony Gists SmartTest Hub Security Monitoring`;
+    `- Network / IP: ${ipDisplay}\n\n` +
+    `If this wasn't you, contact support immediately at ${supportEmail}.`;
 
   // 4. Configure SMTP Transporter & From Address
   const { transporter, error: transporterError } = createSmtpTransporter();
@@ -270,20 +278,20 @@ export async function sendLoginAlertEmail(params: LoginAlertParams): Promise<Log
     return {
       success: false,
       templateSource,
-      message: 'SMTP transporter configuration failed: credentials missing',
+      message: transporterError || 'SENDER NOT CONFIGURED: SMTP credentials missing.',
       error: transporterError || 'SMTP credentials missing'
     };
   }
 
-  const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-  const defaultFrom = process.env.SMTP_USER
-    ? `Tony Gists SmartTest Hub <${process.env.SMTP_USER}>`
-    : `Tony Gists SmartTest Hub <security@tonygists.com>`;
-  let finalFrom = process.env.SMTP_FROM || defaultFrom;
+  const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+  const smtpUser = (process.env.SMTP_USER || process.env.SMTP_EMAIL || '').trim();
+  const rawFrom = (process.env.SMTP_FROM || '').trim();
+  const safeFrom = rawFrom.toLowerCase().includes('system-gatekeeper@tonygists.com') ? '' : rawFrom;
+  let finalFrom = safeFrom || `Tonygists Forms <${smtpUser}>`;
 
   // Google/Gmail SMTP requires sender to match authenticated user
-  if (process.env.SMTP_USER && (process.env.SMTP_USER.toLowerCase().includes('gmail') || host.toLowerCase().includes('gmail'))) {
-    finalFrom = `Tony Gists SmartTest Hub <${process.env.SMTP_USER}>`;
+  if (smtpUser && (smtpUser.toLowerCase().includes('gmail') || host.toLowerCase().includes('gmail'))) {
+    finalFrom = `Tonygists Forms <${smtpUser}>`;
   }
 
   // 5. Send Real Email
@@ -292,10 +300,15 @@ export async function sendLoginAlertEmail(params: LoginAlertParams): Promise<Log
     const info = await transporter.sendMail({
       from: finalFrom,
       to: normalizedEmail,
-      subject: 'New Login Alert',
+      subject: 'Sign-In Confirmation | Tonygists Forms',
       html: htmlContent,
       text: textContent
     });
+
+    recentLoginAlerts.set(`email:${normalizedEmail}`, { timestamp: Date.now(), loginSessionId: params.loginSessionId });
+    if (params.loginSessionId) {
+      recentLoginAlerts.set(`sess:${params.loginSessionId}`, { timestamp: Date.now(), loginSessionId: params.loginSessionId });
+    }
 
     console.log(`[LOGIN ALERT SMTP SUCCESS] Email delivered to ${normalizedEmail}. MessageId: ${info.messageId}`);
     return {

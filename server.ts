@@ -254,52 +254,215 @@ function generateServerTranscriptPdfBuffer(params: {
   return Buffer.from(doc.output('arraybuffer'));
 }
 
-// Initialize SMTP transporter lazy-loaded
+type NodeSmtpDiagnosticCode =
+  | 'CONNECTED'
+  | 'DELIVERY_SUCCESSFUL'
+  | 'AUTHENTICATION_FAILED'
+  | 'SENDER_NOT_CONFIGURED'
+  | 'CONNECTION_FAILED'
+  | 'DELIVERY_FAILED';
+
+function getNodeSmtpConfig() {
+  const host = (process.env.SMTP_HOST || 'smtp.gmail.com').trim();
+  const port = parseInt(process.env.SMTP_PORT || '587', 10) || 587;
+  const rawFromRaw = (process.env.SMTP_FROM || '').trim();
+  const safeFromRaw = rawFromRaw.toLowerCase().includes('system-gatekeeper@tonygists.com') ? '' : rawFromRaw;
+  const fromMatch = safeFromRaw.match(/<([^>]+)>/) || (safeFromRaw.includes('@') ? [safeFromRaw, safeFromRaw] : null);
+  const extractedFrom = fromMatch ? fromMatch[1].trim() : '';
+
+  const user = (
+    process.env.SMTP_USER ||
+    process.env.SMTP_USERNAME ||
+    process.env.SMTP_EMAIL ||
+    process.env.EMAIL_USER ||
+    process.env.MAIL_USER ||
+    process.env.GMAIL_USER ||
+    process.env.SMTP_SENDER ||
+    extractedFrom ||
+    ''
+  ).trim();
+
+  const pass = (
+    process.env.SMTP_PASS ||
+    process.env.SMTP_PASSWORD ||
+    process.env.MAIL_PASS ||
+    process.env.GMAIL_APP_PASSWORD ||
+    ''
+  ).trim();
+
+  const from = safeFromRaw || (user ? `Tonygists Forms <${user}>` : '');
+  const isGmail = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
+  const finalFrom = isGmail && user ? `Tonygists Forms <${user}>` : from;
+
+  return { host, port, user, pass, from: finalFrom };
+}
+
+function classifyNodeSmtpError(err: any): { code: NodeSmtpDiagnosticCode; message: string } {
+  const rawMsg = String(err?.response || err?.message || err || 'SMTP delivery failed');
+  const lower = rawMsg.toLowerCase();
+  const responseCode = Number(err?.responseCode || 0);
+  if (
+    responseCode === 535 ||
+    responseCode === 534 ||
+    responseCode === 530 ||
+    lower.includes('invalid login') ||
+    lower.includes('username and password not accepted') ||
+    lower.includes('badcredentials') ||
+    lower.includes('5.7.8') ||
+    lower.includes('5.7.14') ||
+    lower.includes('authentication') ||
+    err?.code === 'EAUTH'
+  ) {
+    return {
+      code: 'AUTHENTICATION_FAILED',
+      message: `AUTHENTICATION FAILED: ${rawMsg}`
+    };
+  }
+  if (
+    err?.code === 'ECONNECTION' ||
+    err?.code === 'ETIMEDOUT' ||
+    err?.code === 'ESOCKET' ||
+    err?.code === 'ENOTFOUND' ||
+    lower.includes('connect') ||
+    lower.includes('timeout')
+  ) {
+    return {
+      code: 'CONNECTION_FAILED',
+      message: `CONNECTION FAILED: ${rawMsg}`
+    };
+  }
+  return {
+    code: 'DELIVERY_FAILED',
+    message: `DELIVERY FAILED: ${rawMsg}`
+  };
+}
+
+function recordNodeEmailLog(entry: {
+  recipient: string;
+  subject: string;
+  category: string;
+  status: 'Sent to SMTP' | 'Failed' | 'Pending';
+  messageId?: string;
+  error?: string;
+  payload?: any;
+}) {
+  const id = `elog_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+  const now = new Date().toISOString();
+  const docObj = {
+    id,
+    recipient: entry.recipient.toLowerCase().trim(),
+    subject: entry.subject,
+    category: entry.category,
+    status: entry.status,
+    messageId: entry.messageId || '',
+    error: entry.error || '',
+    payloadJson: entry.payload ? JSON.stringify(entry.payload) : '',
+    attempts: 1,
+    createdAt: now,
+    updatedAt: now
+  };
+  dbDocs.set(`_email_logs/${id}`, docObj);
+  saveDbToDisk();
+  return id;
+}
+
+function getNodeEmailLogs(opts?: { limit?: number; offset?: number; status?: string; search?: string }) {
+  const allLogs: any[] = [];
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('_email_logs/')) {
+      allLogs.push(v);
+    }
+  }
+  allLogs.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+
+  let delivered = 0;
+  let failed = 0;
+  let pending = 0;
+  for (const item of allLogs) {
+    if (item.status === 'Sent to SMTP') delivered++;
+    else if (item.status === 'Failed') failed++;
+    else pending++;
+  }
+
+  let filtered = allLogs;
+  if (opts?.status) {
+    filtered = filtered.filter((l) => l.status === opts.status);
+  }
+  if (opts?.search) {
+    const q = opts.search.toLowerCase();
+    filtered = filtered.filter(
+      (l) =>
+        String(l.recipient || '').toLowerCase().includes(q) ||
+        String(l.subject || '').toLowerCase().includes(q) ||
+        String(l.category || '').toLowerCase().includes(q)
+    );
+  }
+  const offset = Math.max(0, opts?.offset || 0);
+  const limit = Math.min(200, Math.max(1, opts?.limit || 50));
+  const logs = filtered.slice(offset, offset + limit).map((r) => ({
+    id: r.id,
+    recipient: r.recipient,
+    subject: r.subject,
+    category: r.category,
+    status: r.status,
+    messageId: r.messageId,
+    error: r.error,
+    attempts: r.attempts || 1,
+    createdAt: r.createdAt,
+    updatedAt: r.updatedAt
+  }));
+
+  return {
+    logs,
+    stats: {
+      delivered,
+      failed,
+      pending,
+      total: allLogs.length
+    }
+  };
+}
+
+function getNodeSmtpTelemetry(): {
+  lastSuccessfulTest: { timestamp: string; recipient: string; messageId?: string } | null;
+  lastFailedAttempt: { timestamp: string; recipient: string; error: string } | null;
+} {
+  const stored = dbDocs.get('_smtp_telemetry/state');
+  return {
+    lastSuccessfulTest: stored?.lastSuccessfulTest || null,
+    lastFailedAttempt: stored?.lastFailedAttempt || null
+  };
+}
+
+function saveNodeSmtpTelemetry(patch: {
+  lastSuccessfulTest?: { timestamp: string; recipient: string; messageId?: string };
+  lastFailedAttempt?: { timestamp: string; recipient: string; error: string };
+}) {
+  const current = getNodeSmtpTelemetry();
+  const next = { id: 'state', ...current, ...patch };
+  dbDocs.set('_smtp_telemetry/state', next);
+  saveDbToDisk();
+}
+
+// Initialize SMTP transporter lazy-loaded (real delivery only; never mocked)
 let mailTransporter: any = null;
 function getMailTransporter() {
   if (!mailTransporter) {
-    const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-    const port = parseInt(process.env.SMTP_PORT || '587');
-    const user = process.env.SMTP_USER;
-    const pass = process.env.SMTP_PASS;
-
-    if (!user || !pass) {
-      console.warn("WARNING: SMTP_USER and/or SMTP_PASS are not defined in env. Real emails will NOT be sent. Please configure them in AI Studio settings.");
-      // Create a dummy mock transmitter
-      mailTransporter = {
-        sendMail: async (options: any) => {
-          console.log(`[SMTP STUB] Cannot send real email to ${options.to}. SMTP credentials are missing.`);
-          return { messageId: 'simulated-id-' + Date.now() };
-        },
-        isMock: true
-      };
-    } else {
-      const isGmail = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
-      console.log(`[SMTP INIT] Initializing SMTP connection for ${user} (Is Gmail Account: ${isGmail}) via ${host}:${port}`);
-
-      const transportConfig: any = isGmail
-        ? {
-            service: 'gmail',
-            auth: {
-              user,
-              pass
-            }
-          }
-        : {
-            host,
-            port,
-            secure: port === 465,
-            auth: {
-              user,
-              pass
-            },
-            tls: {
-              rejectUnauthorized: false
-            }
-          };
-
-      mailTransporter = nodemailer.createTransport(transportConfig);
+    const cfg = getNodeSmtpConfig();
+    if (!cfg.user || !cfg.user.includes('@') || !cfg.pass) {
+      return null;
     }
+    const secure = cfg.port === 465;
+    mailTransporter = nodemailer.createTransport({
+      host: cfg.host,
+      port: cfg.port,
+      secure,
+      requireTLS: !secure,
+      auth: {
+        user: cfg.user,
+        pass: cfg.pass
+      }
+    });
   }
   return mailTransporter;
 }
@@ -797,8 +960,8 @@ Explain why the solution is correct, what common misconceptions students make, a
   }
 });
 
-// 2. API: Send inquiry to tonygists@gmail.com (Logs direct notification details)
-app.post('/api/livechat/inquiry', (req, res) => {
+// 2. API: Send inquiry to tonygists@gmail.com
+app.post('/api/livechat/inquiry', async (req, res) => {
   try {
     const { name, email, message, chatHistory = [] } = req.body;
 
@@ -806,80 +969,146 @@ app.post('/api/livechat/inquiry', (req, res) => {
       return res.status(400).json({ error: "Name, email, and message are required fields." });
     }
 
-    console.log("=========================================================");
-    console.log(`[EMAIL SEND SIMULATION] TO: tonygists@gmail.com`);
-    console.log(`[EMAIL COMPOSER] FROM: ${name} <${email}>`);
-    console.log(`[EMAIL COMPOSER] SUBJECT: New Live Chat Inquiry - ${name}`);
-    console.log(`[EMAIL COMPOSER] BODY:\n`);
-    console.log(`Hello Super Admin Tonygists,\n`);
-    console.log(`You have received a new customer live chat support inquiry from ${name} (${email}).\n`);
-    console.log(`--- INQUIRY MESSAGE ---`);
-    console.log(message);
-    console.log(`------------------------\n`);
-    
-    if (chatHistory && chatHistory.length > 0) {
-      console.log(`--- ASSOCIATED CHAT TRANSCRIPT ---`);
-      chatHistory.forEach((msg: any) => {
-        console.log(`[${msg.time || 'Timestamp'}] ${msg.senderName || msg.sender}: ${msg.text}`);
-      });
-      console.log(`------------------------------------\n`);
+    const cfg = getNodeSmtpConfig();
+    const transporter = getMailTransporter();
+    const subject = `New Live Chat Inquiry - ${name}`;
+    const html = `<div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;border:1px solid #e2e8f0;border-radius:8px;padding:24px;"><h2>New Live Chat Inquiry</h2><p><strong>From:</strong> ${name} (${email})</p><p><strong>Message:</strong></p><p>${String(message).replace(/\n/g, '<br/>')}</p></div>`;
+    const text = `New Live Chat Inquiry from ${name} (${email}):\n\n${message}${Array.isArray(chatHistory) && chatHistory.length > 0 ? `\n\nChat Transcript:\n${chatHistory.map((m: any) => `[${m.time || ''}] ${m.senderName || m.sender}: ${m.text}`).join('\n')}` : ''}`;
+
+    if (transporter && cfg.from) {
+      try {
+        const info = await transporter.sendMail({
+          from: cfg.from,
+          to: 'tonygists@gmail.com',
+          subject,
+          html,
+          text
+        });
+        recordNodeEmailLog({
+          recipient: 'tonygists@gmail.com',
+          subject,
+          category: 'inquiry',
+          status: 'Sent to SMTP',
+          messageId: info?.messageId,
+          payload: { html, text }
+        });
+        return res.json({
+          status: 'success',
+          messageId: info?.messageId,
+          message: 'Your inquiry has been delivered to tonygists@gmail.com!'
+        });
+      } catch (err: any) {
+        const classified = classifyNodeSmtpError(err);
+        recordNodeEmailLog({
+          recipient: 'tonygists@gmail.com',
+          subject,
+          category: 'inquiry',
+          status: 'Failed',
+          error: classified.message,
+          payload: { html, text }
+        });
+        return res.json({
+          status: 'warning',
+          error: classified.message,
+          message: 'Your inquiry was recorded, though email delivery failed.'
+        });
+      }
     }
 
-    console.log(`Best regards,\nTonygists CBT Portal Support System`);
-    console.log("=========================================================");
-
-    return res.json({ 
-      status: "success", 
-      message: "Your inquiry has been logged and a direct priority support notification has been sent to tonygists@gmail.com! Support personnel will contact you shortly."
+    recordNodeEmailLog({
+      recipient: 'tonygists@gmail.com',
+      subject,
+      category: 'inquiry',
+      status: 'Failed',
+      error: 'SENDER NOT CONFIGURED: SMTP credentials missing.',
+      payload: { html, text }
     });
-
+    return res.json({
+      status: 'warning',
+      message: 'Your inquiry was saved, but SMTP is not yet configured for email forwarding.'
+    });
   } catch (error: any) {
     console.error("Inquiry logging error:", error);
     return res.status(500).json({ error: "Failed to process inquiry email dispatch" });
   }
 });
 
-// 2.5 API: Send secure Login Alert email notification
+// 2.5 API: Send secure Login Alert email notification (authenticated user derived strictly from token)
 app.post('/api/auth/login-alert', async (req, res) => {
   try {
-    const { email, name, role, loginTime, deviceInfo, ip, userAgent, loginSessionId } = req.body;
-    if (!email) {
-      return res.status(400).json({ success: false, error: 'Email is required for login alert' });
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx || !authCtx.email) {
+      return res.status(401).json({ success: false, error: 'Authentication required for login alert.' });
     }
+    const { name, role, loginTime, deviceInfo, ip, userAgent, loginSessionId, regNumber, department } = req.body || {};
+    const canonicalUser = dbDocs.get(`users/${authCtx.uid}`);
+    const resolvedName = String(canonicalUser?.name || name || authCtx.email.split('@')[0] || 'User').trim();
+    const resolvedRole = String(canonicalUser?.role || authCtx.role || role || 'student').trim();
+    const resolvedReg = String(canonicalUser?.regNumber || regNumber || '').trim();
+    const resolvedDept = String(canonicalUser?.department || department || '').trim();
+
     const result = await sendLoginAlertEmail({
-      email,
-      name,
-      role,
+      email: authCtx.email,
+      name: resolvedName,
+      role: resolvedRole,
+      regNumber: resolvedReg,
+      department: resolvedDept,
       loginTime,
       deviceInfo,
-      ip,
+      ip: ip || req.ip,
       userAgent: userAgent || req.headers['user-agent'],
       loginSessionId,
-      browser: req.body.browser,
-      os: req.body.os,
-      deviceType: req.body.deviceType
+      browser: req.body?.browser,
+      os: req.body?.os,
+      deviceType: req.body?.deviceType
     });
-    return res.json(result);
+
+    if (!result.duplicatePrevented) {
+      recordNodeEmailLog({
+        recipient: authCtx.email,
+        subject: 'Sign-In Confirmation | Tonygists Forms',
+        category: 'login_alert',
+        status: result.success ? 'Sent to SMTP' : 'Failed',
+        messageId: result.messageId,
+        error: result.error
+      });
+    }
+
+    return res.status(result.success ? 200 : 400).json(result);
   } catch (err: any) {
     console.error('[API LOGIN ALERT ERROR]', err);
     return res.status(500).json({ success: false, error: err.message });
   }
 });
 
-// 3. API: Send secure email notification to users on Login and Signup
+// 3. API: Send secure email notification to users
 app.post('/api/auth/notify-email', async (req, res) => {
   try {
-    const { 
-      email, 
-      name, 
-      type, 
-      regNumber, 
-      role, 
-      department, 
+    const body = req.body || {};
+    const type = String(body.type || 'notification').trim();
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+
+    const adminOnlyTypes = new Set(['certificate', 'transcript_shared', 'transcript', 'approved', 'declined', 'pin_assigned']);
+    if (adminOnlyTypes.has(type) && !authCtx?.isAdmin) {
+      return res.status(403).json({ status: 'error', error: 'Administrator authentication required for this notification type.' });
+    }
+    const authenticatedTypes = new Set(['exam_completed', 'admin_certificate_request', 'admin_exam_completed']);
+    if (authenticatedTypes.has(type) && !authCtx) {
+      return res.status(401).json({ status: 'error', error: 'Authentication required for this notification type.' });
+    }
+
+    let {
+      email,
+      name,
+      regNumber,
+      role,
+      department,
       candidateEmail,
       phone,
       courseTitle,
       certificateNumber,
+      certificateId,
+      studentId,
       grade,
       scorePercent,
       remarks,
@@ -894,6 +1123,8 @@ app.post('/api/auth/notify-email', async (req, res) => {
       paymentStatus,
       paymentReference,
       pinCode,
+      usageLimit,
+      expiresAt,
       score,
       maxScore,
       passed,
@@ -904,11 +1135,46 @@ app.post('/api/auth/notify-email', async (req, res) => {
       resultId,
       examId,
       responses,
-      questions
-    } = req.body;
+      questions,
+      idempotencyKey
+    } = body;
 
-    if (!email) {
-      return res.status(400).json({ error: "Email field is required for notifications" });
+    if (type === 'certificate' && certificateId) {
+      const certRow = dbDocs.get(`certificates/${certificateId}`);
+      if (certRow?.studentEmail) email = certRow.studentEmail;
+      if (certRow?.studentName) name = certRow.studentName;
+      if (certRow?.courseTitle) courseTitle = certRow.courseTitle;
+      if (certRow?.certificateNumber) certificateNumber = certRow.certificateNumber;
+    } else if ((type === 'transcript_shared' || type === 'transcript') && resultId) {
+      const resRow = dbDocs.get(`exam_results/${resultId}`);
+      if (resRow?.studentEmail) email = resRow.studentEmail;
+      if (resRow?.studentName) name = resRow.studentName;
+      if (resRow?.examTitle) courseTitle = resRow.examTitle;
+    } else if (type === 'pin_assigned' && pinCode) {
+      const pinRow = dbDocs.get(`accessPins/${pinCode}`);
+      if (pinRow?.assignedToEmail) email = pinRow.assignedToEmail;
+    } else if (type === 'exam_completed' && authCtx?.email) {
+      email = authCtx.email;
+    } else if ((type === 'admin_certificate_request' || type === 'admin_exam_completed') && authCtx?.email) {
+      candidateEmail = authCtx.email;
+      email = 'tonygists@gmail.com';
+    }
+
+    email = String(email || '').trim().toLowerCase();
+    if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      return res.status(400).json({ status: 'error', error: 'A valid recipient email address is required for notifications.' });
+    }
+
+    if (idempotencyKey) {
+      const existingIdem = dbDocs.get(`_email_idempotency/${idempotencyKey}`);
+      if (existingIdem?.sent) {
+        return res.json({
+          status: 'success',
+          duplicatePrevented: true,
+          messageId: existingIdem.messageId,
+          message: `Notification already delivered to ${email} (duplicate prevented).`
+        });
+      }
     }
 
     const timestamp = new Date().toLocaleString();
@@ -1132,13 +1398,16 @@ app.post('/api/auth/notify-email', async (req, res) => {
         </div>
       `;
     } else if (type === 'certificate') {
-      subject = `Official Certificate Awarded: ${courseTitle || 'CBT Assessment'} - Tony Gists SmartTest Hub`;
+      const verifyCertLink = certificateId
+        ? `https://sth.tonygists.name.ng/?verifyCert=${encodeURIComponent(certificateId)}`
+        : `https://sth.tonygists.name.ng/?verify=${encodeURIComponent(certificateNumber || '')}`;
+      subject = `Official Certificate Awarded: ${courseTitle || 'CBT Assessment'} - Tonygists Forms`;
       htmlContent = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 2px solid #d4af37; border-radius: 12px; overflow: hidden; box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1);">
           <div style="background-color: #0f172a; padding: 32px 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #d4af37;">
             <div style="font-size: 40px; margin-bottom: 12px;">🏆</div>
             <h1 style="margin: 0; font-size: 26px; font-weight: bold; letter-spacing: -0.025em; color: #f59e0b;">Certificate of Achievement</h1>
-            <p style="margin: 6px 0 0 0; font-size: 14px; color: #94a3b8; text-transform: uppercase; tracking-wider: 1px;">Tony Gists SmartTest Hub</p>
+            <p style="margin: 6px 0 0 0; font-size: 14px; color: #94a3b8; text-transform: uppercase;">Tonygists Forms • Tony Gists SmartTest Hub</p>
           </div>
           <div style="padding: 32px 24px; color: #1e293b; background-color: #ffffff; line-height: 1.8; text-align: center;">
             <p style="font-size: 14px; text-transform: uppercase; color: #64748b; margin-top: 0;">This official credential is proudly presented to</p>
@@ -1154,7 +1423,7 @@ app.post('/api/auth/notify-email', async (req, res) => {
               <table style="width: 100%; border-collapse: collapse; font-size: 13px;">
                 <tr>
                   <td style="padding: 6px 0; color: #64748b; font-weight: bold; width: 45%;">Certificate Reference:</td>
-                  <td style="padding: 6px 0; color: #0f172a; font-family: monospace; font-weight: bold;">${certificateNumber}</td>
+                  <td style="padding: 6px 0; color: #0f172a; font-family: monospace; font-weight: bold;">${certificateNumber || certificateId || 'Verified'}</td>
                 </tr>
                 ${scorePercent ? `
                 <tr>
@@ -1172,20 +1441,20 @@ app.post('/api/auth/notify-email', async (req, res) => {
                 </tr>
                 ${remarks ? `
                 <tr>
-                  <td style="padding: 6px 0; color: #64748b; font-weight: bold; vertical-align: top;">Dean's Remarks:</td>
+                  <td style="padding: 6px 0; color: #64748b; font-weight: bold; vertical-align: top;">Evaluator Remarks:</td>
                   <td style="padding: 6px 0; color: #475569; font-style: italic; line-height: 1.4;">"${remarks}"</td>
                 </tr>` : ''}
               </table>
             </div>
 
             <p style="font-size: 13px; color: #475569; margin-top: 24px;">
-              You can access your portal immediately to view, download, or print your official high-fidelity academic certificate.
+              You can verify your credential online or open your portal to download your official academic certificate.
             </p>
             
-            <a href="${process.env.APP_URL || '#'}" style="display: inline-block; background-color: #0f172a; border: 1px solid #d4af37; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 6px; font-weight: bold; margin-top: 12px; font-size: 13px; text-transform: uppercase;">🎓 Print Certificate in Portal</a>
+            <a href="${verifyCertLink}" style="display: inline-block; background-color: #0f172a; border: 1px solid #d4af37; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 6px; font-weight: bold; margin-top: 12px; font-size: 13px; text-transform: uppercase;">🎓 Verify & Download Certificate</a>
             
             <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 30px 0;" />
-            <p style="font-size: 11px; color: #94a3b8; margin-bottom: 0;">Verified and authenticated by Super Administrator Tony Gists (<a href="mailto:tonygists@gmail.com" style="color: #3b82f6;">tonygists@gmail.com</a>).</p>
+            <p style="font-size: 11px; color: #94a3b8; margin-bottom: 0;">Verified by Super Administrator Tony Gists (<a href="mailto:tonygists@gmail.com" style="color: #3b82f6;">tonygists@gmail.com</a>).</p>
           </div>
         </div>
       `;
@@ -1232,33 +1501,70 @@ app.post('/api/auth/notify-email', async (req, res) => {
         </div>
       `;
     } else if (type === 'pin_assigned') {
-      subject = `🔑 New Access PIN Assigned - Code: ${pinCode || 'Pending'} | Tony Gists SmartTest Hub`;
+      const expiryLabel = expiresAt ? new Date(expiresAt).toLocaleDateString() : 'No fixed expiration';
+      const usageLabel = usageLimit ? `${usageLimit} use(s)` : 'Standard usage';
+      subject = `🔑 Access PIN Issued: ${pinCode || 'Pending'} | Tonygists Forms`;
       htmlContent = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #d97706; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
           <div style="background-color: #f59e0b; padding: 24px; text-align: center; color: #ffffff;">
-            <h1 style="margin: 0; font-size: 24px; font-weight: bold; letter-spacing: -0.025em;">🔑 Access PIN Assigned</h1>
-            <p style="margin: 4px 0 0 0; font-size: 14px; opacity: 0.9;">Tony Gists SmartTest Hub</p>
+            <h1 style="margin: 0; font-size: 24px; font-weight: bold; letter-spacing: -0.025em;">🔑 Examination Access PIN</h1>
+            <p style="margin: 4px 0 0 0; font-size: 14px; opacity: 0.9;">Tonygists Forms • Tony Gists SmartTest Hub</p>
           </div>
           <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
             <p>Dear <strong>${name || 'Candidate'}</strong>,</p>
-            <p>A new examination access PIN has been successfully generated and assigned to your account.</p>
+            <p>An Examination Access PIN has been generated and assigned to your account.</p>
             
             <div style="background-color: #fffbeb; border: 1px solid #fef3c7; border-left: 4px solid #f59e0b; padding: 18px; margin: 20px 0; border-radius: 6px; text-align: center;">
-              <span style="font-size: 11px; color: #b45309; font-weight: bold; uppercase; tracking-wider; display: block; margin-bottom: 6px;">YOUR SECURE ACCESS PIN</span>
+              <span style="font-size: 11px; color: #b45309; font-weight: bold; display: block; margin-bottom: 6px;">YOUR ACCESS PIN CODE</span>
               <code style="background-color: #fef3c7; padding: 6px 14px; border-radius: 6px; font-family: monospace; font-size: 20px; font-weight: 900; color: #b45309; letter-spacing: 2px; border: 1px dashed #f59e0b; display: inline-block;">${pinCode}</code>
+              <p style="font-size: 12px; color: #78350f; margin: 10px 0 0 0;">Usage Limit: <strong>${usageLabel}</strong> &bull; Valid Until: <strong>${expiryLabel}</strong></p>
             </div>
 
             <p style="font-size: 13px; color: #475569; margin-top: 16px;">
-              Please secure this code. You will need to enter this PIN to unlock and access restricted Computer Based Tests (CBT) and other examination resources on your portal dashboard.
+              <strong>How to use this PIN:</strong> Open the portal, select PIN Authentication or start your examination, and enter <strong>${pinCode}</strong> when prompted.
             </p>
             
-            <a href="${process.env.APP_URL || '#'}" style="display: inline-block; background-color: #0f172a; border: 1px solid #f59e0b; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 6px; font-weight: bold; margin-top: 12px; font-size: 13px; text-transform: uppercase;">🔑 Access Student Portal</a>
+            <a href="https://sth.tonygists.name.ng/" style="display: inline-block; background-color: #0f172a; border: 1px solid #f59e0b; color: #ffffff; text-decoration: none; padding: 12px 28px; border-radius: 6px; font-weight: bold; margin-top: 12px; font-size: 13px; text-transform: uppercase;">🔑 Open Examination Portal</a>
             
             <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
-            <p style="font-size: 12px; color: #64748b;">Need help? Reply directly to this email or reach us at <a href="mailto:tonygists@gmail.com" style="color: #3b82f6;">tonygists@gmail.com</a>.</p>
+            <p style="font-size: 12px; color: #64748b;">Need help? Reach us at <a href="mailto:tonygists@gmail.com" style="color: #3b82f6;">tonygists@gmail.com</a>.</p>
           </div>
           <div style="background-color: #f1f5f9; padding: 16px; text-align: center; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0;">
-            This security email was auto-dispatched via the Tony Gists registration pipeline handler.
+            Tonygists Forms • Tony Gists SmartTest Hub
+          </div>
+        </div>
+      `;
+    } else if (type === 'exam_completed') {
+      const examName = courseTitle || examinationTitle || 'Examination';
+      const isPassed = passed === true || passed === 'true';
+      subject = `Examination Submission Confirmed: ${examName} | Tonygists Forms`;
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
+          <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff;">
+            <h1 style="margin: 0; font-size: 21px;">Examination Submitted</h1>
+            <p style="margin: 4px 0 0; font-size: 13px; color: #cbd5e1;">Tonygists Forms • Tony Gists SmartTest Hub</p>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background: #ffffff; line-height: 1.6;">
+            <p>Dear <strong>${name || 'Candidate'}</strong>,</p>
+            <p>Your examination submission for <strong>${examName}</strong> has been recorded.</p>
+            <p><strong>Score:</strong> ${score !== undefined ? score : 'Recorded'} / ${maxScore || 'N/A'} (${scorePercent || '0'}%) &bull; <strong>Status:</strong> ${isPassed ? 'Passed' : 'Recorded'}</p>
+            <p><a href="https://sth.tonygists.name.ng/?portal=student" style="display:inline-block;background:#0f172a;color:#fff;padding:10px 18px;border-radius:6px;text-decoration:none;font-weight:bold;">Open Student Portal</a></p>
+          </div>
+        </div>
+      `;
+    } else if (type === 'admin_exam_completed') {
+      const examName = courseTitle || examinationTitle || 'Examination';
+      subject = `Candidate Exam Completed: ${name || 'Candidate'} - ${examName}`;
+      htmlContent = `
+        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
+          <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff;">
+            <h1 style="margin: 0; font-size: 21px;">Candidate Examination Completed</h1>
+          </div>
+          <div style="padding: 24px; color: #1e293b; background: #ffffff; line-height: 1.6;">
+            <p><strong>Candidate:</strong> ${name || 'Candidate'} (${candidateEmail || email})</p>
+            <p><strong>Examination:</strong> ${examName}</p>
+            <p><strong>Score:</strong> ${score !== undefined ? score : 'N/A'} / ${maxScore || 'N/A'} (${scorePercent || '0'}%)</p>
+            <p><strong>Submission Ref:</strong> ${resultId || 'Recorded'}</p>
           </div>
         </div>
       `;
@@ -1417,17 +1723,26 @@ app.post('/api/auth/notify-email', async (req, res) => {
       }
     }
 
-    const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-    const defaultFrom = process.env.SMTP_USER
-      ? `Tony Gists SmartTest Hub <${process.env.SMTP_USER}>`
-      : `Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>`;
-    let finalFrom = process.env.SMTP_FROM || defaultFrom;
-
-    // Secure SMTP sender validation for Google/Gmail accounts:
-    // Google's SMTP relays strictly refuse delivery when the "From" address's email doesn't align with the authenticated SMTP user.
-    if (process.env.SMTP_USER && (process.env.SMTP_USER.toLowerCase().includes('gmail') || host.toLowerCase().includes('gmail'))) {
-      finalFrom = `Tony Gists SmartTest Hub <${process.env.SMTP_USER}>`;
+    const smtpCfg = getNodeSmtpConfig();
+    if (!smtpCfg.user || !smtpCfg.user.includes('@') || !smtpCfg.pass || !smtpCfg.from) {
+      const errMsg = !smtpCfg.user || !smtpCfg.user.includes('@')
+        ? 'SENDER NOT CONFIGURED: Sender Gmail address (SMTP_USER) is missing.'
+        : 'SENDER NOT CONFIGURED: SMTP_PASS (Google App Password) is missing.';
+      recordNodeEmailLog({
+        recipient: email,
+        subject,
+        category: type,
+        status: 'Failed',
+        error: errMsg,
+        payload: { html: htmlContent, text: textBody, idempotencyKey }
+      });
+      return res.status(400).json({
+        status: 'warning',
+        message: errMsg,
+        error: errMsg
+      });
     }
+    const finalFrom = smtpCfg.from;
 
     console.log(`\n=========================================================`);
     console.log(`[EMAIL DISPATCH] TO: ${email} | TYPE: ${type.toUpperCase()}`);
@@ -1542,142 +1857,338 @@ app.post('/api/auth/notify-email', async (req, res) => {
         }
       }
 
-      // Call mail transport
+      if (!transmitter) {
+        throw new Error('SENDER NOT CONFIGURED: SMTP_USER and SMTP_PASS must be configured.');
+      }
+      // Call real mail transport
       info = await transmitter.sendMail(mailOptions);
       console.log(`[EMAIL DISPATCH] SUCCESS - MessageId: ${info?.messageId}`);
     } catch (sendErr: any) {
       console.error(`[EMAIL DISPATCH] ERROR sending mail to ${email}:`, sendErr);
-      mailError = sendErr.message || String(sendErr);
+      mailError = classifyNodeSmtpError(sendErr).message;
     }
     console.log(`=========================================================\n`);
+
+    recordNodeEmailLog({
+      recipient: email,
+      subject,
+      category: type,
+      status: mailError ? 'Failed' : 'Sent to SMTP',
+      messageId: info?.messageId,
+      error: mailError || '',
+      payload: { html: htmlContent, text: textBody, idempotencyKey }
+    });
 
     if (mailError) {
       return res.json({
         status: "warning",
-        message: `System completed registration but failed to deliver the automated email to ${email} due to mail server error.`,
-        error: mailError,
-        isMock: !!transmitter.isMock
+        message: `Operation saved, but email delivery to ${email} failed: ${mailError}`,
+        error: mailError
       });
     }
 
-    return res.json({ 
-      status: "success", 
-      message: `Automatic system notification email successfully dispatched to ${email}.`,
-      isMock: !!transmitter.isMock,
+    if (idempotencyKey) {
+      dbDocs.set(`_email_idempotency/${idempotencyKey}`, {
+        id: String(idempotencyKey),
+        sent: true,
+        messageId: info?.messageId,
+        sentAt: new Date().toISOString(),
+        recipient: email,
+        category: type
+      });
+      saveDbToDisk();
+    }
+
+    return res.json({
+      status: "success",
+      message: `DELIVERY SUCCESSFUL: Notification email accepted by SMTP server for ${email}.`,
       messageId: info?.messageId
     });
 
   } catch (error: any) {
     console.error("Email notification dispatch error:", error);
-    return res.status(500).json({ error: "Failed to dispatch email warning: " + error.message });
+    return res.status(500).json({ error: "Failed to dispatch email notification: " + error.message });
   }
 });
 
-// SMTP Diagnostic and Connection Test Endpoints
+// SMTP Diagnostic, Connection Verification, Logs & Test Endpoints
 app.get('/api/admin/smtp-status', async (req, res) => {
   const authCtx = await verifyRequestAuth(req, dbDocs);
   if (!authCtx?.isAdmin) {
     return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
   }
-  const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-  const port = process.env.SMTP_PORT || '587';
-  const user = process.env.SMTP_USER || '';
-  const pass = process.env.SMTP_PASS || '';
-  const from = process.env.SMTP_FROM || '';
+  const cfg = getNodeSmtpConfig();
+  const telemetry = getNodeSmtpTelemetry();
+  const { stats } = getNodeEmailLogs({ limit: 1 });
+  const encryptionMethod = cfg.port === 465 ? 'SSL/TLS (Port 465)' : `STARTTLS (Port ${cfg.port})`;
 
-  return res.json({
-    configured: !!(user && pass),
-    host,
-    port,
-    user: user || 'Not Set',
-    hasPass: !!pass,
-    from: from || `Tony Gists SmartTest Hub <${user || 'system-gatekeeper@tonygists.com'}>`
-  });
+  if (!cfg.user || !cfg.user.includes('@') || !cfg.pass) {
+    const err = !cfg.user || !cfg.user.includes('@')
+      ? 'SENDER NOT CONFIGURED: Sender Gmail address (SMTP_USER) is missing.'
+      : 'SENDER NOT CONFIGURED: SMTP_PASS (Google App Password) is missing.';
+    return res.json({
+      configured: false,
+      statusCode: 'SENDER_NOT_CONFIGURED',
+      statusMessage: err,
+      connectionStatus: 'Configuration Error',
+      authStatus: !cfg.user || !cfg.user.includes('@') ? 'Sender Not Set' : 'Auth Secret: Missing',
+      encryptionMethod,
+      host: cfg.host,
+      port: String(cfg.port),
+      user: cfg.user || '',
+      senderConfigured: Boolean(cfg.user && cfg.user.includes('@')),
+      hasPass: Boolean(cfg.pass),
+      from: cfg.from || '',
+      error: err,
+      lastSuccessfulTest: telemetry.lastSuccessfulTest,
+      lastFailedAttempt: telemetry.lastFailedAttempt,
+      stats
+    });
+  }
+
+  try {
+    const tester = nodemailer.createTransport({
+      host: cfg.host,
+      port: cfg.port,
+      secure: cfg.port === 465,
+      requireTLS: cfg.port !== 465,
+      auth: { user: cfg.user, pass: cfg.pass }
+    });
+    await tester.verify();
+    return res.json({
+      configured: true,
+      statusCode: 'CONNECTED',
+      statusMessage: 'CONNECTED: Live SMTP handshake and authentication succeeded.',
+      connectionStatus: 'Connected',
+      authStatus: 'Authenticated',
+      encryptionMethod,
+      host: cfg.host,
+      port: String(cfg.port),
+      user: cfg.user,
+      senderConfigured: true,
+      hasPass: true,
+      from: cfg.from,
+      error: null,
+      lastSuccessfulTest: telemetry.lastSuccessfulTest,
+      lastFailedAttempt: telemetry.lastFailedAttempt,
+      stats
+    });
+  } catch (err: any) {
+    const classified = classifyNodeSmtpError(err);
+    return res.json({
+      configured: false,
+      statusCode: classified.code,
+      statusMessage: classified.message,
+      connectionStatus: classified.code === 'AUTHENTICATION_FAILED' ? 'Authentication Failed' : 'Disconnected',
+      authStatus: classified.code === 'AUTHENTICATION_FAILED' ? 'Authentication Failed' : 'Connection Error',
+      encryptionMethod,
+      host: cfg.host,
+      port: String(cfg.port),
+      user: cfg.user,
+      senderConfigured: true,
+      hasPass: true,
+      from: cfg.from,
+      error: classified.message,
+      lastSuccessfulTest: telemetry.lastSuccessfulTest,
+      lastFailedAttempt: telemetry.lastFailedAttempt,
+      stats
+    });
+  }
 });
 
 app.post('/api/admin/smtp-test', async (req, res) => {
   try {
     const authCtx = await verifyRequestAuth(req, dbDocs);
     if (!authCtx?.isAdmin) {
-      return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+      return res.status(403).json({ status: 'error', statusCode: 'AUTHENTICATION_FAILED', error: 'Administrator authentication required.' });
     }
-    const { testEmail } = req.body;
-    if (!testEmail) {
-      return res.status(400).json({ error: "Test email recipient address is required" });
-    }
-
-    const host = process.env.SMTP_HOST || 'smtp.gmail.com';
-    const port = parseInt(process.env.SMTP_PORT || '587');
-    const user = process.env.SMTP_USER;
-    const pass = process.env.SMTP_PASS;
-
-    if (!user || !pass) {
-      return res.json({
-        status: "error",
-        error: "SMTP_USER and/or SMTP_PASS are not configured in AI Studio secrets/environment variables. Cannot send real emails."
+    const testEmail = String(req.body?.testEmail || '').trim();
+    if (!testEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(testEmail)) {
+      return res.status(400).json({
+        status: 'error',
+        statusCode: 'DELIVERY_FAILED',
+        statusLabel: 'DELIVERY FAILED',
+        error: 'DELIVERY FAILED: A valid recipient email address is required.'
       });
     }
 
-    // Force dynamic creation to verify new secrets
-    const isGmail = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
-    const config = isGmail
-      ? { service: 'gmail', auth: { user, pass } }
-      : {
-          host,
-          port,
-          secure: port === 465,
-          auth: { user, pass },
-          tls: { rejectUnauthorized: false }
-        };
+    const cfg = getNodeSmtpConfig();
+    if (!cfg.user || !cfg.user.includes('@') || !cfg.pass) {
+      const errMsg = !cfg.user || !cfg.user.includes('@')
+        ? 'SENDER NOT CONFIGURED: Sender Gmail address (SMTP_USER) is missing.'
+        : 'SENDER NOT CONFIGURED: SMTP_PASS (Google App Password) is missing.';
+      saveNodeSmtpTelemetry({
+        lastFailedAttempt: { timestamp: new Date().toISOString(), recipient: testEmail, error: errMsg }
+      });
+      recordNodeEmailLog({
+        recipient: testEmail,
+        subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+        category: 'test',
+        status: 'Failed',
+        error: errMsg
+      });
+      return res.status(400).json({
+        status: 'error',
+        statusCode: 'SENDER_NOT_CONFIGURED',
+        statusLabel: 'SENDER NOT CONFIGURED',
+        error: errMsg
+      });
+    }
 
-    const tester = nodemailer.createTransport(config);
-    const fromAddr = isGmail ? `Tony Gists SmartTest Hub <${user}>` : (process.env.SMTP_FROM || `Tony Gists SmartTest Hub <${user}>`);
-    const timestamp = new Date().toLocaleString();
-
-    const info = await tester.sendMail({
-      from: fromAddr,
-      to: testEmail,
-      subject: "🧪 SMTP Integration Diagnostics Test | Tony Gists SmartTest Hub",
-      text: `Congratulations!\n\nYour SMTP Integration for the Tony Gists SmartTest Hub is successfully configured.\n\nDiagnostics Details:\n- SMTP Host: ${host}\n- SMTP Port: ${port}\n- Authenticated User: ${user}\n- Test Timestamp: ${timestamp}\n\nThis confirms that all automated sign-up, pending approvals, and security alerts will now be dispatched to super admins and candidates smoothly!`,
-      html: `
-        <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #10b981; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
-          <div style="background-color: #10b981; padding: 24px; text-align: center; color: #ffffff;">
-            <h1 style="margin: 0; font-size: 20px; font-weight: bold;">🧪 SMTP Connection Test Successful!</h1>
-            <p style="margin: 4px 0 0 0; font-size: 13px; opacity: 0.9;">Tony Gists SmartTest Hub Gatekeeper</p>
-          </div>
-          <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
-            <p>Dear Administrator,</p>
-            <p>Congratulations! Your mail server SMTP integration is fully active, functional, and successfully authenticated.</p>
-            <div style="background-color: #f0fdf4; border-left: 4px solid #10b981; padding: 15px; margin: 20px 0; border-radius: 4px;">
-              <strong style="color: #065f46; font-size: 14px;">Connection Diagnostic Metadata:</strong>
-              <ul style="margin: 10px 0 0 0; padding-left: 20px; list-style-type: square; font-size: 13px;">
-                <li>SMTP Host: <code>${host}</code></li>
-                <li>SMTP Port: <code>${port}</code></li>
-                <li>Authenticated User: <code>${user}</code></li>
-                <li>SSL Secure Protocol: <code>${port === 465 ? 'Enabled (Direct)' : 'Disabled / STARTTLS upgrade if 587'}</code></li>
-                <li>Diagnostic Timestamp: ${timestamp}</li>
-              </ul>
-            </div>
-            <p>All automated sign-ups, candidate approval releases, score sheets, and sign-in checkpoints will now deliver smoothly.</p>
-            <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 20px 0;" />
-            <p style="font-size: 11px; color: #64748b; margin: 0;">Automated SMTP test delivery handshake verification completed successfully.</p>
+    const tester = nodemailer.createTransport({
+      host: cfg.host,
+      port: cfg.port,
+      secure: cfg.port === 465,
+      requireTLS: cfg.port !== 465,
+      auth: { user: cfg.user, pass: cfg.pass }
+    });
+    const timestamp = new Date().toUTCString();
+    const testHtml = `
+      <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #10b981; border-radius: 10px; overflow: hidden;">
+        <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #10b981;">
+          <h1 style="margin: 0; font-size: 20px;">Tonygists Forms • SMTP Diagnostics</h1>
+          <p style="margin: 6px 0 0; font-size: 13px; color: #a7f3d0;">Live Gmail SMTP STARTTLS Verification Passed</p>
+        </div>
+        <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
+          <p>Dear Administrator,</p>
+          <p><strong>DELIVERY SUCCESSFUL:</strong> Your live Gmail SMTP integration on Tony Gists SmartTest Hub is authenticated and actively delivering emails.</p>
+          <div style="background-color: #f0fdf4; border-left: 4px solid #10b981; padding: 14px; margin: 18px 0; border-radius: 6px;">
+            <p style="margin: 4px 0;"><strong>SMTP Host:</strong> <code>${cfg.host}</code></p>
+            <p style="margin: 4px 0;"><strong>Port & Security:</strong> <code>${cfg.port} (${cfg.port === 465 ? 'SSL/TLS' : 'STARTTLS'})</code></p>
+            <p style="margin: 4px 0;"><strong>Configured Sender:</strong> <code>${cfg.user}</code></p>
+            <p style="margin: 4px 0;"><strong>Timestamp:</strong> ${timestamp}</p>
           </div>
         </div>
-      `
+      </div>
+    `;
+    const testText = `DELIVERY SUCCESSFUL: Tonygists Forms SMTP Test.\nHost: ${cfg.host}:${cfg.port}\nSender: ${cfg.user}\nTimestamp: ${timestamp}`;
+
+    const info = await tester.sendMail({
+      from: cfg.from,
+      to: testEmail,
+      subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+      text: testText,
+      html: testHtml
+    });
+
+    saveNodeSmtpTelemetry({
+      lastSuccessfulTest: { timestamp: new Date().toISOString(), recipient: testEmail, messageId: info.messageId }
+    });
+    recordNodeEmailLog({
+      recipient: testEmail,
+      subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+      category: 'test',
+      status: 'Sent to SMTP',
+      messageId: info.messageId,
+      payload: { html: testHtml, text: testText }
     });
 
     return res.json({
-      status: "success",
-      message: `Test email sent successfully to ${testEmail}! Your SMTP configuration is fully healthy.`,
+      status: 'success',
+      statusCode: 'DELIVERY_SUCCESSFUL',
+      statusLabel: 'DELIVERY SUCCESSFUL',
+      message: `DELIVERY SUCCESSFUL: Provider accepted the test email for ${testEmail}.`,
       messageId: info.messageId
     });
-
   } catch (error: any) {
-    console.error("SMTP Test Error:", error);
-    return res.json({
-      status: "error",
-      error: error.message || String(error)
+    const classified = classifyNodeSmtpError(error);
+    saveNodeSmtpTelemetry({
+      lastFailedAttempt: { timestamp: new Date().toISOString(), recipient: String(req.body?.testEmail || ''), error: classified.message }
     });
+    recordNodeEmailLog({
+      recipient: String(req.body?.testEmail || ''),
+      subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+      category: 'test',
+      status: 'Failed',
+      error: classified.message
+    });
+    return res.status(400).json({
+      status: 'error',
+      statusCode: classified.code,
+      statusLabel: classified.code.replace(/_/g, ' '),
+      error: classified.message
+    });
+  }
+});
+
+app.get('/api/admin/email-logs', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx?.isAdmin) {
+    return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+  }
+  const limit = parseInt(String(req.query.limit || '50'), 10);
+  const offset = parseInt(String(req.query.offset || '0'), 10);
+  const status = String(req.query.status || '');
+  const search = String(req.query.search || '');
+  const data = getNodeEmailLogs({ limit, offset, status, search });
+  return res.json({ success: true, ...data });
+});
+
+app.post('/api/admin/email-logs/retry', async (req, res) => {
+  try {
+    const authCtx = await verifyRequestAuth(req, dbDocs);
+    if (!authCtx?.isAdmin) {
+      return res.status(403).json({ success: false, error: 'Administrator authentication required.' });
+    }
+    const logId = String(req.body?.logId || '').trim();
+    if (!logId) {
+      return res.status(400).json({ success: false, error: 'Log ID is required to retry delivery.' });
+    }
+    const record = dbDocs.get(`_email_logs/${logId}`);
+    if (!record) {
+      return res.status(404).json({ success: false, error: 'Email log not found.' });
+    }
+    const transporter = getMailTransporter();
+    const cfg = getNodeSmtpConfig();
+    if (!transporter || !cfg.from) {
+      return res.status(400).json({ success: false, error: 'SENDER NOT CONFIGURED: SMTP credentials are not configured.' });
+    }
+    let parsedPayload: any = {};
+    try {
+      if (record.payloadJson) parsedPayload = JSON.parse(record.payloadJson);
+    } catch {}
+    const info = await transporter.sendMail({
+      from: cfg.from,
+      to: record.recipient,
+      subject: record.subject,
+      text: parsedPayload.text || record.subject,
+      html: parsedPayload.html || `<p>${record.subject}</p>`
+    });
+    record.status = 'Sent to SMTP';
+    record.messageId = info.messageId;
+    record.error = '';
+    record.attempts = (record.attempts || 1) + 1;
+    record.updatedAt = new Date().toISOString();
+    dbDocs.set(`_email_logs/${logId}`, record);
+    if (parsedPayload.idempotencyKey) {
+      dbDocs.set(`_email_idempotency/${parsedPayload.idempotencyKey}`, {
+        id: String(parsedPayload.idempotencyKey),
+        sent: true,
+        messageId: info.messageId,
+        sentAt: new Date().toISOString(),
+        recipient: record.recipient,
+        category: record.category
+      });
+    }
+    saveDbToDisk();
+    return res.json({
+      success: true,
+      message: `DELIVERY SUCCESSFUL: Email accepted by SMTP server for ${record.recipient}.`,
+      messageId: info.messageId
+    });
+  } catch (err: any) {
+    const classified = classifyNodeSmtpError(err);
+    const logId = String(req.body?.logId || '').trim();
+    const record = logId ? dbDocs.get(`_email_logs/${logId}`) : null;
+    if (record) {
+      record.status = 'Failed';
+      record.error = classified.message;
+      record.attempts = (record.attempts || 1) + 1;
+      record.updatedAt = new Date().toISOString();
+      dbDocs.set(`_email_logs/${logId}`, record);
+      saveDbToDisk();
+    }
+    return res.status(400).json({ success: false, error: classified.message });
   }
 });
 
@@ -4190,7 +4701,12 @@ app.get('/api/cloudflare/credentials', async (req, res) => {
         SMTP_PORT: safeField(process.env.SMTP_PORT, '587'),
         SMTP_USER: safeField(process.env.SMTP_USER, ''),
         SMTP_PASS: maskVal(process.env.SMTP_PASS),
-        SMTP_FROM: safeField(process.env.SMTP_FROM, 'Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>')
+        SMTP_FROM: safeField(
+          (process.env.SMTP_FROM || '').toLowerCase().includes('system-gatekeeper@tonygists.com')
+            ? ''
+            : process.env.SMTP_FROM,
+          getNodeSmtpConfig().from
+        )
       }
     });
   } catch (err: any) {
@@ -4226,11 +4742,15 @@ app.post('/api/cloudflare/credentials', async (req, res) => {
     for (const k of allowedKeys) {
       const incomingKey = k === 'CLOUDFLARE_D1_DATABASE_ID' && body.CLOUDFLARE_DATABASE_ID ? 'CLOUDFLARE_DATABASE_ID' : k;
       const val = typeof body[incomingKey] === 'string' ? body[incomingKey].trim() : '';
+      if (k === 'SMTP_FROM' && val.toLowerCase().includes('system-gatekeeper@tonygists.com')) {
+        continue;
+      }
       if (val && !val.includes('••••')) {
         updates[k] = val;
         process.env[k] = val;
       }
     }
+    mailTransporter = null;
     const envPath = path.join(process.cwd(), '.env');
     const existingLines = fs.existsSync(envPath) ? fs.readFileSync(envPath, 'utf-8').split(/\r?\n/) : [];
     const envMap = new Map<string, string>();

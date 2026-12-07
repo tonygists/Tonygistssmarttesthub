@@ -125,13 +125,7 @@ function getSmtpFallbackTransporter() {
     const pass = process.env.SMTP_PASS;
 
     if (!user || !pass) {
-      smtpTransporter = {
-        sendMail: async (options: any) => {
-          console.warn(`[EMAIL STUB] Cannot send real email to ${options.to}. Neither RESEND_API_KEY nor SMTP credentials are set.`);
-          return { messageId: 'simulated-stub-' + Date.now() };
-        },
-        isMock: true
-      };
+      smtpTransporter = null;
     } else {
       const isGmail = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
       smtpTransporter = nodemailer.createTransport(
@@ -230,8 +224,24 @@ export async function sendEmail(options: EmailDispatchOptions): Promise<EmailDis
   console.log(`[EMAIL DISPATCH] Provider: SMTP Fallback (RESEND_API_KEY not set)`);
   try {
     const transmitter = getSmtpFallbackTransporter();
-    const from = options.from || process.env.SMTP_FROM || `Tony Gists SmartTest Hub <${process.env.SMTP_USER || 'system-gatekeeper@tonygists.com'}>`;
-    
+    if (!transmitter) {
+      return {
+        success: false,
+        provider: 'smtp',
+        error: 'SENDER NOT CONFIGURED: SMTP_USER and SMTP_PASS (or RESEND_API_KEY) must be configured.'
+      };
+    }
+    const rawEnvFrom = (process.env.SMTP_FROM || '').trim();
+    const safeEnvFrom = rawEnvFrom.toLowerCase().includes('system-gatekeeper@tonygists.com') ? '' : rawEnvFrom;
+    const from = options.from || safeEnvFrom || (process.env.SMTP_USER ? `Tonygists Forms <${process.env.SMTP_USER}>` : '');
+    if (!from) {
+      return {
+        success: false,
+        provider: 'smtp',
+        error: 'SENDER NOT CONFIGURED: Sender email address is missing.'
+      };
+    }
+
     const info = await transmitter.sendMail({
       from,
       to: recipients,
@@ -241,14 +251,12 @@ export async function sendEmail(options: EmailDispatchOptions): Promise<EmailDis
       attachments: options.attachments
     });
 
-    console.log(`[SMTP DISPATCH] Status: ${transmitter.isMock ? 'SIMULATED (MOCK)' : 'SENT'} - ID: ${info?.messageId}`);
+    console.log(`[SMTP DISPATCH] Status: SENT - ID: ${info?.messageId}`);
     console.log(`=========================================================\n`);
     return {
-      success: !transmitter.isMock,
+      success: true,
       messageId: info?.messageId,
-      provider: transmitter.isMock ? 'mock' : 'smtp',
-      isMock: Boolean(transmitter.isMock),
-      error: transmitter.isMock ? 'RESEND_API_KEY is not configured in environment variables. Please set RESEND_API_KEY to send real emails.' : undefined
+      provider: 'smtp'
     };
   } catch (smtpErr: any) {
     console.error(`[SMTP ERROR] Delivery failed to ${targetEmail}:`, smtpErr.message || smtpErr);

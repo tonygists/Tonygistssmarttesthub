@@ -1,7 +1,8 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { parseRoute, navigateTo, OpenInNewTabLink } from '../utils/router';
-import { fetchWithCache } from '../utils/apiCache';
+import { fetchWithCache, clearApiCache } from '../utils/apiCache';
 import { getAuthHeaders } from '../services/firestore-adapter';
+import { generateCertificatePdfBase64 } from '../utils/certificatePdf';
 import { jsPDF } from 'jspdf';
 import JsBarcode from 'jsbarcode';
 // @ts-ignore
@@ -477,12 +478,30 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
   // Quick PIN Assign to single candidate state
   const [quickAssignCandidate, setQuickAssignCandidate] = useState<any | null>(null);
 
-  // SMTP Mail Server Diagnostics states
+  // SMTP Mail Server Diagnostics & Delivery Logs states
   const [smtpStatus, setSmtpStatus] = useState<any>(null);
   const [smtpLoading, setSmtpLoading] = useState<boolean>(false);
   const [testEmailInput, setTestEmailInput] = useState<string>('tonygists@gmail.com');
   const [sendingTestEmail, setSendingTestEmail] = useState<boolean>(false);
   const [testEmailResult, setTestEmailResult] = useState<any>(null);
+  const [emailLogs, setEmailLogs] = useState<any[]>([]);
+  const [emailLogsLoading, setEmailLogsLoading] = useState<boolean>(false);
+  const [emailLogsStats, setEmailLogsStats] = useState<{ delivered: number; failed: number; pending: number; total: number }>({ delivered: 0, failed: 0, pending: 0, total: 0 });
+  const [emailLogStatusFilter, setEmailLogStatusFilter] = useState<string>('');
+  const [emailLogSearch, setEmailLogSearch] = useState<string>('');
+  const [retryingLogId, setRetryingLogId] = useState<string | null>(null);
+  const [retryFeedback, setRetryFeedback] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+  // Inline SMTP Configuration Drawer states
+  const [showSmtpConfigEditor, setShowSmtpConfigEditor] = useState<boolean>(false);
+  const [smtpCfgHost, setSmtpCfgHost] = useState<string>('smtp.gmail.com');
+  const [smtpCfgPort, setSmtpCfgPort] = useState<string>('587');
+  const [smtpCfgUser, setSmtpCfgUser] = useState<string>('');
+  const [smtpCfgPass, setSmtpCfgPass] = useState<string>('');
+  const [smtpCfgFrom, setSmtpCfgFrom] = useState<string>('');
+  const [showSmtpCfgPass, setShowSmtpCfgPass] = useState<boolean>(false);
+  const [savingSmtpCfg, setSavingSmtpCfg] = useState<boolean>(false);
+  const [smtpCfgSaveMsg, setSmtpCfgSaveMsg] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
 
   const fetchSmtpStatus = async (forceRefresh = false) => {
     setSmtpLoading(true);
@@ -490,36 +509,129 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       const headers = await getAuthHeaders(false);
       let data: any = null;
       try {
-        data = await fetchWithCache('/api/admin/smtp-status', { headers }, 120000, forceRefresh);
+        data = await fetchWithCache('/api/admin/smtp-status', { headers }, 30000, forceRefresh);
       } catch {
         const res = await fetch('/api/admin/smtp-status', { headers }).catch(() => null);
         if (res && res.ok) {
           data = await res.json().catch(() => null);
-        } else {
-          const credRes = await fetch('/api/cloudflare/credentials', { headers }).catch(() => null);
-          if (credRes && credRes.ok) {
-            const credData = await credRes.json().catch(() => null);
-            const c = credData?.credentials;
-            if (c) {
-              data = {
-                configured: Boolean(c.SMTP_USER?.raw && c.SMTP_PASS?.isSet),
-                host: c.SMTP_HOST?.raw || 'smtp.gmail.com',
-                port: c.SMTP_PORT?.raw || '587',
-                user: c.SMTP_USER?.raw || 'Not Set',
-                hasPass: Boolean(c.SMTP_PASS?.isSet),
-                from: c.SMTP_FROM?.raw || 'Tony Gists SmartTest Hub <system-gatekeeper@tonygists.com>'
-              };
-            }
-          }
         }
       }
       if (data && !data.error) {
         setSmtpStatus(data);
+        if (data.host) setSmtpCfgHost(String(data.host));
+        if (data.port) setSmtpCfgPort(String(data.port));
+        if (data.user) setSmtpCfgUser(String(data.user));
+        if (data.from && !String(data.from).toLowerCase().includes('system-gatekeeper@tonygists.com')) {
+          setSmtpCfgFrom(String(data.from));
+        }
+      } else if (data?.error) {
+        setSmtpStatus({
+          configured: false,
+          statusCode: data.statusCode || 'CONNECTION_FAILED',
+          statusMessage: data.error,
+          connectionStatus: 'Configuration Error',
+          authStatus: 'Not Verified',
+          encryptionMethod: 'STARTTLS (Port 587)',
+          host: 'smtp.gmail.com',
+          port: '587',
+          user: '',
+          senderConfigured: false,
+          hasPass: false,
+          from: '',
+          error: data.error
+        });
       }
     } catch (err) {
       console.error("Error fetching SMTP status:", err);
     } finally {
       setSmtpLoading(false);
+    }
+  };
+
+  const fetchEmailLogs = async (statusOverride?: string, searchOverride?: string) => {
+    setEmailLogsLoading(true);
+    try {
+      const headers = await getAuthHeaders(false);
+      const statusParam = statusOverride !== undefined ? statusOverride : emailLogStatusFilter;
+      const searchParam = searchOverride !== undefined ? searchOverride : emailLogSearch;
+      const params = new URLSearchParams({ limit: '40' });
+      if (statusParam) params.set('status', statusParam);
+      if (searchParam.trim()) params.set('search', searchParam.trim());
+      const res = await fetch(`/api/admin/email-logs?${params.toString()}`, { headers });
+      const data = await res.json().catch(() => null);
+      if (res.ok && data?.success) {
+        setEmailLogs(Array.isArray(data.logs) ? data.logs : []);
+        if (data.stats) setEmailLogsStats(data.stats);
+      }
+    } catch (err) {
+      console.warn('Error fetching email logs:', err);
+    } finally {
+      setEmailLogsLoading(false);
+    }
+  };
+
+  const handleRetryEmailLog = async (logId: string) => {
+    setRetryingLogId(logId);
+    setRetryFeedback(null);
+    try {
+      const headers = await getAuthHeaders(true);
+      const res = await fetch('/api/admin/email-logs/retry', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ logId })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        setRetryFeedback({ type: 'success', text: data.message || 'Email re-delivered successfully.' });
+      } else {
+        setRetryFeedback({ type: 'error', text: data?.error || 'Retry failed.' });
+      }
+      await Promise.all([fetchEmailLogs(), fetchSmtpStatus(true)]);
+    } catch (err: any) {
+      setRetryFeedback({ type: 'error', text: err?.message || 'Network error retrying email.' });
+    } finally {
+      setRetryingLogId(null);
+    }
+  };
+
+  const handleSaveSmtpConfig = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSmtpCfgSaveMsg(null);
+    const cleanUser = smtpCfgUser.trim();
+    if (!cleanUser || !cleanUser.includes('@')) {
+      setSmtpCfgSaveMsg({ type: 'error', text: 'Enter a valid sender Gmail address (e.g. tonygists2@gmail.com).' });
+      return;
+    }
+    setSavingSmtpCfg(true);
+    try {
+      const headers = await getAuthHeaders(true);
+      const payload: Record<string, string> = {
+        SMTP_HOST: smtpCfgHost.trim() || 'smtp.gmail.com',
+        SMTP_PORT: smtpCfgPort.trim() || '587',
+        SMTP_USER: cleanUser,
+        SMTP_FROM: smtpCfgFrom.trim() || `Tonygists Forms <${cleanUser}>`
+      };
+      if (smtpCfgPass.trim() && !smtpCfgPass.includes('••••')) {
+        payload.SMTP_PASS = smtpCfgPass.trim();
+      }
+      const res = await fetch('/api/cloudflare/credentials', {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload)
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data?.success) {
+        clearApiCache('/api/admin/smtp-status');
+        setSmtpCfgPass('');
+        setSmtpCfgSaveMsg({ type: 'success', text: 'SMTP credentials saved & verified. Re-scanning connection...' });
+        await fetchSmtpStatus(true);
+      } else {
+        setSmtpCfgSaveMsg({ type: 'error', text: data?.error || 'Failed to save SMTP credentials.' });
+      }
+    } catch (err: any) {
+      setSmtpCfgSaveMsg({ type: 'error', text: err?.message || 'Network error saving SMTP credentials.' });
+    } finally {
+      setSavingSmtpCfg(false);
     }
   };
 
@@ -534,13 +646,11 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         headers,
         body: JSON.stringify({ testEmail: testEmailInput.trim() })
       });
-      const data = await res.json().catch(() => ({ status: 'error', error: 'Invalid response from server' }));
+      const data = await res.json().catch(() => ({ status: 'error', statusCode: 'CONNECTION_FAILED', statusLabel: 'CONNECTION FAILED', error: 'Invalid response from server' }));
       setTestEmailResult(data);
-      if (data.status === 'success') {
-        fetchSmtpStatus(true);
-      }
+      await Promise.all([fetchSmtpStatus(true), fetchEmailLogs()]);
     } catch (err: any) {
-      setTestEmailResult({ status: 'error', error: err.message || String(err) });
+      setTestEmailResult({ status: 'error', statusCode: 'CONNECTION_FAILED', statusLabel: 'CONNECTION FAILED', error: err.message || String(err) });
     } finally {
       setSendingTestEmail(false);
     }
@@ -1092,10 +1202,10 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     }
   };
 
-  // Fetch SMTP status and live D1/R2 recovery report when viewing admin diagnostic tabs
   useEffect(() => {
     if (activeTab === 'superAdmin') {
-      fetchSmtpStatus();
+      fetchSmtpStatus(true);
+      fetchEmailLogs();
       fetchRecoveryReport();
     } else if (activeTab === 'overview' || activeTab === 'backupRestore') {
       fetchRecoveryReport();
@@ -1274,25 +1384,49 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       setCertSuccessMsg(`Certificate ${certDoc.certificateNumber} distributed successfully to ${certDoc.studentName}!${certDoc.schoolName ? ` [School: ${certDoc.schoolName}]` : ''}`);
       setTimeout(() => setCertSuccessMsg(''), 6000);
 
-      // Dispatch automated email notification to student via server endpoint
+      // Dispatch automated email notification with Certificate PDF to student via server endpoint
       try {
-        await fetch('/api/auth/notify-email', {
+        const [authHeaders, pdfBase64] = await Promise.all([
+          getAuthHeaders(true),
+          generateCertificatePdfBase64(certDoc).catch(() => '')
+        ]);
+        const safeCertFilename = `${certDoc.studentName.replace(/[^a-zA-Z0-9_-]/g, '_')}_Certificate_${certDoc.certificateNumber}.pdf`;
+        const certMailRes = await fetch('/api/auth/notify-email', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: authHeaders,
           body: JSON.stringify({
             email: certDoc.studentEmail,
             name: certDoc.studentName,
             type: 'certificate',
+            certificateId: certId,
+            studentId: certDoc.studentId,
             courseTitle: certDoc.courseTitle,
             certificateNumber: certDoc.certificateNumber,
             grade: certDoc.grade,
             scorePercent: certDoc.scorePercent,
             remarks: certDoc.remarks,
-            schoolName: certDoc.schoolName
+            schoolName: certDoc.schoolName,
+            pdfBase64,
+            pdfFilename: safeCertFilename,
+            idempotencyKey: `cert_${certId}`
           })
         });
-      } catch (emailErr) {
+        const certMailData = await certMailRes.json().catch(() => null);
+        if (certMailRes.ok && certMailData?.status === 'success') {
+          setCertSuccessMsg(
+            `Certificate ${certDoc.certificateNumber} issued to ${certDoc.studentName} and email notification sent to ${certDoc.studentEmail}!`
+          );
+        } else {
+          setCertSuccessMsg(
+            `Certificate ${certDoc.certificateNumber} issued to ${certDoc.studentName}. (Email failed: ${certMailData?.error || certMailData?.message || 'Check SMTP configuration'})`
+          );
+        }
+        fetchEmailLogs();
+      } catch (emailErr: any) {
         console.error("Automated email dispatch failed but certificate was generated:", emailErr);
+        setCertSuccessMsg(
+          `Certificate ${certDoc.certificateNumber} issued to ${certDoc.studentName}. (Email notice: ${emailErr?.message || 'Email delivery failed'})`
+        );
       }
 
       // Reset form fields
@@ -1370,18 +1504,20 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       // Trigger approval notification email
       const targetUser = [...students, ...allAdmins].find(u => u.uid === uid);
       if (targetUser && targetUser.email) {
-        fetch('/api/auth/notify-email', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: targetUser.email,
-            name: targetUser.name,
-            type: 'approved',
-            regNumber: targetUser.regNumber || 'N/A',
-            role: targetUser.role,
-            department: targetUser.department || ''
+        getAuthHeaders(true).then((authHeaders) =>
+          fetch('/api/auth/notify-email', {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({
+              email: targetUser.email,
+              name: targetUser.name,
+              type: 'approved',
+              regNumber: targetUser.regNumber || 'N/A',
+              role: targetUser.role,
+              department: targetUser.department || ''
+            })
           })
-        })
+        )
         .then(res => res.json())
         .then(data => {
           console.log("Approval notification status:", data);
@@ -1406,18 +1542,20 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       // Trigger decline notification email
       const targetUser = [...students, ...allAdmins].find(u => u.uid === uid);
       if (targetUser && targetUser.email) {
-        fetch('/api/auth/notify-email', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: targetUser.email,
-            name: targetUser.name,
-            type: 'declined',
-            regNumber: targetUser.regNumber || 'N/A',
-            role: targetUser.role,
-            department: targetUser.department || ''
+        getAuthHeaders(true).then((authHeaders) =>
+          fetch('/api/auth/notify-email', {
+            method: 'POST',
+            headers: authHeaders,
+            body: JSON.stringify({
+              email: targetUser.email,
+              name: targetUser.name,
+              type: 'declined',
+              regNumber: targetUser.regNumber || 'N/A',
+              role: targetUser.role,
+              department: targetUser.department || ''
+            })
           })
-        })
+        )
         .then(res => res.json())
         .then(data => {
           console.log("Decline notification status:", data);
@@ -2442,33 +2580,65 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       }
       refreshAllSnapshotListeners();
 
-      // Notify registered candidate of their brand new PIN
-      if (!editingPinId && (assignedToType === 'candidate' || assignedToType === 'admin') && normalizedEmail) {
-        const matchedStudent = students.find(s => s.email?.toLowerCase().trim() === normalizedEmail);
-        if (matchedStudent) {
+      // Notify designated recipient of their newly assigned PIN (preserve saved PIN even if email fails)
+      let pinEmailFeedback = '';
+      const hasValidRecipientEmail = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail);
+      const shouldEmailPin =
+        !editingPinId &&
+        hasValidRecipientEmail &&
+        (assignedToType === 'candidate' || assignedToType === 'admin' || assignedToType === 'general');
+
+      if (shouldEmailPin) {
+        const matchedRecipient =
+          [...students, ...allAdmins].find(u => u.email?.toLowerCase().trim() === normalizedEmail) ||
+          studentRecords.find(r => r.email?.toLowerCase().trim() === normalizedEmail);
+        const recipientName =
+          (matchedRecipient as any)?.fullName ||
+          (matchedRecipient as any)?.name ||
+          normalizedEmail.split('@')[0] ||
+          'Recipient';
+
+        if ((matchedRecipient as any)?.uid) {
           await addDoc(collection(db, 'notifications'), {
-            recipientId: matchedStudent.uid || '',
+            recipientId: (matchedRecipient as any).uid || '',
             recipientEmail: normalizedEmail,
             title: '🔑 New Examination Access PIN Assigned',
-            message: `Dear ${matchedStudent.fullName || matchedStudent.name || 'Candidate'}, a new secure CBT Access PIN has been generated and assigned to you: ${finalPinCode}. Use this PIN to authenticate on your dashboard.`,
+            message: `Dear ${recipientName}, a new secure CBT Access PIN has been generated and assigned to you: ${finalPinCode}. Use this PIN to authenticate on your dashboard.`,
             createdAt: nowIso,
             readBy: []
           }).catch(err => console.error('Database notification creation failed:', err));
+        }
 
-          await fetch('/api/auth/notify-email', {
+        try {
+          const pinHeaders = await getAuthHeaders(true);
+          const pinMailRes = await fetch('/api/auth/notify-email', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: pinHeaders,
             body: JSON.stringify({
               email: normalizedEmail,
-              name: matchedStudent.fullName || matchedStudent.name || 'Candidate',
+              name: recipientName,
               type: 'pin_assigned',
-              pinCode: finalPinCode
+              pinCode: finalPinCode,
+              usageLimit: pinPayload.usageLimit,
+              expiresAt: pinPayload.expiresAt,
+              assignedToType,
+              idempotencyKey: `pin_${finalPinCode}`
             })
-          }).catch(err => console.error('SMTP email dispatch failed:', err));
+          });
+          const pinMailData = await pinMailRes.json().catch(() => null);
+          if (pinMailRes.ok && pinMailData?.status === 'success') {
+            pinEmailFeedback = ` Email notification sent to ${normalizedEmail}.`;
+          } else {
+            pinEmailFeedback = ` (Email delivery failed: ${pinMailData?.error || pinMailData?.message || 'Check SMTP configuration'})`;
+          }
+          fetchEmailLogs();
+        } catch (err: any) {
+          console.error('SMTP email dispatch failed:', err);
+          pinEmailFeedback = ` (Email delivery failed: ${err?.message || 'Network error'})`;
         }
       }
 
-      setPinSuccess(`PIN ${finalPinCode} successfully ${editingPinId ? 'updated' : 'saved & authorized'}!`);
+      setPinSuccess(`PIN ${finalPinCode} successfully ${editingPinId ? 'updated' : 'saved & authorized'}!${pinEmailFeedback}`);
 
       // Reset Form
       setPinCode('');
@@ -2559,35 +2729,48 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
           notes: 'Bulk assigned to candidate'
         });
 
-        // Find registered student to send portal dashboard & email notifications
-        const matchedStudent = students.find(s => s.email?.toLowerCase().trim() === targetEmail);
-        if (matchedStudent) {
-          // 1. Dashboard Notification
+        const matchedRecipient =
+          [...students, ...allAdmins].find(u => u.email?.toLowerCase().trim() === targetEmail) ||
+          studentRecords.find(r => r.email?.toLowerCase().trim() === targetEmail);
+        const recipientName =
+          (matchedRecipient as any)?.fullName ||
+          (matchedRecipient as any)?.name ||
+          targetEmail.split('@')[0] ||
+          'Candidate';
+
+        if ((matchedRecipient as any)?.uid) {
           await addDoc(collection(db, 'notifications'), {
-            recipientId: matchedStudent.uid,
+            recipientId: (matchedRecipient as any).uid,
             recipientEmail: targetEmail,
             title: '🔑 New Examination Access PIN Assigned',
-            message: `Dear ${matchedStudent.fullName || matchedStudent.name || 'Candidate'}, a new secure CBT Access PIN has been generated and assigned to you: ${code}. Use this PIN to authenticate on your dashboard.`,
+            message: `Dear ${recipientName}, a new secure CBT Access PIN has been generated and assigned to you: ${code}. Use this PIN to authenticate on your dashboard.`,
             createdAt: new Date().toISOString(),
             readBy: []
           }).catch(err => console.error("Database notification creation failed:", err));
-
-          // 2. SMTP Email Notification
-          await fetch('/api/auth/notify-email', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              email: targetEmail,
-              name: matchedStudent.fullName || matchedStudent.name || 'Candidate',
-              type: 'pin_assigned',
-              pinCode: code
-            })
-          }).catch(err => console.error("SMTP email dispatch failed:", err));
         }
+
+        const pinHeaders = await getAuthHeaders(true);
+        const pinExpiry = bulkPinExpiresAt ? normalizePinExpiryInput(bulkPinExpiresAt) : '';
+        const bulkLimit = Number(bulkPinUsageLimit) || 1;
+        await fetch('/api/auth/notify-email', {
+          method: 'POST',
+          headers: pinHeaders,
+          body: JSON.stringify({
+            email: targetEmail,
+            name: recipientName,
+            type: 'pin_assigned',
+            pinCode: code,
+            usageLimit: bulkLimit,
+            expiresAt: pinExpiry,
+            assignedToType: 'candidate',
+            idempotencyKey: `pin_${code}`
+          })
+        }).catch(err => console.error("SMTP email dispatch failed:", err));
       });
 
       await Promise.all(batchPromises);
-      alert(`Successfully generated and assigned individual PINs to ${selectedCandidates.length} candidate(s).`);
+      fetchEmailLogs();
+      alert(`Successfully generated and assigned individual PINs to ${selectedCandidates.length} candidate(s) and dispatched PIN emails.`);
       setSelectedCandidates([]);
       setShowBulkAssignModal(false);
     } catch (err: any) {
@@ -2601,7 +2784,6 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     e.preventDefault();
     if (!quickAssignCandidate) return;
 
-    // Generate random unique PIN
     const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
     let code = 'PIN-';
     for (let i = 0; i < 6; i++) {
@@ -2610,6 +2792,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
 
     try {
       const targetEmail = quickAssignCandidate.email.toLowerCase().trim();
+      const normalizedQuickExpiry = pinExpiresAt ? normalizePinExpiryInput(pinExpiresAt) : '';
+      const quickLimit = Number(pinUsageLimit) || 1;
       const pinRef = doc(db, 'accessPins', code);
       await setDoc(pinRef, {
         pinCode: code,
@@ -2619,41 +2803,62 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         schoolId: '',
         createdBy: adminUser.email,
         createdAt: new Date().toISOString(),
-        expiresAt: pinExpiresAt ? normalizePinExpiryInput(pinExpiresAt) : '',
+        expiresAt: normalizedQuickExpiry,
         status: 'active',
-        usageLimit: Number(pinUsageLimit) || 1,
+        usageLimit: quickLimit,
         usedCount: 0,
         usedBy: [],
         notes: `Quick assigned to ${quickAssignCandidate.name}`
       });
 
-      // Find registered student to send portal dashboard & email notifications
-      const matchedStudent = students.find(s => s.email?.toLowerCase().trim() === targetEmail);
-      if (matchedStudent) {
-        // 1. Dashboard Notification
+      const matchedRecipient =
+        [...students, ...allAdmins].find(u => u.email?.toLowerCase().trim() === targetEmail) ||
+        studentRecords.find(r => r.email?.toLowerCase().trim() === targetEmail);
+      const recipientName =
+        (matchedRecipient as any)?.fullName ||
+        (matchedRecipient as any)?.name ||
+        quickAssignCandidate.name ||
+        targetEmail.split('@')[0];
+
+      if ((matchedRecipient as any)?.uid) {
         await addDoc(collection(db, 'notifications'), {
-          recipientId: matchedStudent.uid,
+          recipientId: (matchedRecipient as any).uid,
           recipientEmail: targetEmail,
           title: '🔑 New Examination Access PIN Assigned',
-          message: `Dear ${matchedStudent.fullName || matchedStudent.name || 'Candidate'}, a new secure CBT Access PIN has been generated and assigned to you: ${code}. Use this PIN to authenticate on your dashboard.`,
+          message: `Dear ${recipientName}, a new secure CBT Access PIN has been generated and assigned to you: ${code}. Use this PIN to authenticate on your dashboard.`,
           createdAt: new Date().toISOString(),
           readBy: []
         }).catch(err => console.error("Database notification creation failed:", err));
-
-        // 2. SMTP Email Notification
-        await fetch('/api/auth/notify-email', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            email: targetEmail,
-            name: matchedStudent.fullName || matchedStudent.name || 'Candidate',
-            type: 'pin_assigned',
-            pinCode: code
-          })
-        }).catch(err => console.error("SMTP email dispatch failed:", err));
       }
 
-      alert(`Access PIN ${code} successfully assigned to ${quickAssignCandidate.name}!`);
+      let quickMailNote = '';
+      try {
+        const pinHeaders = await getAuthHeaders(true);
+        const pinMailRes = await fetch('/api/auth/notify-email', {
+          method: 'POST',
+          headers: pinHeaders,
+          body: JSON.stringify({
+            email: targetEmail,
+            name: recipientName,
+            type: 'pin_assigned',
+            pinCode: code,
+            usageLimit: quickLimit,
+            expiresAt: normalizedQuickExpiry,
+            assignedToType: 'candidate',
+            idempotencyKey: `pin_${code}`
+          })
+        });
+        const pinMailData = await pinMailRes.json().catch(() => null);
+        quickMailNote = pinMailRes.ok && pinMailData?.status === 'success'
+          ? `\nEmail notification delivered to ${targetEmail}.`
+          : `\nEmail delivery warning: ${pinMailData?.error || pinMailData?.message || 'Check SMTP configuration'}`;
+        fetchEmailLogs();
+      } catch (err: any) {
+        console.error("SMTP email dispatch failed:", err);
+        quickMailNote = `\nEmail delivery warning: ${err?.message || 'Network error'}`;
+      }
+
+      alert(`Access PIN ${code} successfully assigned to ${quickAssignCandidate.name}!${quickMailNote}`);
       setQuickAssignCandidate(null);
       setPinExpiresAt('');
       setPinUsageLimit(1);
@@ -4378,9 +4583,10 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
           let emailDelivered = false;
           let emailErrorText = '';
           try {
+            const transcriptHeaders = await getAuthHeaders(true);
             const emailRes = await fetch('/api/auth/notify-email', {
               method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
+              headers: transcriptHeaders,
               body: JSON.stringify({
                 email: targetEmail,
                 name: studentName,
@@ -4396,18 +4602,21 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
                 regNumber: resolvedRegNumber,
                 department: resolvedDept,
                 resultId: activeReportResult.id,
+                studentId: activeReportResult.studentId,
                 examId: activeReportResult.examId,
                 responses: activeReportResult.responses || {},
                 questions: questionsToUse || [],
                 pdfBase64: pdfBase64,
-                pdfFilename: `${studentName.replace(/[^a-zA-Z0-9_-]/g, '_')}_CBT_Official_Transcript.pdf`
+                pdfFilename: `${studentName.replace(/[^a-zA-Z0-9_-]/g, '_')}_CBT_Official_Transcript.pdf`,
+                idempotencyKey: `transcript_${activeReportResult.id}`
               })
             });
             const emailData = await emailRes.json().catch(() => null);
+            fetchEmailLogs();
             if (emailRes.ok && emailData?.status === 'success') {
               emailDelivered = true;
             } else {
-              emailErrorText = emailData?.message || emailData?.error || 'Email delivery failed';
+              emailErrorText = emailData?.error || emailData?.message || 'Email delivery failed';
             }
           } catch (netErr: any) {
             emailErrorText = netErr.message || 'Network error';
@@ -4416,7 +4625,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
           if (emailDelivered) {
             alert(`Transcript shared and successfully delivered to student email (${targetEmail})!`);
           } else {
-            alert(`Transcript shared and released to student portal! (Email delivery status: ${emailErrorText || 'Notification queued'})`);
+            alert(`Transcript shared and released to student portal! (Email delivery failed: ${emailErrorText || 'Check SMTP configuration'})`);
           }
         } else {
           alert('Transcript shared and released to student portal! (Note: No student email found on record to dispatch email)');
@@ -12409,48 +12618,214 @@ Answer: A`}
                       </div>
                     </div>
 
-                    {/* 🔒 SMTP Gatekeeper Diagnostics & Connection Test */}
+                    {/* 🔒 Live Gmail SMTP Gatekeeper Diagnostics & Delivery Pipeline */}
                     <div className="bg-white p-6 rounded-2xl border border-neutral-200 shadow-xs space-y-4">
-                      <h3 className="text-xs font-black text-slate-800 uppercase tracking-wider flex items-center gap-1.5 border-b pb-2">
-                        <Mail className="h-4 w-4 text-indigo-600 animate-pulse" />
-                        <span>🔒 SMTP Gatekeeper Diagnostics</span>
-                      </h3>
+                      <div className="flex flex-wrap items-center justify-between gap-2 border-b pb-2.5">
+                        <h3 className="text-xs font-black text-slate-800 uppercase tracking-wider flex items-center gap-1.5">
+                          <Mail className="h-4 w-4 text-indigo-600" />
+                          <span>🔒 SMTP Gatekeeper Diagnostics</span>
+                        </h3>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => setShowSmtpConfigEditor(v => !v)}
+                            className="text-[10px] font-bold px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 cursor-pointer flex items-center gap-1"
+                          >
+                            <Settings className="h-3 w-3" />
+                            <span>{showSmtpConfigEditor ? 'Hide Settings' : 'Configure SMTP'}</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => { fetchSmtpStatus(true); fetchEmailLogs(); }}
+                            disabled={smtpLoading}
+                            className="text-[10px] font-bold px-2.5 py-1 rounded-lg border border-neutral-200 hover:bg-neutral-50 text-neutral-700 cursor-pointer disabled:opacity-50"
+                          >
+                            {smtpLoading ? 'Scanning...' : 'Refresh'}
+                          </button>
+                        </div>
+                      </div>
                       <p className="text-neutral-500 text-[11px] leading-relaxed font-sans">
-                        Verify system SMTP configuration state dynamically to ensure automated student signup and admin alerts deliver successfully.
+                        Live STARTTLS handshake verification, Gmail sender diagnostics, test dispatch, and persistent delivery logs.
                       </p>
+
+                      {showSmtpConfigEditor && (
+                        <form onSubmit={handleSaveSmtpConfig} className="p-3.5 bg-slate-50 border border-slate-200 rounded-xl space-y-2.5 text-xs">
+                          <div className="flex items-center justify-between">
+                            <span className="text-[11px] font-extrabold text-slate-800 uppercase tracking-wide flex items-center gap-1.5">
+                              <Key className="h-3.5 w-3.5 text-emerald-600" />
+                              Configure Gmail SMTP Credentials
+                            </span>
+                            <button type="button" onClick={() => setShowSmtpConfigEditor(false)} className="text-slate-400 hover:text-slate-600 cursor-pointer">
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-600 mb-0.5">SMTP Host</label>
+                              <input
+                                type="text"
+                                value={smtpCfgHost}
+                                onChange={(e) => setSmtpCfgHost(e.target.value)}
+                                placeholder="smtp.gmail.com"
+                                className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-white border border-slate-200 rounded-lg"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-600 mb-0.5">SMTP Port</label>
+                              <input
+                                type="text"
+                                value={smtpCfgPort}
+                                onChange={(e) => setSmtpCfgPort(e.target.value)}
+                                placeholder="587"
+                                className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-white border border-slate-200 rounded-lg"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-600 mb-0.5">Sender Gmail Address (SMTP_USER)</label>
+                              <input
+                                type="email"
+                                required
+                                value={smtpCfgUser}
+                                onChange={(e) => setSmtpCfgUser(e.target.value)}
+                                placeholder="tonygists2@gmail.com"
+                                className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-white border border-slate-200 rounded-lg"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-[10px] font-bold text-slate-600 mb-0.5">Google App Password (leave blank to keep)</label>
+                              <div className="relative">
+                                <input
+                                  type={showSmtpCfgPass ? 'text' : 'password'}
+                                  value={smtpCfgPass}
+                                  onChange={(e) => setSmtpCfgPass(e.target.value)}
+                                  placeholder={smtpStatus?.hasPass ? '•••••••••••• (Installed)' : '16-char Google App Password'}
+                                  className="w-full pr-8 px-2.5 py-1.5 text-[11px] font-mono bg-white border border-slate-200 rounded-lg"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => setShowSmtpCfgPass(v => !v)}
+                                  className="absolute right-2 top-1.5 text-slate-400 hover:text-slate-600 cursor-pointer"
+                                >
+                                  {showSmtpCfgPass ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                                </button>
+                              </div>
+                            </div>
+                            <div className="sm:col-span-2">
+                              <label className="block text-[10px] font-bold text-slate-600 mb-0.5">Sender Display Name & Address (SMTP_FROM)</label>
+                              <input
+                                type="text"
+                                value={smtpCfgFrom}
+                                onChange={(e) => setSmtpCfgFrom(e.target.value)}
+                                placeholder="Tonygists Forms <tonygists2@gmail.com>"
+                                className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-white border border-slate-200 rounded-lg"
+                              />
+                            </div>
+                          </div>
+                          {smtpCfgSaveMsg && (
+                            <p className={`text-[11px] font-semibold ${smtpCfgSaveMsg.type === 'success' ? 'text-emerald-700' : 'text-rose-600'}`}>
+                              {smtpCfgSaveMsg.text}
+                            </p>
+                          )}
+                          <button
+                            type="submit"
+                            disabled={savingSmtpCfg}
+                            className="w-full py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] cursor-pointer disabled:opacity-50"
+                          >
+                            {savingSmtpCfg ? 'Saving & Verifying...' : 'Save & Verify Live SMTP Connection'}
+                          </button>
+                        </form>
+                      )}
 
                       <div className="space-y-2.5 bg-neutral-50 border border-neutral-200 rounded-xl p-3.5 text-xs font-sans">
                         {smtpLoading ? (
-                          <div className="py-2.5 text-center text-neutral-400 text-[11px] font-mono animate-pulse">Scanning server status...</div>
+                          <div className="py-2.5 text-center text-neutral-400 text-[11px] font-mono animate-pulse">Running live SMTP STARTTLS verification...</div>
                         ) : smtpStatus ? (
-                          <div className="space-y-2">
+                          <div className="space-y-2.5">
                             <div className="flex items-center justify-between border-b border-neutral-200 pb-2 text-[11px]">
-                              <span className="text-neutral-400">Connection State:</span>
-                              <span className={`font-black px-2 py-0.5 rounded-full text-[9px] ${smtpStatus.configured ? 'bg-emerald-100 text-emerald-800 border border-emerald-200' : 'bg-amber-100 text-amber-800 border border-amber-200 animate-pulse'}`}>
-                                {smtpStatus.configured ? 'ACTIVE / REAL SMTP' : 'MOCKED / DEMO MODE'}
+                              <span className="text-neutral-500 font-semibold">Connection Status:</span>
+                              <span className={`font-black px-2.5 py-0.5 rounded text-[10px] tracking-wide ${
+                                smtpStatus.statusCode === 'CONNECTED' || smtpStatus.configured
+                                  ? 'bg-emerald-100 text-emerald-800 border border-emerald-200'
+                                  : smtpStatus.statusCode === 'SENDER_NOT_CONFIGURED'
+                                  ? 'bg-amber-100 text-amber-900 border border-amber-200'
+                                  : 'bg-rose-100 text-rose-800 border border-rose-200'
+                              }`}>
+                                {smtpStatus.statusCode
+                                  ? String(smtpStatus.statusCode).replace(/_/g, ' ')
+                                  : (smtpStatus.configured ? 'CONNECTED' : 'CONNECTION FAILED')}
                               </span>
                             </div>
                             <div className="space-y-1.5">
-                              <div className="grid grid-cols-4 gap-1.5 text-[11px]">
-                                <span className="text-neutral-400">Host Server:</span>
-                                <span className="col-span-3 font-mono text-neutral-800 font-semibold truncate select-all">{smtpStatus.host}</span>
+                              <div className="grid grid-cols-5 gap-1.5 text-[11px]">
+                                <span className="col-span-2 text-neutral-500">SMTP Host:</span>
+                                <span className="col-span-3 font-mono text-neutral-800 font-semibold truncate select-all">{smtpStatus.host || 'smtp.gmail.com'}</span>
                               </div>
-                              <div className="grid grid-cols-4 gap-1.5 text-[11px]">
-                                <span className="text-neutral-400">Port Index:</span>
-                                <span className="col-span-3 font-mono text-neutral-800 font-semibold">{smtpStatus.port}</span>
+                              <div className="grid grid-cols-5 gap-1.5 text-[11px]">
+                                <span className="col-span-2 text-neutral-500">SMTP Port:</span>
+                                <span className="col-span-3 font-mono text-neutral-800 font-semibold">{smtpStatus.port || '587'}</span>
                               </div>
-                              <div className="grid grid-cols-4 gap-1.5 text-[11px]">
-                                <span className="text-neutral-400">Sender Auth:</span>
-                                <span className="col-span-3 font-mono text-neutral-800 font-semibold truncate select-all" title={smtpStatus.user}>{smtpStatus.user}</span>
+                              <div className="grid grid-cols-5 gap-1.5 text-[11px]">
+                                <span className="col-span-2 text-neutral-500">Encryption Method:</span>
+                                <span className="col-span-3 font-mono text-neutral-800 font-semibold">{smtpStatus.encryptionMethod || 'STARTTLS (Port 587)'}</span>
                               </div>
-                              <div className="grid grid-cols-4 gap-1.5 text-[11px]">
-                                <span className="text-neutral-400">Auth Secret:</span>
-                                <span className="col-span-3 font-mono font-bold text-neutral-600">{smtpStatus.hasPass ? '•••••••••••• (Installed)' : 'Missing (Real dispatch disabled)'}</span>
+                              <div className="grid grid-cols-5 gap-1.5 text-[11px]">
+                                <span className="col-span-2 text-neutral-500">Sender Email:</span>
+                                <span className={`col-span-3 font-mono font-semibold truncate select-all ${smtpStatus.user ? 'text-neutral-800' : 'text-rose-600'}`} title={smtpStatus.user || 'Missing'}>
+                                  {smtpStatus.user ? smtpStatus.user : 'Missing — Click "Configure SMTP"'}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-5 gap-1.5 text-[11px]">
+                                <span className="col-span-2 text-neutral-500">Auth Status:</span>
+                                <span className={`col-span-3 font-semibold ${smtpStatus.configured ? 'text-emerald-700' : 'text-rose-700'}`}>
+                                  {smtpStatus.authStatus || (smtpStatus.configured ? 'Authenticated' : 'Not Authenticated')}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-5 gap-1.5 text-[11px]">
+                                <span className="col-span-2 text-neutral-500">Auth Secret:</span>
+                                <span className="col-span-3 font-mono font-bold text-neutral-600">{smtpStatus.hasPass ? '•••••••••••• (Installed)' : 'Missing (Password required)'}</span>
+                              </div>
+                              <div className="grid grid-cols-5 gap-1.5 text-[11px]">
+                                <span className="col-span-2 text-neutral-500">Last Successful Test:</span>
+                                <span className="col-span-3 text-neutral-700 text-[10px]">
+                                  {smtpStatus.lastSuccessfulTest?.timestamp
+                                    ? `${new Date(smtpStatus.lastSuccessfulTest.timestamp).toLocaleString()} (${smtpStatus.lastSuccessfulTest.recipient || 'Verified'})`
+                                    : 'None recorded yet'}
+                                </span>
+                              </div>
+                              <div className="grid grid-cols-5 gap-1.5 text-[11px]">
+                                <span className="col-span-2 text-neutral-500">Last Failed Attempt:</span>
+                                <span className="col-span-3 text-rose-700 text-[10px] truncate" title={smtpStatus.lastFailedAttempt?.error || ''}>
+                                  {smtpStatus.lastFailedAttempt?.timestamp
+                                    ? `${new Date(smtpStatus.lastFailedAttempt.timestamp).toLocaleString()} — ${smtpStatus.lastFailedAttempt.error}`
+                                    : 'None'}
+                                </span>
+                              </div>
+                            </div>
+
+                            {smtpStatus.error && (
+                              <div className="p-2 bg-rose-50 border border-rose-200 rounded-lg text-[10px] text-rose-800 font-medium">
+                                {smtpStatus.error}
+                              </div>
+                            )}
+
+                            {/* Delivery Queue Counters */}
+                            <div className="grid grid-cols-3 gap-2 pt-2 border-t border-neutral-200 text-center">
+                              <div className="bg-white border border-neutral-200 rounded-lg py-1.5 px-2">
+                                <div className="text-[9px] font-bold uppercase text-neutral-400">Delivered</div>
+                                <div className="text-sm font-black text-emerald-600">{emailLogsStats.delivered ?? smtpStatus.stats?.delivered ?? 0}</div>
+                              </div>
+                              <div className="bg-white border border-neutral-200 rounded-lg py-1.5 px-2">
+                                <div className="text-[9px] font-bold uppercase text-neutral-400">Queue</div>
+                                <div className="text-sm font-black text-amber-600">{emailLogsStats.pending ?? smtpStatus.stats?.pending ?? 0}</div>
+                              </div>
+                              <div className="bg-white border border-neutral-200 rounded-lg py-1.5 px-2">
+                                <div className="text-[9px] font-bold uppercase text-neutral-400">Failed</div>
+                                <div className="text-sm font-black text-rose-600">{emailLogsStats.failed ?? smtpStatus.stats?.failed ?? 0}</div>
                               </div>
                             </div>
                           </div>
                         ) : (
-                          <div className="py-2 text-center text-rose-500 text-[11px] font-bold">Failed to retrieve configuration logs.</div>
+                          <div className="py-2 text-center text-rose-500 text-[11px] font-bold">Failed to retrieve SMTP configuration diagnostics.</div>
                         )}
                       </div>
 
@@ -12474,21 +12849,136 @@ Answer: A`}
                           </button>
                         </div>
                         {testEmailResult && (
-                          <div className={`p-3 rounded-lg text-[11px] leading-relaxed border ${testEmailResult.status === 'success' ? 'bg-emerald-50 text-emerald-900 border-emerald-200' : 'bg-rose-50 text-rose-900 border-rose-200 font-mono'}`}>
+                          <div className={`p-3 rounded-lg text-[11px] leading-relaxed border ${
+                            testEmailResult.status === 'success'
+                              ? 'bg-emerald-50 text-emerald-900 border-emerald-200'
+                              : testEmailResult.statusCode === 'SENDER_NOT_CONFIGURED'
+                              ? 'bg-amber-50 text-amber-950 border-amber-200 font-sans'
+                              : 'bg-rose-50 text-rose-900 border-rose-200 font-mono'
+                          }`}>
                             <p className="font-extrabold flex items-center gap-1">
-                              {testEmailResult.status === 'success' ? '🚀 Connection Secure & Safe' : '⚠️ Delivery Pipeline Error'}
+                              {testEmailResult.status === 'success'
+                                ? '✅ DELIVERY SUCCESSFUL'
+                                : `❌ ${testEmailResult.statusLabel || 'DELIVERY FAILED'}`}
                             </p>
                             <p className="mt-1 whitespace-pre-wrap leading-relaxed text-[10px]">
-                              {testEmailResult.status === 'success' ? testEmailResult.message : testEmailResult.error}
+                              {testEmailResult.status === 'success'
+                                ? testEmailResult.message
+                                : (testEmailResult.error || testEmailResult.message || 'SMTP delivery failed.')}
                             </p>
-                            {testEmailResult.status !== 'success' && testEmailResult.error?.includes('Accepted') === false && (
-                              <div className="mt-2 p-2 bg-rose-100/60 rounded border border-rose-200 text-[9px] text-rose-950 leading-normal font-sans">
-                                <strong className="block">💡 Troubleshooting Tip:</strong>
-                                - If using Gmail (smtp.gmail.com), you MUST configure a <strong>Google App Password</strong>, not your standard account password. Make sure 2-Step Verification is active on your Gmail first.
+                            {testEmailResult.status !== 'success' && (
+                              <div className="mt-2 p-2 bg-white/70 rounded border border-current/20 text-[9px] leading-normal font-sans">
+                                <strong className="block">💡 Gmail SMTP Checklist:</strong>
+                                - Click <strong>Configure SMTP</strong> above (or Cloudflare Worker Variables) to enter your verified Gmail address (<strong>SMTP_USER</strong>) and 16-character <strong>Google App Password</strong> (with 2-Step Verification active).
                               </div>
                             )}
                           </div>
                         )}
+                      </div>
+
+                      {/* Persistent Email Delivery Logs & Retry Desk */}
+                      <div className="pt-3 border-t border-neutral-200 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-[10px] font-black uppercase tracking-wider text-slate-700">Email Delivery Logs ({emailLogsStats.total || emailLogs.length})</span>
+                          <div className="flex items-center gap-1.5">
+                            <select
+                              value={emailLogStatusFilter}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setEmailLogStatusFilter(val);
+                                fetchEmailLogs(val, emailLogSearch);
+                              }}
+                              className="text-[10px] px-2 py-1 border border-neutral-200 rounded bg-white text-neutral-700"
+                            >
+                              <option value="">All Status</option>
+                              <option value="Sent to SMTP">Delivered</option>
+                              <option value="Failed">Failed</option>
+                              <option value="Pending">Pending</option>
+                            </select>
+                            <button
+                              type="button"
+                              onClick={() => fetchEmailLogs()}
+                              disabled={emailLogsLoading}
+                              className="text-[10px] font-bold px-2 py-1 border border-neutral-200 rounded bg-white hover:bg-neutral-50 cursor-pointer"
+                            >
+                              {emailLogsLoading ? '...' : 'Reload'}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="flex gap-1.5">
+                          <input
+                            type="text"
+                            value={emailLogSearch}
+                            onChange={(e) => setEmailLogSearch(e.target.value)}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                fetchEmailLogs(emailLogStatusFilter, emailLogSearch);
+                              }
+                            }}
+                            placeholder="Filter by recipient or subject..."
+                            className="flex-1 text-[11px] px-2.5 py-1 border border-neutral-200 rounded-lg bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => fetchEmailLogs(emailLogStatusFilter, emailLogSearch)}
+                            className="text-[10px] font-bold px-2.5 py-1 rounded-lg bg-slate-800 text-white cursor-pointer"
+                          >
+                            Search
+                          </button>
+                        </div>
+
+                        {retryFeedback && (
+                          <div className={`p-2 rounded text-[10px] font-semibold border ${retryFeedback.type === 'success' ? 'bg-emerald-50 text-emerald-800 border-emerald-200' : 'bg-rose-50 text-rose-800 border-rose-200'}`}>
+                            {retryFeedback.text}
+                          </div>
+                        )}
+
+                        <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
+                          {emailLogs.length === 0 ? (
+                            <p className="text-[11px] text-neutral-400 text-center py-3">No email delivery logs recorded yet.</p>
+                          ) : (
+                            emailLogs.map((log) => (
+                              <div key={log.id} className="p-2.5 rounded-lg border border-neutral-200 bg-neutral-50 text-[11px] space-y-1">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-mono font-bold text-slate-800 truncate">{log.recipient}</span>
+                                  <span className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold shrink-0 ${
+                                    log.status === 'Sent to SMTP'
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : log.status === 'Failed'
+                                      ? 'bg-rose-100 text-rose-800'
+                                      : 'bg-amber-100 text-amber-800'
+                                  }`}>
+                                    {log.status}
+                                  </span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2 text-[10px] text-neutral-600">
+                                  <span className="truncate">{log.subject}</span>
+                                  <span className="uppercase font-bold text-[9px] text-indigo-600 shrink-0">{log.category}</span>
+                                </div>
+                                <div className="flex items-center justify-between gap-2 text-[9px] text-neutral-400">
+                                  <span>{log.createdAt ? new Date(log.createdAt).toLocaleString() : ''} (Attempts: {log.attempts || 1})</span>
+                                  {log.status !== 'Sent to SMTP' && (
+                                    <button
+                                      type="button"
+                                      disabled={retryingLogId === log.id}
+                                      onClick={() => handleRetryEmailLog(log.id)}
+                                      className="px-2 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                                    >
+                                      {retryingLogId === log.id ? 'Retrying...' : 'Retry'}
+                                    </button>
+                                  )}
+                                </div>
+                                {log.error && (
+                                  <div className="text-[9px] text-rose-700 bg-rose-50/70 px-1.5 py-1 rounded border border-rose-100 break-words">
+                                    {log.error}
+                                  </div>
+                                )}
+                              </div>
+                            ))
+                          )}
+                        </div>
                       </div>
                     </div>
                   </div>
