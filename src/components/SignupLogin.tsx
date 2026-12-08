@@ -13,6 +13,7 @@ import logoUrl from '../assets/images/tonygists_logo_1781254317413.jpg';
 
 import { CBTUser, getSchoolPrefix, getClassCode, isSuperAdminEmail, getCanonicalRoleForKnownEmail, enforceCanonicalUserRole } from '../types';
 import { saveStaffMember, syncStaffProfileOnLogin, getCanonicalUser, canAccessStaff } from '../utils/staffUtils';
+import { HomepageCountdownBanner } from './HomepageCountdownBanner';
 
 interface SignupLoginProps {
   onAuthSuccess: (user: CBTUser) => void;
@@ -885,6 +886,8 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
           </div>
         </div>
       </header>
+
+      <HomepageCountdownBanner />
 
       {/* Main SaaS Landing Grid */}
       <main className="flex-1 max-w-7xl w-full mx-auto px-4 py-8 lg:py-12 grid grid-cols-1 lg:grid-cols-12 gap-8 items-center">

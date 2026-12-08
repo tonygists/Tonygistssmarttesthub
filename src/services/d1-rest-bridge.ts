@@ -181,6 +181,47 @@ export async function hydrateMemoryFromD1(dbDocs: Map<string, any>): Promise<{
       // Ignore if generic_documents missing
     }
 
+    try {
+      const countdownRows = await executeD1RestQuery(`SELECT * FROM countdown_events`);
+      tableCounts['countdown_events'] = countdownRows.length;
+      for (const row of countdownRows) {
+        if (!row.id) continue;
+        const ev = {
+          id: String(row.id),
+          title: String(row.title || ''),
+          description: String(row.description || ''),
+          category: String(row.category || 'custom'),
+          targetDate: String(row.target_date || ''),
+          timezone: String(row.timezone || 'UTC'),
+          completionMessage: String(row.completion_message || ''),
+          backgroundImageUrl: String(row.background_image_url || ''),
+          theme: row.theme === 'light' ? 'light' : 'dark',
+          colorPreset: String(row.color_preset || 'royal_aurora'),
+          customColors: safeJson(row.custom_colors_json, {}),
+          showBranding: Number(row.show_branding) !== 0,
+          brandingText: String(row.branding_text || 'Powered by Tonygists'),
+          brandingUrl: String(row.branding_url || 'https://sth.tonygists.name.ng'),
+          status: String(row.status || 'draft'),
+          isActive: Number(row.is_active) === 1,
+          isDefault: Number(row.is_default) === 1,
+          publishAt: String(row.publish_at || ''),
+          targetDomains: safeJson(row.target_domains_json, ['*']),
+          layoutStyle: String(row.layout_style || 'hero_banner'),
+          createdAt: String(row.created_at || ''),
+          updatedAt: String(row.updated_at || ''),
+          createdBy: String(row.created_by || ''),
+          updatedBy: String(row.updated_by || '')
+        };
+        const pathKey = `countdowns/${ev.id}`;
+        if (!dbDocs.has(pathKey)) {
+          dbDocs.set(pathKey, ev);
+          importedCount++;
+        }
+      }
+    } catch {
+      // Ignore if countdown_events table has not been created yet
+    }
+
     return { connected: true, importedCount, tableCounts };
   } catch (err: any) {
     return {

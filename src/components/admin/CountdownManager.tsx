@@ -256,8 +256,7 @@ export const CountdownManager: React.FC<CountdownManagerProps> = ({ adminUser })
     }
   };
 
-  const handleSaveEvent = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const saveEventPayload = async (overridePublish?: boolean) => {
     if (editingEventId && !hasPerm('edit')) {
       showNotice('error', 'You do not have Edit permission.');
       return;
@@ -278,9 +277,15 @@ export const CountdownManager: React.FC<CountdownManagerProps> = ({ adminUser })
         .map((d) => d.trim())
         .filter(Boolean);
 
-      const payload = {
+      const payload: Partial<CountdownEvent> = {
         ...formState,
-        targetDomains: parsedDomains.length > 0 ? parsedDomains : ['*']
+        targetDomains: parsedDomains.length > 0 ? parsedDomains : ['*'],
+        ...(overridePublish
+          ? {
+              status: 'published',
+              isActive: true
+            }
+          : {})
       };
 
       const url = editingEventId ? `/api/countdowns/${encodeURIComponent(editingEventId)}` : '/api/countdowns';
@@ -299,12 +304,24 @@ export const CountdownManager: React.FC<CountdownManagerProps> = ({ adminUser })
       await fetchCountdowns();
       setIsEditorOpen(false);
       setEditingEventId(null);
-      showNotice('success', editingEventId ? 'Countdown updated.' : 'Countdown created.');
+      showNotice(
+        'success',
+        overridePublish
+          ? 'Countdown saved and published live!'
+          : editingEventId
+          ? 'Countdown updated.'
+          : 'Countdown created.'
+      );
     } catch (err: any) {
       showNotice('error', err?.message || 'Failed to save countdown.');
     } finally {
       setSaving(false);
     }
+  };
+
+  const handleSaveEvent = async (e: React.FormEvent) => {
+    e.preventDefault();
+    await saveEventPayload(false);
   };
 
   const handleDuplicate = async (ev: CountdownEvent) => {
@@ -908,12 +925,20 @@ export const CountdownManager: React.FC<CountdownManagerProps> = ({ adminUser })
                     type="checkbox"
                     disabled={!canPublish}
                     checked={Boolean(formState.isActive)}
-                    onChange={(e) =>
-                      setFormState((prev) => ({ ...prev, isActive: e.target.checked }))
-                    }
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setFormState((prev) => ({
+                        ...prev,
+                        isActive: checked,
+                        status:
+                          checked && (!prev.status || prev.status === 'draft' || prev.status === 'archived')
+                            ? 'published'
+                            : prev.status
+                      }));
+                    }}
                     className="h-4 w-4 rounded border-slate-300 text-indigo-600"
                   />
-                  Active on external embed widgets
+                  Active on Homepage & External Embed Widgets
                 </label>
 
                 <label className="flex items-center gap-2 text-xs font-semibold text-slate-800">
@@ -921,9 +946,18 @@ export const CountdownManager: React.FC<CountdownManagerProps> = ({ adminUser })
                     type="checkbox"
                     disabled={!canPublish}
                     checked={Boolean(formState.isDefault)}
-                    onChange={(e) =>
-                      setFormState((prev) => ({ ...prev, isDefault: e.target.checked }))
-                    }
+                    onChange={(e) => {
+                      const checked = e.target.checked;
+                      setFormState((prev) => ({
+                        ...prev,
+                        isDefault: checked,
+                        isActive: checked ? true : prev.isActive,
+                        status:
+                          checked && (!prev.status || prev.status === 'draft' || prev.status === 'archived')
+                            ? 'published'
+                            : prev.status
+                      }));
+                    }}
                     className="h-4 w-4 rounded border-slate-300 text-indigo-600"
                   />
                   Set as Default Countdown (for <code className="font-mono">data-event-id="default"</code>)
@@ -947,7 +981,7 @@ export const CountdownManager: React.FC<CountdownManagerProps> = ({ adminUser })
               </div>
             </div>
 
-            <div className="flex items-center justify-end gap-3">
+            <div className="flex flex-wrap items-center justify-end gap-3">
               <button
                 type="button"
                 onClick={() => {
@@ -959,14 +993,27 @@ export const CountdownManager: React.FC<CountdownManagerProps> = ({ adminUser })
                 Cancel
               </button>
               {canSave && (
-                <button
-                  type="submit"
-                  disabled={saving}
-                  className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-5 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
-                >
-                  {saving && <Loader2 className="h-4 w-4 animate-spin" />}
-                  {editingEventId ? 'Save Changes' : 'Create Countdown'}
-                </button>
+                <>
+                  <button
+                    type="submit"
+                    disabled={saving}
+                    className="inline-flex items-center gap-2 rounded-lg border border-slate-300 bg-white px-4 py-2 text-sm font-semibold text-slate-800 hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+                    {editingEventId ? 'Save Changes' : 'Save Draft'}
+                  </button>
+                  {canPublish && (!formState.isActive || formState.status !== 'published') && (
+                    <button
+                      type="button"
+                      disabled={saving}
+                      onClick={() => saveEventPayload(true)}
+                      className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-5 py-2 text-sm font-semibold text-white hover:bg-slate-800 disabled:opacity-60"
+                    >
+                      {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+                      Save & Publish Live
+                    </button>
+                  )}
+                </>
               )}
             </div>
           </form>
