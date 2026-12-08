@@ -35,9 +35,27 @@ import {
   saveSmtpTelemetryD1,
   getSmtpTelemetryD1,
   getEmailIdempotencyD1,
-  markEmailIdempotencyD1
+  markEmailIdempotencyD1,
+  listCountdownsD1,
+  getCountdownByIdD1,
+  upsertCountdownD1,
+  deleteCountdownD1,
+  getCountdownPermissionsMapD1,
+  saveCountdownPermissionsMapD1
 } from './d1-store';
 import { sendEmailViaWorkerSmtp, verifySmtpCredentials, SmtpConfig, SmtpVerifyResult, SmtpDiagnosticCode } from './smtp';
+import { buildCountdownWidgetScript } from '../src/utils/countdownWidgetScript';
+import {
+  ALL_COUNTDOWN_PERMISSIONS,
+  validateAndBuildCountdownEvent,
+  sanitizePublicCountdown,
+  isCountdownPubliclyVisible,
+  matchesTargetDomains,
+  selectPublicDefaultCountdown,
+  resolveAdminCountdownPermissions,
+  normalizeHostname
+} from '../src/utils/countdownServerHelpers';
+import type { CountdownPermission } from '../src/types';
 
 async function getCoreTableCountsD1(db: D1Database, includeExtended = false): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
@@ -308,6 +326,7 @@ interface WorkerAuthContext {
   isSuperAdmin: boolean;
   isAdmin: boolean;
   schoolId?: string;
+  permissions?: string[];
 }
 
 const FIREBASE_JWK_URL = 'https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com';
@@ -436,13 +455,23 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
   if (env.DB) {
     try {
       userRow = await env.DB.prepare(
-        'SELECT id, role, school_id, email, approval_status FROM users WHERE id = ? OR LOWER(email) = ? LIMIT 1'
+        'SELECT id, role, school_id, email, approval_status, metadata_json FROM users WHERE id = ? OR LOWER(email) = ? LIMIT 1'
       )
         .bind(tokenInfo.uid, email)
         .first<any>();
     } catch {
       userRow = null;
     }
+  }
+
+  let parsedPermissions: string[] | undefined;
+  if (userRow?.metadata_json && typeof userRow.metadata_json === 'string') {
+    try {
+      const meta = JSON.parse(userRow.metadata_json);
+      if (Array.isArray(meta?.permissions)) {
+        parsedPermissions = meta.permissions.map(String);
+      }
+    } catch {}
   }
 
   const role = isRootSuperAdmin ? 'super_admin' : String(userRow?.role || tokenInfo.role || 'student').toLowerCase();
@@ -455,7 +484,8 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
     role,
     isSuperAdmin,
     isAdmin,
-    schoolId: userRow?.school_id || userRow?.schoolId
+    schoolId: userRow?.school_id || userRow?.schoolId,
+    permissions: parsedPermissions
   };
 }
 
@@ -990,9 +1020,37 @@ export class ClassroomRoom {
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(request.url);
+    const publicCountdownCorsHeaders: Record<string, string> = {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, OPTIONS',
+      'Access-Control-Allow-Headers': 'Content-Type',
+      'Access-Control-Max-Age': '86400'
+    };
+
+    const isPublicCountdownRoute =
+      url.pathname === '/countdown-widget.js' ||
+      url.pathname === '/api/public/countdown' ||
+      url.pathname.startsWith('/api/public/countdown/') ||
+      url.pathname === '/api/public/countdowns';
 
     if (request.method === 'OPTIONS') {
+      if (isPublicCountdownRoute) {
+        return new Response(null, { status: 204, headers: publicCountdownCorsHeaders });
+      }
       return new Response(null, { status: 204, headers: getCorsHeaders(request) });
+    }
+
+    if (request.method === 'GET' && url.pathname === '/countdown-widget.js') {
+      const script = buildCountdownWidgetScript();
+      return new Response(script, {
+        status: 200,
+        headers: {
+          ...publicCountdownCorsHeaders,
+          'Content-Type': 'application/javascript; charset=utf-8',
+          'Cache-Control': 'public, max-age=120, stale-while-revalidate=300',
+          'X-Content-Type-Options': 'nosniff'
+        }
+      });
     }
 
     try {
@@ -3835,6 +3893,310 @@ export default {
         if (!authCtx?.isAdmin) return jsonResponse(request, { success: false, error: 'Admin access required.' }, 403);
         const allTx = await queryCollectionD1(env.DB, 'feeTransactions');
         return jsonResponse(request, { success: true, transactions: allTx });
+      }
+
+      // -------------------------------------------------------------
+      // ROUTE: SMART COUNTDOWN MANAGER (PUBLIC & RBAC ADMIN APIS)
+      // -------------------------------------------------------------
+      if (
+        request.method === 'GET' &&
+        (url.pathname === '/api/public/countdown' || url.pathname.startsWith('/api/public/countdown/'))
+      ) {
+        const requestedId = decodeURIComponent(
+          url.pathname.startsWith('/api/public/countdown/')
+            ? url.pathname.replace('/api/public/countdown/', '')
+            : (url.searchParams.get('id') || 'default')
+        ).trim();
+        const isPreview = url.searchParams.get('preview') === '1';
+        const originHeader = request.headers.get('Origin') || request.headers.get('Referer') || '';
+        const hostParam = url.searchParams.get('host') || normalizeHostname(originHeader) || url.hostname;
+
+        if (isPreview) {
+          const authCtx = await resolveWorkerAuthContext(request, env);
+          const permsMap = await getCountdownPermissionsMapD1(env.DB);
+          const currentPerms = resolveAdminCountdownPermissions(authCtx, permsMap as Record<string, CountdownPermission[]>);
+          if (!authCtx || !currentPerms.includes('view')) {
+            return new Response(JSON.stringify({ success: false, error: 'Preview requires countdown view permission.' }), {
+              status: 403,
+              headers: { ...publicCountdownCorsHeaders, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+            });
+          }
+          const targetEv =
+            requestedId && requestedId !== 'default'
+              ? await getCountdownByIdD1(env.DB, requestedId)
+              : (await listCountdownsD1(env.DB))[0] || null;
+          if (!targetEv) {
+            return new Response(JSON.stringify({ success: false, error: 'Countdown event not found.' }), {
+              status: 404,
+              headers: { ...publicCountdownCorsHeaders, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              success: true,
+              event: sanitizePublicCountdown(targetEv),
+              serverTime: new Date().toISOString(),
+              version: targetEv.updatedAt
+            }),
+            {
+              status: 200,
+              headers: { ...publicCountdownCorsHeaders, 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }
+            }
+          );
+        }
+
+        const nowMs = Date.now();
+        let selected: any = null;
+        if (requestedId && requestedId !== 'default') {
+          const candidate = await getCountdownByIdD1(env.DB, requestedId);
+          if (candidate && isCountdownPubliclyVisible(candidate, nowMs) && matchesTargetDomains(candidate.targetDomains, hostParam)) {
+            selected = candidate;
+          }
+        } else {
+          const allEvents = await listCountdownsD1(env.DB);
+          selected = selectPublicDefaultCountdown(allEvents, hostParam, nowMs);
+        }
+
+        if (!selected) {
+          return new Response(JSON.stringify({ success: false, error: 'No active countdown available for this domain.' }), {
+            status: 404,
+            headers: {
+              ...publicCountdownCorsHeaders,
+              'Content-Type': 'application/json',
+              'Cache-Control': 'public, max-age=15, stale-while-revalidate=30'
+            }
+          });
+        }
+
+        return new Response(
+          JSON.stringify({
+            success: true,
+            event: sanitizePublicCountdown(selected),
+            serverTime: new Date().toISOString(),
+            version: selected.updatedAt
+          }),
+          {
+            status: 200,
+            headers: {
+              ...publicCountdownCorsHeaders,
+              'Content-Type': 'application/json',
+              'Cache-Control': 'public, max-age=30, s-maxage=30, stale-while-revalidate=60'
+            }
+          }
+        );
+      }
+
+      if (request.method === 'GET' && url.pathname === '/api/public/countdowns') {
+        const originHeader = request.headers.get('Origin') || request.headers.get('Referer') || '';
+        const hostParam = url.searchParams.get('host') || normalizeHostname(originHeader) || url.hostname;
+        const nowMs = Date.now();
+        const allEvents = await listCountdownsD1(env.DB);
+        const visible = allEvents
+          .filter((ev) => isCountdownPubliclyVisible(ev, nowMs) && matchesTargetDomains(ev.targetDomains, hostParam))
+          .map(sanitizePublicCountdown);
+
+        return new Response(
+          JSON.stringify({
+            success: true,
+            events: visible,
+            serverTime: new Date().toISOString()
+          }),
+          {
+            status: 200,
+            headers: {
+              ...publicCountdownCorsHeaders,
+              'Content-Type': 'application/json',
+              'Cache-Control': 'public, max-age=30, s-maxage=30, stale-while-revalidate=60'
+            }
+          }
+        );
+      }
+
+      if (url.pathname === '/api/countdowns/permissions') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        const permsMap = await getCountdownPermissionsMapD1(env.DB);
+        const currentPerms = resolveAdminCountdownPermissions(authCtx, permsMap as Record<string, CountdownPermission[]>);
+        if (!currentPerms.includes('configure')) {
+          return jsonResponse(request, { success: false, error: 'Countdown configure permission is required.' }, 403);
+        }
+
+        if (request.method === 'GET') {
+          return jsonResponse(request, { success: true, permissions: permsMap, availablePermissions: ALL_COUNTDOWN_PERMISSIONS });
+        }
+
+        if (request.method === 'PUT') {
+          const body: any = await request.json().catch(() => ({}));
+          const rawMap = body?.permissions && typeof body.permissions === 'object' ? body.permissions : {};
+          const sanitizedMap: Record<string, CountdownPermission[]> = {};
+          for (const [key, list] of Object.entries(rawMap)) {
+            const cleanKey = String(key || '').toLowerCase().trim();
+            if (!cleanKey || !Array.isArray(list)) continue;
+            sanitizedMap[cleanKey] = Array.from(
+              new Set(
+                list
+                  .map((p) => String(p).trim() as CountdownPermission)
+                  .filter((p) => ALL_COUNTDOWN_PERMISSIONS.includes(p))
+              )
+            );
+          }
+          const saved = await saveCountdownPermissionsMapD1(env.DB, sanitizedMap, authCtx.email);
+          return jsonResponse(request, { success: true, permissions: saved });
+        }
+      }
+
+      if (request.method === 'GET' && url.pathname === '/api/countdowns') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        const permsMap = await getCountdownPermissionsMapD1(env.DB);
+        const currentPerms = resolveAdminCountdownPermissions(authCtx, permsMap as Record<string, CountdownPermission[]>);
+        if (!currentPerms.includes('view')) {
+          return jsonResponse(request, { success: false, error: 'Countdown view permission is required.' }, 403);
+        }
+        const events = await listCountdownsD1(env.DB);
+        const usersList = await queryCollectionD1(env.DB, 'users').catch(() => []);
+        const admins = usersList
+          .filter((u: any) => {
+            const r = String(u?.role || '').toLowerCase();
+            return r === 'admin' || r === 'super_admin' || String(u?.email || '').toLowerCase() === SUPER_ADMIN_EMAIL;
+          })
+          .map((u: any) => ({
+            id: String(u.id || u.uid || ''),
+            email: String(u.email || '').toLowerCase().trim(),
+            name: String(u.name || u.email || 'Admin'),
+            role: String(u.role || 'admin')
+          }));
+
+        return jsonResponse(request, {
+          success: true,
+          events,
+          permissions: permsMap,
+          currentPermissions: currentPerms,
+          admins
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/countdowns') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        const permsMap = await getCountdownPermissionsMapD1(env.DB);
+        const currentPerms = resolveAdminCountdownPermissions(authCtx, permsMap as Record<string, CountdownPermission[]>);
+        if (!currentPerms.includes('create')) {
+          return jsonResponse(request, { success: false, error: 'Countdown create permission is required.' }, 403);
+        }
+
+        const body: any = await request.json().catch(() => ({}));
+        let payload = body;
+        if (body?.duplicateFromId) {
+          const src = await getCountdownByIdD1(env.DB, String(body.duplicateFromId).trim());
+          if (!src) {
+            return jsonResponse(request, { success: false, error: 'Source countdown to duplicate was not found.' }, 404);
+          }
+          payload = {
+            ...src,
+            ...body,
+            id: '',
+            title: body.title || `${src.title} (Copy)`,
+            status: 'draft',
+            isActive: false,
+            isDefault: false,
+            createdAt: undefined,
+            createdBy: undefined
+          };
+        }
+
+        const validated = validateAndBuildCountdownEvent(
+          payload,
+          null,
+          authCtx.email,
+          currentPerms.includes('publish')
+        );
+        if (!validated.ok || !validated.event) {
+          return jsonResponse(request, { success: false, error: validated.error || 'Invalid countdown data.' }, 400);
+        }
+        const saved = await upsertCountdownD1(env.DB, validated.event);
+        return jsonResponse(request, { success: true, event: saved }, 201);
+      }
+
+      if (
+        request.method === 'PATCH' &&
+        url.pathname.startsWith('/api/countdowns/') &&
+        url.pathname.endsWith('/status')
+      ) {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        const permsMap = await getCountdownPermissionsMapD1(env.DB);
+        const currentPerms = resolveAdminCountdownPermissions(authCtx, permsMap as Record<string, CountdownPermission[]>);
+        if (!currentPerms.includes('publish')) {
+          return jsonResponse(request, { success: false, error: 'Countdown publish permission is required.' }, 403);
+        }
+        const rawId = url.pathname.slice('/api/countdowns/'.length, -'/status'.length);
+        const targetId = decodeURIComponent(rawId).trim();
+        const existing = await getCountdownByIdD1(env.DB, targetId);
+        if (!existing) {
+          return jsonResponse(request, { success: false, error: 'Countdown event not found.' }, 404);
+        }
+        const body: any = await request.json().catch(() => ({}));
+        const validated = validateAndBuildCountdownEvent(
+          {
+            status: body.status !== undefined ? body.status : existing.status,
+            isActive: body.isActive !== undefined ? body.isActive : existing.isActive,
+            isDefault: body.isDefault !== undefined ? body.isDefault : existing.isDefault,
+            publishAt: body.publishAt !== undefined ? body.publishAt : existing.publishAt
+          },
+          existing,
+          authCtx.email,
+          true
+        );
+        if (!validated.ok || !validated.event) {
+          return jsonResponse(request, { success: false, error: validated.error || 'Invalid countdown status.' }, 400);
+        }
+        const saved = await upsertCountdownD1(env.DB, validated.event);
+        return jsonResponse(request, { success: true, event: saved });
+      }
+
+      if (request.method === 'PUT' && url.pathname.startsWith('/api/countdowns/')) {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        const permsMap = await getCountdownPermissionsMapD1(env.DB);
+        const currentPerms = resolveAdminCountdownPermissions(authCtx, permsMap as Record<string, CountdownPermission[]>);
+        if (!currentPerms.includes('edit')) {
+          return jsonResponse(request, { success: false, error: 'Countdown edit permission is required.' }, 403);
+        }
+        const targetId = decodeURIComponent(url.pathname.slice('/api/countdowns/'.length)).trim();
+        const existing = await getCountdownByIdD1(env.DB, targetId);
+        if (!existing) {
+          return jsonResponse(request, { success: false, error: 'Countdown event not found.' }, 404);
+        }
+        const body: any = await request.json().catch(() => ({}));
+        const validated = validateAndBuildCountdownEvent(
+          { ...body, id: existing.id },
+          existing,
+          authCtx.email,
+          currentPerms.includes('publish')
+        );
+        if (!validated.ok || !validated.event) {
+          return jsonResponse(request, { success: false, error: validated.error || 'Invalid countdown data.' }, 400);
+        }
+        const saved = await upsertCountdownD1(env.DB, validated.event);
+        return jsonResponse(request, { success: true, event: saved });
+      }
+
+      if (request.method === 'DELETE' && url.pathname.startsWith('/api/countdowns/')) {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        const permsMap = await getCountdownPermissionsMapD1(env.DB);
+        const currentPerms = resolveAdminCountdownPermissions(authCtx, permsMap as Record<string, CountdownPermission[]>);
+        if (!currentPerms.includes('delete')) {
+          return jsonResponse(request, { success: false, error: 'Countdown delete permission is required.' }, 403);
+        }
+        const targetId = decodeURIComponent(url.pathname.slice('/api/countdowns/'.length)).trim();
+        const existing = await getCountdownByIdD1(env.DB, targetId);
+        if (!existing) {
+          return jsonResponse(request, { success: false, error: 'Countdown event not found.' }, 404);
+        }
+        await deleteCountdownD1(env.DB, targetId);
+        return jsonResponse(request, { success: true, deletedId: targetId });
       }
 
       // -------------------------------------------------------------

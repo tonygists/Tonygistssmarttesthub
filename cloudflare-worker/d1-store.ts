@@ -96,7 +96,38 @@ export async function ensureSupportTables(db: D1Database): Promise<void> {
         )
       `),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_email_logs_status ON email_delivery_logs(status)`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_email_logs_created ON email_delivery_logs(created_at)`)
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_email_logs_created ON email_delivery_logs(created_at)`),
+      db.prepare(`
+        CREATE TABLE IF NOT EXISTS countdown_events (
+          id TEXT PRIMARY KEY,
+          title TEXT NOT NULL,
+          description TEXT DEFAULT '',
+          category TEXT DEFAULT 'custom',
+          target_date TEXT NOT NULL,
+          timezone TEXT DEFAULT 'UTC',
+          completion_message TEXT DEFAULT '',
+          background_image_url TEXT DEFAULT '',
+          theme TEXT DEFAULT 'dark',
+          color_preset TEXT DEFAULT 'royal_aurora',
+          custom_colors_json TEXT DEFAULT '{}',
+          show_branding INTEGER DEFAULT 1,
+          branding_text TEXT DEFAULT 'Powered by Tonygists',
+          branding_url TEXT DEFAULT 'https://sth.tonygists.name.ng',
+          status TEXT DEFAULT 'draft',
+          is_active INTEGER DEFAULT 0,
+          is_default INTEGER DEFAULT 0,
+          publish_at TEXT DEFAULT '',
+          target_domains_json TEXT DEFAULT '["*"]',
+          layout_style TEXT DEFAULT 'hero_banner',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          created_by TEXT DEFAULT '',
+          updated_by TEXT DEFAULT '',
+          metadata_json TEXT DEFAULT '{}'
+        )
+      `),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_countdown_status ON countdown_events(status, is_active)`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_countdown_default ON countdown_events(is_default)`)
     ];
 
     if (typeof db.batch === 'function') {
@@ -3562,6 +3593,160 @@ export async function markEmailIdempotencyD1(
     console.warn('[D1 IDEMPOTENCY SAVE WARNING]', err);
   }
 }
+
+function mapCountdownRow(row: any) {
+  if (!row) return null;
+  const meta = safeJsonParse(row.metadata_json, {});
+  const customColors = safeJsonParse(row.custom_colors_json, {});
+  const targetDomainsRaw = safeJsonParse(row.target_domains_json, ['*']);
+  return {
+    id: String(row.id || ''),
+    title: String(row.title || ''),
+    description: String(row.description || ''),
+    category: String(row.category || 'custom'),
+    targetDate: String(row.target_date || ''),
+    timezone: String(row.timezone || 'UTC'),
+    completionMessage: String(row.completion_message || ''),
+    backgroundImageUrl: String(row.background_image_url || ''),
+    theme: row.theme === 'light' ? 'light' : 'dark',
+    colorPreset: String(row.color_preset || 'royal_aurora'),
+    customColors: customColors && typeof customColors === 'object' ? customColors : {},
+    showBranding: Number(row.show_branding) !== 0,
+    brandingText: String(row.branding_text || 'Powered by Tonygists'),
+    brandingUrl: String(row.branding_url || 'https://sth.tonygists.name.ng'),
+    status: String(row.status || 'draft'),
+    isActive: Number(row.is_active) === 1,
+    isDefault: Number(row.is_default) === 1,
+    publishAt: String(row.publish_at || ''),
+    targetDomains: Array.isArray(targetDomainsRaw) && targetDomainsRaw.length > 0 ? targetDomainsRaw.map(String) : ['*'],
+    layoutStyle: String(row.layout_style || 'hero_banner'),
+    createdAt: String(row.created_at || ''),
+    updatedAt: String(row.updated_at || ''),
+    createdBy: String(row.created_by || ''),
+    updatedBy: String(row.updated_by || ''),
+    ...meta
+  };
+}
+
+export async function listCountdownsD1(db: D1Database): Promise<any[]> {
+  await ensureSupportTables(db);
+  try {
+    const res = await db
+      .prepare('SELECT * FROM countdown_events ORDER BY is_default DESC, updated_at DESC')
+      .all<any>();
+    return (res.results || []).map(mapCountdownRow).filter(Boolean);
+  } catch (err) {
+    console.warn('[D1 COUNTDOWN LIST WARNING]', err);
+    return [];
+  }
+}
+
+export async function getCountdownByIdD1(db: D1Database, id: string): Promise<any | null> {
+  if (!id) return null;
+  await ensureSupportTables(db);
+  try {
+    const row = await db
+      .prepare('SELECT * FROM countdown_events WHERE id = ? LIMIT 1')
+      .bind(id)
+      .first<any>();
+    return mapCountdownRow(row);
+  } catch (err) {
+    console.warn('[D1 COUNTDOWN GET WARNING]', err);
+    return null;
+  }
+}
+
+export async function upsertCountdownD1(db: D1Database, ev: any): Promise<any> {
+  await ensureSupportTables(db);
+  if (ev.isDefault) {
+    await db
+      .prepare('UPDATE countdown_events SET is_default = 0 WHERE id != ?')
+      .bind(ev.id)
+      .run();
+  }
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO countdown_events (
+        id, title, description, category, target_date, timezone,
+        completion_message, background_image_url, theme, color_preset,
+        custom_colors_json, show_branding, branding_text, branding_url,
+        status, is_active, is_default, publish_at, target_domains_json,
+        layout_style, created_at, updated_at, created_by, updated_by, metadata_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    )
+    .bind(
+      String(ev.id),
+      String(ev.title || ''),
+      String(ev.description || ''),
+      String(ev.category || 'custom'),
+      String(ev.targetDate || ''),
+      String(ev.timezone || 'UTC'),
+      String(ev.completionMessage || ''),
+      String(ev.backgroundImageUrl || ''),
+      ev.theme === 'light' ? 'light' : 'dark',
+      String(ev.colorPreset || 'royal_aurora'),
+      JSON.stringify(ev.customColors || {}),
+      ev.showBranding === false ? 0 : 1,
+      String(ev.brandingText || 'Powered by Tonygists'),
+      String(ev.brandingUrl || 'https://sth.tonygists.name.ng'),
+      String(ev.status || 'draft'),
+      ev.isActive ? 1 : 0,
+      ev.isDefault ? 1 : 0,
+      String(ev.publishAt || ''),
+      JSON.stringify(Array.isArray(ev.targetDomains) && ev.targetDomains.length > 0 ? ev.targetDomains : ['*']),
+      String(ev.layoutStyle || 'hero_banner'),
+      String(ev.createdAt || new Date().toISOString()),
+      String(ev.updatedAt || new Date().toISOString()),
+      String(ev.createdBy || ''),
+      String(ev.updatedBy || ''),
+      '{}'
+    )
+    .run();
+
+  return (await getCountdownByIdD1(db, ev.id)) || ev;
+}
+
+export async function deleteCountdownD1(db: D1Database, id: string): Promise<void> {
+  if (!id) return;
+  await ensureSupportTables(db);
+  await db.prepare('DELETE FROM countdown_events WHERE id = ?').bind(id).run();
+}
+
+export async function getCountdownPermissionsMapD1(db: D1Database): Promise<Record<string, string[]>> {
+  await ensureSupportTables(db);
+  try {
+    const row = await db
+      .prepare("SELECT data_json FROM generic_documents WHERE path = '_countdown_config/permissions' LIMIT 1")
+      .first<any>();
+    if (row?.data_json) {
+      const parsed = safeJsonParse(row.data_json, {});
+      if (parsed && typeof parsed.permissions === 'object' && parsed.permissions !== null) {
+        return parsed.permissions;
+      }
+    }
+  } catch (err) {
+    console.warn('[D1 COUNTDOWN PERMS GET WARNING]', err);
+  }
+  return {};
+}
+
+export async function saveCountdownPermissionsMapD1(
+  db: D1Database,
+  permissions: Record<string, string[]>,
+  updatedBy: string
+): Promise<Record<string, string[]>> {
+  await ensureSupportTables(db);
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at)
+       VALUES ('_countdown_config/permissions', '_countdown_config', 'permissions', ?, ?)`
+    )
+    .bind(JSON.stringify({ permissions, updatedAt: now, updatedBy }), now)
+    .run();
+  return permissions;
+}
+
 
 
 

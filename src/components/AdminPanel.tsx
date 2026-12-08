@@ -32,6 +32,7 @@ import OrgStaffManagement from './OrgStaffManagement';
 import StudentPromotionManagement from './StudentPromotionManagement';
 import { AdminClassroomMonitor } from './classroom/AdminClassroomMonitor';
 import { R2StorageMigrationPanel } from './admin/R2StorageMigrationPanel';
+import { CountdownManager } from './admin/CountdownManager';
 import AdminSchoolFeesPanel from './AdminSchoolFeesPanel';
 import { uploadToR2, deleteFromR2 } from '../services/r2-client';
 import * as XLSX from 'xlsx';
@@ -176,7 +177,7 @@ interface AdminPanelProps {
 }
 
 export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'exams' | 'questionsPool' | 'students' | 'attendance' | 'analytics' | 'reports' | 'superAdmin' | 'backupRestore' | 'notifications' | 'formsManagement' | 'accessPins' | 'candidatesAdmin' | 'orgStaff' | 'classroomMonitor' | 'r2Storage' | 'schoolFees'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'exams' | 'questionsPool' | 'students' | 'attendance' | 'analytics' | 'reports' | 'superAdmin' | 'backupRestore' | 'notifications' | 'formsManagement' | 'accessPins' | 'candidatesAdmin' | 'orgStaff' | 'classroomMonitor' | 'r2Storage' | 'schoolFees' | 'countdowns'>('overview');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [studentSubTab, setStudentSubTab] = useState<'profiles' | 'accounts' | 'promotions' | 'classes'>('profiles');
   const [orgCategory, setOrgCategory] = useState<OrganizationCategory>('School');
@@ -189,7 +190,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     navigateTo('/admin/staff-attendance');
   };
 
-  const selectTab = (tab: 'overview' | 'exams' | 'questionsPool' | 'students' | 'attendance' | 'analytics' | 'reports' | 'superAdmin' | 'backupRestore' | 'notifications' | 'formsManagement' | 'accessPins' | 'candidatesAdmin' | 'orgStaff' | 'classroomMonitor' | 'r2Storage' | 'schoolFees') => {
+  const selectTab = (tab: 'overview' | 'exams' | 'questionsPool' | 'students' | 'attendance' | 'analytics' | 'reports' | 'superAdmin' | 'backupRestore' | 'notifications' | 'formsManagement' | 'accessPins' | 'candidatesAdmin' | 'orgStaff' | 'classroomMonitor' | 'r2Storage' | 'schoolFees' | 'countdowns') => {
     setActiveTab(tab);
     setIsMobileSidebarOpen(false);
     const routeMap: Record<string, string> = {
@@ -208,7 +209,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       notifications: '/admin/notifications',
       candidatesAdmin: '/admin/candidates',
       classroomMonitor: '/admin/classroom',
-      r2Storage: '/admin/storage'
+      r2Storage: '/admin/storage',
+      countdowns: '/admin/countdowns'
     };
     if (routeMap[tab]) {
       navigateTo(routeMap[tab]);
@@ -245,6 +247,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         else if (sec === 'notifications') setActiveTab('notifications');
         else if (sec === 'classroom' || sec === 'classrooms' || sec === 'classroom-monitor') setActiveTab('classroomMonitor');
         else if (sec === 'storage' || sec === 'r2' || sec === 'r2-storage') setActiveTab('r2Storage');
+        else if (sec === 'countdowns' || sec === 'countdown') setActiveTab('countdowns');
 
         if (route.id) {
           if (sec === 'students') setStudentSearchQuery(route.id);
@@ -5019,6 +5022,17 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
           >
             <Bell className="w-4 h-4 text-amber-400 opacity-80" />
             <span>Send Notifications</span>
+          </button>
+
+          <button
+            id="tab-countdowns"
+            onClick={() => selectTab('countdowns')}
+            className={`w-full flex items-center space-x-3 px-3 py-2 rounded-md text-xs font-semibold tracking-wide transition-colors cursor-pointer ${
+              activeTab === 'countdowns' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-400 hover:bg-slate-800/60 hover:text-white'
+            }`}
+          >
+            <Clock className="w-4 h-4 text-pink-400 opacity-90" />
+            <span>Countdown Manager</span>
           </button>
 
           {isSuperAdminEmail(adminUser.email) && (
@@ -14812,6 +14826,13 @@ Answer: A`}
             {activeTab === 'schoolFees' && isSuperAdminEmail(adminUser.email) && (
               <div className="space-y-6 animate-fadeIn" id="school-fees-viewport">
                 <AdminSchoolFeesPanel adminEmail={adminUser.email} />
+              </div>
+            )}
+
+            {/* 16. Tonygists Smart Countdown Manager */}
+            {activeTab === 'countdowns' && (
+              <div className="space-y-6 animate-fadeIn" id="countdown-manager-viewport">
+                <CountdownManager adminUser={adminUser} />
               </div>
             )}
           </div>

@@ -1457,3 +1457,82 @@ export interface ClassroomWhiteboardStroke {
   y?: number;
   userId?: string;
 }
+
+// ==========================================
+// ⏳ TONYGISTS SMART COUNTDOWN MANAGER TYPES
+// ==========================================
+
+export type CountdownCategory =
+  | 'christmas'
+  | 'new_year'
+  | 'easter'
+  | 'birthday'
+  | 'anniversary'
+  | 'church'
+  | 'conference'
+  | 'product_launch'
+  | 'examination'
+  | 'special'
+  | 'custom';
+
+export type CountdownThemeMode = 'dark' | 'light';
+
+export type CountdownColorPreset =
+  | 'royal_aurora'
+  | 'sunset_gold'
+  | 'crimson_violet'
+  | 'electric_ocean'
+  | 'festive_ember'
+  | 'custom';
+
+export type CountdownLayoutStyle = 'hero_banner' | 'compact_bar' | 'floating_card';
+
+export type CountdownStatus = 'draft' | 'published' | 'scheduled' | 'archived';
+
+export type CountdownPermission =
+  | 'view'
+  | 'create'
+  | 'edit'
+  | 'delete'
+  | 'publish'
+  | 'configure';
+
+export interface CountdownCustomColors {
+  backgroundPrimary?: string;
+  backgroundSecondary?: string;
+  accentPrimary?: string;
+  accentSecondary?: string;
+  textColor?: string;
+  cardBgColor?: string;
+}
+
+export interface CountdownEvent {
+  id: string;
+  title: string;
+  description: string;
+  category: CountdownCategory;
+  targetDate: string; // ISO 8601 timestamp
+  timezone?: string; // IANA timezone or 'local'
+  completionMessage: string;
+  backgroundImageUrl?: string;
+  theme: CountdownThemeMode;
+  colorPreset: CountdownColorPreset;
+  customColors?: CountdownCustomColors;
+  showBranding: boolean;
+  brandingText?: string;
+  brandingUrl?: string;
+  status: CountdownStatus;
+  isActive: boolean;
+  isDefault: boolean;
+  publishAt?: string; // Optional ISO 8601 scheduled publish timestamp
+  targetDomains: string[]; // ['*'] or ['sth.tonygists.name.ng', '*.tonygists.name.ng']
+  layoutStyle?: CountdownLayoutStyle;
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+  updatedBy?: string;
+}
+
+export interface CountdownAdminPermissionsMap {
+  [emailOrUid: string]: CountdownPermission[];
+}

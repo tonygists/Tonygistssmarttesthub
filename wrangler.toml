@@ -10,7 +10,7 @@ compatibility_flags = ["nodejs_compat"]
 directory = "dist"
 binding = "ASSETS"
 not_found_handling = "single-page-application"
-run_worker_first = ["/api/*", "/upload", "/file/*", "/download/*", "/health", "/sitemap.xml", "/robots.txt"]
+run_worker_first = ["/api/*", "/countdown-widget.js", "/upload", "/file/*", "/download/*", "/health", "/sitemap.xml", "/robots.txt"]
 
 # Existing Cloudflare D1 Database
 [[d1_databases]]
