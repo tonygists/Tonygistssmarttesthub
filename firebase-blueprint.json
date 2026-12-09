@@ -8,9 +8,11 @@
         "uid": { "type": "string", "description": "The unique user ID" },
         "name": { "type": "string", "description": "Full name of the user" },
         "email": { "type": "string", "description": "Email address of the user" },
-        "role": { "type": "string", "enum": ["student", "admin"], "description": "User privilege tier" },
+        "role": { "type": "string", "enum": ["student", "staff", "admin"], "description": "User privilege tier" },
+        "approvalStatus": { "type": "string", "enum": ["pending", "approved", "rejected", "declined", "terminated"], "description": "Account approval status" },
         "regNumber": { "type": "string", "description": "Registration identifier for students" },
-        "department": { "type": "string", "description": "Course or department for students" },
+        "staffId": { "type": "string", "description": "Staff identifier for staff accounts" },
+        "department": { "type": "string", "description": "Course or department for students and staff" },
         "joinedAt": { "type": "string", "description": "ISO timestamp of signup" }
       },
       "required": ["uid", "name", "email", "role", "joinedAt"]
@@ -599,6 +601,304 @@
         "createdAt": { "type": "string", "description": "Creation timestamp ISO" }
       },
       "required": ["name", "code"]
+    },
+    "Staff": {
+      "title": "Staff Profile",
+      "description": "Registered staff profile with role, department, and assigned school/class scope",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "staffId": { "type": "string" },
+        "fullName": { "type": "string" },
+        "email": { "type": "string" },
+        "department": { "type": "string" },
+        "position": { "type": "string" },
+        "approvalStatus": { "type": "string" },
+        "assignedSchools": { "type": "array", "items": { "type": "string" } },
+        "assignedClasses": { "type": "array", "items": { "type": "string" } }
+      },
+      "required": ["uid", "fullName", "email", "approvalStatus"]
+    },
+    "Department": {
+      "title": "Department",
+      "description": "Organizational staff department",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "name": { "type": "string" },
+        "description": { "type": "string" }
+      },
+      "required": ["id", "name"]
+    },
+    "JobPosition": {
+      "title": "Job Position",
+      "description": "Staff job title or designation",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "departmentId": { "type": "string" }
+      },
+      "required": ["id", "title"]
+    },
+    "PromotionExam": {
+      "title": "Staff Promotion Exam",
+      "description": "Promotion exam definition for staff progression",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "passingScore": { "type": "number" },
+        "isActive": { "type": "boolean" }
+      },
+      "required": ["id", "title"]
+    },
+    "PromotionRecord": {
+      "title": "Staff Promotion Record",
+      "description": "Recorded staff promotion attempt or outcome",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "staffId": { "type": "string" },
+        "staffEmail": { "type": "string" },
+        "examId": { "type": "string" },
+        "score": { "type": "number" },
+        "passed": { "type": "boolean" }
+      },
+      "required": ["id", "staffEmail"]
+    },
+    "Training": {
+      "title": "Staff Training Module",
+      "description": "Course or training module for staff",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "title": { "type": "string" },
+        "description": { "type": "string" }
+      },
+      "required": ["id", "title"]
+    },
+    "TrainingProgress": {
+      "title": "Staff Training Progress",
+      "description": "Completion state for staff training",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "staffId": { "type": "string" },
+        "staffEmail": { "type": "string" },
+        "trainingId": { "type": "string" },
+        "progressPercent": { "type": "number" }
+      },
+      "required": ["id", "trainingId"]
+    },
+    "AttendanceConfig": {
+      "title": "Attendance Geofence Config",
+      "description": "Geofence coordinates and work hours configuration for staff attendance",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "latitude": { "type": "number" },
+        "longitude": { "type": "number" },
+        "radiusMeters": { "type": "number" }
+      },
+      "required": ["id"]
+    },
+    "AttendanceAlert": {
+      "title": "Attendance Alert",
+      "description": "Geofence or attendance violation notice",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "staffId": { "type": "string" },
+        "staffEmail": { "type": "string" },
+        "message": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["id", "message"]
+    },
+    "AttendanceAuditLog": {
+      "title": "Attendance Audit Log",
+      "description": "Audit log for staff attendance verification",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "staffEmail": { "type": "string" },
+        "action": { "type": "string" },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["id", "action", "timestamp"]
+    },
+    "LeaveRequest": {
+      "title": "Staff Leave Request",
+      "description": "Staff leave application and approval workflow record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "staffId": { "type": "string" },
+        "staffEmail": { "type": "string" },
+        "leaveType": { "type": "string" },
+        "startDate": { "type": "string" },
+        "endDate": { "type": "string" },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected", "cancelled"] }
+      },
+      "required": ["id", "staffEmail", "status"]
+    },
+    "LeaveBalance": {
+      "title": "Staff Leave Balance",
+      "description": "Remaining annual/sick/casual leave balance for staff",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "staffId": { "type": "string" },
+        "staffEmail": { "type": "string" },
+        "year": { "type": "integer" }
+      },
+      "required": ["id"]
+    },
+    "SchoolLeaveConfig": {
+      "title": "School Leave Configuration",
+      "description": "Annual leave quota policy configured per school",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "schoolId": { "type": "string" }
+      },
+      "required": ["id"]
+    },
+    "StudentAttendanceSession": {
+      "title": "Student Attendance Register Session",
+      "description": "Daily class attendance register session metadata",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "schoolId": { "type": "string" },
+        "classId": { "type": "string" },
+        "academicSession": { "type": "string" },
+        "term": { "type": "string" },
+        "attendanceDate": { "type": "string" },
+        "status": { "type": "string" }
+      },
+      "required": ["id", "schoolId", "classId", "attendanceDate"]
+    },
+    "StudentAttendanceRecord": {
+      "title": "Student Attendance Record",
+      "description": "Per-student attendance mark (P/A/L/E) inside a session",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "sessionId": { "type": "string" },
+        "studentId": { "type": "string" },
+        "status": { "type": "string", "enum": ["P", "A", "L", "E"] }
+      },
+      "required": ["id", "sessionId", "studentId", "status"]
+    },
+    "StudentAttendanceAuditLog": {
+      "title": "Student Attendance Audit Log",
+      "description": "Audit log tracking corrections to saved student attendance marks",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "recordId": { "type": "string" },
+        "previousStatus": { "type": "string" },
+        "newStatus": { "type": "string" },
+        "reason": { "type": "string" }
+      },
+      "required": ["id", "recordId", "newStatus"]
+    },
+    "SchoolAcademicCalendar": {
+      "title": "School Academic Calendar",
+      "description": "Configured school sessions, terms, and open school days",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "schoolId": { "type": "string" }
+      },
+      "required": ["id", "schoolId"]
+    },
+    "AttendancePermission": {
+      "title": "Attendance Permission Matrix",
+      "description": "Delegated student attendance register permissions per staff",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "staffEmail": { "type": "string" }
+      },
+      "required": ["id"]
+    },
+    "PinRedemption": {
+      "title": "PIN Redemption Log",
+      "description": "Audit log of access PIN redemption attempts",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "pinCode": { "type": "string" },
+        "redeemedAt": { "type": "string" }
+      },
+      "required": ["pinCode", "redeemedAt"]
+    },
+    "PinAuditLog": {
+      "title": "PIN Audit Log",
+      "description": "Administrative audit log for PIN lifecycle operations",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "action": { "type": "string" },
+        "timestamp": { "type": "string" }
+      },
+      "required": ["action", "timestamp"]
+    },
+    "AccountDeletion": {
+      "title": "Account Deletion Record",
+      "description": "Archived metadata when an account is deleted by Admin",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "email": { "type": "string" },
+        "deletedAt": { "type": "string" }
+      },
+      "required": ["email", "deletedAt"]
+    },
+    "Counter": {
+      "title": "Sequential Registration Counter",
+      "description": "Atomic sequence counter for generating student/staff IDs",
+      "type": "object",
+      "properties": {
+        "lastNumber": { "type": "integer" }
+      },
+      "required": ["lastNumber"]
+    },
+    "FeeTransaction": {
+      "title": "Fee Transaction",
+      "description": "School fee and bursary payment record",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "studentId": { "type": "string" },
+        "studentEmail": { "type": "string" },
+        "amount": { "type": "number" },
+        "status": { "type": "string" }
+      },
+      "required": ["id", "status"]
+    },
+    "ClassroomTombstone": {
+      "title": "Classroom Tombstone",
+      "description": "Tracks deleted virtual classrooms",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "deletedAt": { "type": "string" }
+      },
+      "required": ["id", "deletedAt"]
+    },
+    "Backup": {
+      "title": "System Backup Snapshot",
+      "description": "Administrative restore snapshot",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["createdAt"]
     }
   },
   "firestore": {
@@ -737,6 +1037,110 @@
     "/results/{resultId}": {
       "schema": "ExamResult",
       "description": "Alternative examination submission results collection"
+    },
+    "/staff/{staffId}": {
+      "schema": "Staff",
+      "description": "Registered staff profiles and authorization metadata"
+    },
+    "/departments/{deptId}": {
+      "schema": "Department",
+      "description": "Organizational departments"
+    },
+    "/job_positions/{posId}": {
+      "schema": "JobPosition",
+      "description": "Staff job roles and positions"
+    },
+    "/promotion_exams/{promoExamId}": {
+      "schema": "PromotionExam",
+      "description": "Staff promotion examination definitions"
+    },
+    "/promotion_records/{recordId}": {
+      "schema": "PromotionRecord",
+      "description": "Staff promotion examination results and decisions"
+    },
+    "/trainings/{trainingId}": {
+      "schema": "Training",
+      "description": "Staff training courses"
+    },
+    "/training_progress/{progressId}": {
+      "schema": "TrainingProgress",
+      "description": "Individual staff training completion progress"
+    },
+    "/attendance_config/{configId}": {
+      "schema": "AttendanceConfig",
+      "description": "School GPS geofencing and work schedule rules"
+    },
+    "/attendance_alerts/{alertId}": {
+      "schema": "AttendanceAlert",
+      "description": "Geofence violation alerts"
+    },
+    "/attendance_audit_logs/{logId}": {
+      "schema": "AttendanceAuditLog",
+      "description": "Staff attendance verification logs"
+    },
+    "/leave_requests/{requestId}": {
+      "schema": "LeaveRequest",
+      "description": "Staff leave requests"
+    },
+    "/leave_balances/{balanceId}": {
+      "schema": "LeaveBalance",
+      "description": "Staff leave day balances"
+    },
+    "/school_leave_configs/{configId}": {
+      "schema": "SchoolLeaveConfig",
+      "description": "School annual leave allocation policies"
+    },
+    "/student_attendance_sessions/{sessionId}": {
+      "schema": "StudentAttendanceSession",
+      "description": "Student class attendance register sessions"
+    },
+    "/student_attendance_records/{recordId}": {
+      "schema": "StudentAttendanceRecord",
+      "description": "Individual student attendance marks"
+    },
+    "/student_attendance_audit_logs/{logId}": {
+      "schema": "StudentAttendanceAuditLog",
+      "description": "Audit logs for student attendance mark corrections"
+    },
+    "/school_academic_calendars/{calendarId}": {
+      "schema": "SchoolAcademicCalendar",
+      "description": "Academic calendar configurations per school"
+    },
+    "/attendance_permissions/{permId}": {
+      "schema": "AttendancePermission",
+      "description": "Delegated student attendance permissions"
+    },
+    "/pin_redemptions/{redemptionId}": {
+      "schema": "PinRedemption",
+      "description": "Access PIN redemption records"
+    },
+    "/pin_audit_logs/{logId}": {
+      "schema": "PinAuditLog",
+      "description": "Administrative access PIN audit logs"
+    },
+    "/account_deletions/{deletionId}": {
+      "schema": "AccountDeletion",
+      "description": "Deleted account audit records"
+    },
+    "/counters/{counterId}": {
+      "schema": "Counter",
+      "description": "Sequential registration ID counters"
+    },
+    "/feeTransactions/{txId}": {
+      "schema": "FeeTransaction",
+      "description": "Bursary and school fee transactions"
+    },
+    "/classroom_tombstones/{tombstoneId}": {
+      "schema": "ClassroomTombstone",
+      "description": "Deleted virtual classroom tombstones"
+    },
+    "/backups/{backupId}": {
+      "schema": "Backup",
+      "description": "System backup snapshots"
+    },
+    "/classrooms/{classroomId}/signals/{signalId}": {
+      "schema": "ClassroomMessage",
+      "description": "WebRTC signaling entries for live classrooms"
     }
   }
 }

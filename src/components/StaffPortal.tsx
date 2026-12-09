@@ -31,6 +31,7 @@ import {
   updateDoc,
   db 
 } from '../firebase';
+import { authFetch } from '../services/firestore-adapter';
 import { StaffIdCard } from './StaffIdCard';
 import { compressAndFormatImage } from '../utils/imageCompressor';
 import { 
@@ -158,6 +159,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
   const [staffAttendance, setStaffAttendance] = useState<AttendanceRecord[]>([]);
   const [attendanceLoggedToday, setAttendanceLoggedToday] = useState<boolean>(false);
   const [attendanceMsg, setAttendanceMsg] = useState<string>('');
+  const [attendanceIsError, setAttendanceIsError] = useState<boolean>(false);
   const [isPunchingAttendance, setIsPunchingAttendance] = useState<boolean>(false);
   const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
 
@@ -294,7 +296,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
 
     if (staffProfile) {
       setEditName(staffProfile.fullName || staffUser.name || '');
-      setEditStaffId(staffProfile.staffId || staffUser.staffId || staffUser.regNumber || 'TG/STF/2026/000001');
+      setEditStaffId(staffProfile.staffId || staffUser.staffId || staffUser.regNumber || '');
       setEditPhone(staffProfile.phone || staffUser.phone || '');
       setEditDeptId(staffProfile.departmentId || '');
       setEditDeptName(staffProfile.departmentName || staffUser.department || 'General Staff');
@@ -313,7 +315,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
       setEditAssignedSubjects(staffProfile.assignedSubjects ? [...staffProfile.assignedSubjects] : []);
     } else {
       setEditName(staffUser.name || '');
-      setEditStaffId(staffUser.staffId || staffUser.regNumber || 'TG/STF/2026/000001');
+      setEditStaffId(staffUser.staffId || staffUser.regNumber || '');
       setEditPhone(staffUser.phone || '');
       setEditDeptId(staffUser.departmentId || '');
       setEditDeptName(staffUser.department || 'General Staff');
@@ -465,7 +467,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
         orgId,
         orgName: staffProfile?.orgName || staffProfile?.schoolName || staffUser.schoolName || 'Organization',
         fullName: editName.trim(),
-        staffId: editStaffId.trim() || staffProfile?.staffId || 'TG/STF/2026/000001',
+        staffId: editStaffId.trim() || staffProfile?.staffId || staffUser.staffId || staffUser.regNumber || '',
         email: emailLower,
         phone: editPhone.trim(),
         departmentId: isCustomDept ? '' : editDeptId,
@@ -540,20 +542,43 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
 
   // Fetch staff profile, departments & related dataset
   useEffect(() => {
-    // Listen to staff record
+    // Listen to staff record (deterministically pick canonical record if duplicate docs exist for the same email)
     const staffQuery = query(collection(db, 'staff'), where('email', '==', staffUser.email.toLowerCase().trim()));
     const unsubscribeStaff = onSnapshot(staffQuery, (snap) => {
       if (!snap.empty) {
-        const data = snap.docs[0].data() as StaffMember;
-        setStaffProfile({ ...data, id: snap.docs[0].id });
+        const docsWithMeta = snap.docs.map(d => ({ id: d.id, ...(d.data() as StaffMember) }));
+        const expectedStaffId = (staffUser.staffId || staffUser.regNumber || '').trim();
+        const scoreDoc = (d: StaffMember & { id: string }) => {
+          let score = 0;
+          if (expectedStaffId && d.staffId === expectedStaffId) score += 100;
+          if (d.staffId && d.staffId !== 'TG/STF/2026/000001') score += 50;
+          if (d.uid === staffUser.uid || d.id === staffUser.uid || (d as any).firebaseUid === staffUser.uid) score += 25;
+          if (d.schoolId && d.schoolId !== 'default_org') score += 10;
+          if (Array.isArray(d.assignedClasses) && d.assignedClasses.length > 0) score += 5;
+          return score;
+        };
+        const sortedDocs = [...docsWithMeta].sort((a, b) => scoreDoc(b) - scoreDoc(a));
+        const primary = sortedDocs[0];
+        const mergedAssignedClasses = Array.from(new Set(sortedDocs.flatMap(d => Array.isArray(d.assignedClasses) ? d.assignedClasses : [])));
+        const mergedAssignedSubjects = Array.from(new Set(sortedDocs.flatMap(d => Array.isArray(d.assignedSubjects) ? d.assignedSubjects : [])));
+        const resolvedSchoolId = sortedDocs.map(d => d.schoolId).find(s => s && s !== 'default_org') || primary.schoolId;
+        const resolvedOrgId = sortedDocs.map(d => d.orgId).find(s => s && s !== 'default_org') || primary.orgId;
+        setStaffProfile({
+          ...primary,
+          staffId: (primary.staffId && primary.staffId !== 'TG/STF/2026/000001') ? primary.staffId : (expectedStaffId || primary.staffId || ''),
+          schoolId: resolvedSchoolId || primary.schoolId,
+          orgId: resolvedOrgId || primary.orgId,
+          assignedClasses: mergedAssignedClasses.length > 0 ? mergedAssignedClasses : primary.assignedClasses,
+          assignedSubjects: mergedAssignedSubjects.length > 0 ? mergedAssignedSubjects : primary.assignedSubjects
+        });
       } else {
-        // Fallback construct from staffUser
+        // Fallback construct from verified staffUser session
         setStaffProfile({
           id: staffUser.uid,
           uid: staffUser.uid,
           orgId,
           fullName: staffUser.name,
-          staffId: staffUser.staffId || staffUser.regNumber || 'TG/STF/2026/000001',
+          staffId: staffUser.staffId || staffUser.regNumber || 'Pending Assignment',
           email: staffUser.email,
           phone: staffUser.phone || '',
           departmentId: staffUser.departmentId || '',
@@ -572,7 +597,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
           createdAt: staffUser.joinedAt
         });
       }
-    });
+    }, (err) => console.error('Failed to load staff profile:', err));
 
     // Listen to organization departments
     const deptsQuery = query(collection(db, 'departments'), where('orgId', '==', orgId));
@@ -582,7 +607,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
         list.push({ ...docSnap.data() as Department, id: docSnap.id });
       });
       setDepartments(list);
-    });
+    }, (err) => console.error('Failed to load departments:', err));
 
     // Listen to training programs
     const trainingsQuery = query(collection(db, 'trainings'), where('orgId', '==', orgId));
@@ -592,7 +617,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
         list.push({ ...docSnap.data() as TrainingProgram, id: docSnap.id });
       });
       setTrainings(list.filter(t => t.isActive !== false));
-    });
+    }, (err) => console.error('Failed to load trainings:', err));
 
     // Listen to user training progress
     const progressQuery = query(collection(db, 'training_progress'), where('staffUid', '==', staffUser.uid));
@@ -603,7 +628,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
         map[p.trainingId] = { ...p, id: docSnap.id };
       });
       setUserTrainingProgress(map);
-    });
+    }, (err) => console.error('Failed to load training progress:', err));
 
     // Listen to promotion exams
     const promoExamsQuery = query(collection(db, 'promotion_exams'), where('orgId', '==', orgId));
@@ -613,7 +638,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
         list.push({ ...docSnap.data() as PromotionExam, id: docSnap.id });
       });
       setPromotionExams(list.filter(e => e.isActive !== false));
-    });
+    }, (err) => console.error('Failed to load promotion exams:', err));
 
     // Listen to promotion records
     const promoRecordsQuery = query(collection(db, 'promotion_records'), where('staffUid', '==', staffUser.uid));
@@ -623,7 +648,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
         list.push({ ...docSnap.data() as PromotionRecord, id: docSnap.id });
       });
       setPromotionRecords(list);
-    });
+    }, (err) => console.error('Failed to load promotion records:', err));
 
     // Listen to exam results
     const resultsQuery = query(collection(db, 'results'), where('studentId', '==', staffUser.uid));
@@ -633,7 +658,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
         list.push({ ...docSnap.data() as ExamResult, id: docSnap.id });
       });
       setExamResults(list.sort((a,b) => new Date(b.submittedAt).getTime() - new Date(a.submittedAt).getTime()));
-    });
+    }, (err) => console.error('Failed to load results:', err));
 
     // Listen to all CBT exams
     const unsubscribeExams = onSnapshot(collection(db, 'exams'), (snap) => {
@@ -664,6 +689,9 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
         list.push({ ...docSnap.data() as Certificate, id: docSnap.id });
       });
       setCertificates(list);
+      setLoading(false);
+    }, (err) => {
+      console.error('Failed to load certificates:', err);
       setLoading(false);
     });
 
@@ -700,11 +728,22 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
 
   // Mark staff daily attendance punch-in in Firestore
   const punchInStaffAttendance = async () => {
+    if (attendanceLoggedToday || isPunchingAttendance) return;
     setAttendanceMsg('');
+    setAttendanceIsError(false);
     setIsPunchingAttendance(true);
     try {
       const attId = `att_staff_${staffUser.uid}_${todayStr}`;
-      const resolvedStaffId = staffProfile?.staffId || staffUser.staffId || staffUser.regNumber || 'TG/STF/2026/000001';
+      const existingTodaySnap = await getDoc(doc(db, 'attendance', attId));
+      if (existingTodaySnap.exists()) {
+        setAttendanceLoggedToday(true);
+        setAttendanceIsError(false);
+        setAttendanceMsg('✓ Staff Online Attendance is already logged for today.');
+        setTimeout(() => setAttendanceMsg(''), 7000);
+        return;
+      }
+
+      const resolvedStaffId = staffProfile?.staffId || staffUser.staffId || staffUser.regNumber || 'Not Assigned';
       const resolvedDept = staffProfile?.departmentName || staffUser.department || 'General Staff';
       const resolvedJob = staffProfile?.jobPosition || staffUser.jobPosition || 'Staff Member';
 
@@ -722,17 +761,20 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
         regNumber: resolvedStaffId,
         department: resolvedDept,
         jobPosition: resolvedJob,
-        schoolId: staffUser.schoolId || '',
+        schoolId: staffProfile?.schoolId || staffUser.schoolId || '',
         schoolName: staffProfile?.orgName || staffUser.schoolName || '',
         orgId: staffProfile?.orgId || staffUser.orgId || staffUser.schoolId || 'default_org'
       };
 
       await setDoc(doc(db, 'attendance', attId), record);
       setAttendanceLoggedToday(true);
+      setAttendanceIsError(false);
       setAttendanceMsg('✓ Staff Online Attendance successfully logged for today!');
       setTimeout(() => setAttendanceMsg(''), 7000);
     } catch (err: any) {
-      setAttendanceMsg('Failure writing attendance: ' + (err.message || err));
+      setAttendanceLoggedToday(false);
+      setAttendanceIsError(true);
+      setAttendanceMsg('Failure writing attendance: ' + (err?.message || String(err)));
     } finally {
       setIsPunchingAttendance(false);
     }
@@ -784,20 +826,16 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
 
       await setDoc(progRef, payload, { merge: true });
 
-      // Auto generate certificate if completed
+      // Auto generate verified certificate server-side if completed
       if (isFinished) {
-        const certNumber = 'CERT-TRN-' + Math.random().toString(36).substring(2, 8).toUpperCase();
-        await addDoc(collection(db, 'certificates'), {
-          studentId: staffUser.uid,
-          studentName: staffUser.name,
-          studentEmail: staffUser.email,
-          courseTitle: training.title,
-          issueDate: new Date().toISOString(),
-          certificateNumber: certNumber,
-          scorePercent: 100,
-          grade: 'Distinction',
-          remarks: 'Professional Training Program Successfully Completed',
-          issuedBy: 'tonygists@gmail.com'
+        await authFetch('/api/staff/issue-training-certificate', {
+          method: 'POST',
+          body: JSON.stringify({
+            trainingId: training.id,
+            courseTitle: training.title
+          })
+        }, true).catch((err) => {
+          console.warn('Training certificate issuance warning:', err);
         });
       }
     }
@@ -975,7 +1013,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
           <div className="flex items-center gap-3">
             <div className="hidden md:flex items-center gap-2 bg-slate-800/80 px-3 py-1.5 rounded-xl border border-slate-700/60 text-xs text-slate-300">
               <ShieldCheck className="h-4 w-4 text-emerald-400" />
-              <span>ID: <strong>{staffProfile?.staffId || 'STF-2026-X82F'}</strong></span>
+              <span>ID: <strong>{staffProfile?.staffId || staffUser.staffId || staffUser.regNumber || 'Not Assigned'}</strong></span>
             </div>
 
             <button
@@ -1093,12 +1131,31 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
 
         {/* Global Attendance Feedback Alert */}
         {attendanceMsg && (
-          <div className="bg-emerald-50 border border-emerald-200 text-emerald-900 p-3.5 rounded-xl text-xs font-semibold flex items-center justify-between gap-2 shadow-xs" id="msg-staff-attendance-success">
+          <div
+            className={`${
+              attendanceIsError
+                ? 'bg-red-50 border border-red-200 text-red-900'
+                : 'bg-emerald-50 border border-emerald-200 text-emerald-900'
+            } p-3.5 rounded-xl text-xs font-semibold flex items-center justify-between gap-2 shadow-xs`}
+            id={attendanceIsError ? 'msg-staff-attendance-error' : 'msg-staff-attendance-success'}
+          >
             <div className="flex items-center gap-2.5">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              {attendanceIsError ? (
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+              ) : (
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              )}
               <span>{attendanceMsg}</span>
             </div>
-            <button onClick={() => setAttendanceMsg('')} className="text-emerald-700 hover:text-emerald-950 p-1 rounded-md">
+            <button
+              onClick={() => {
+                setAttendanceMsg('');
+                setAttendanceIsError(false);
+              }}
+              className={`${
+                attendanceIsError ? 'text-red-700 hover:text-red-950' : 'text-emerald-700 hover:text-emerald-950'
+              } p-1 rounded-md`}
+            >
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
@@ -2075,7 +2132,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
                 )}
                 <div>
                   <h2 className="text-base font-black text-slate-900">{staffProfile?.fullName || staffUser.name}</h2>
-                  <p className="text-xs text-slate-500 font-mono">{staffUser.email} &bull; {staffProfile?.staffId || 'TG/STF/2026/000001'}</p>
+                  <p className="text-xs text-slate-500 font-mono">{staffUser.email} &bull; {staffProfile?.staffId || staffUser.staffId || staffUser.regNumber || 'Not Assigned'}</p>
                   <div className="flex flex-wrap gap-2 mt-1">
                     <span className="bg-blue-100 text-blue-800 text-[10px] font-black px-2 py-0.5 rounded">
                       {staffProfile?.departmentName || 'General Staff'}
@@ -2189,7 +2246,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
             <div className="grid grid-cols-2 md:grid-cols-4 gap-3 text-xs font-sans">
               <div className="p-3.5 bg-slate-50 rounded-xl space-y-1 border border-slate-100">
                 <span className="text-slate-400 font-extrabold uppercase text-[9px] tracking-wider block">Staff ID</span>
-                <p className="font-mono font-black text-slate-900 text-xs">{staffProfile?.staffId || 'TG/STF/2026/000001'}</p>
+                <p className="font-mono font-black text-slate-900 text-xs">{staffProfile?.staffId || staffUser.staffId || staffUser.regNumber || 'Not Assigned'}</p>
               </div>
 
               <div className="p-3.5 bg-slate-50 rounded-xl space-y-1 border border-slate-100">

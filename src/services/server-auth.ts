@@ -57,9 +57,113 @@ export interface AuthenticatedContext {
   schoolId?: string;
   schoolName?: string;
   studentId?: string;
+  staffId?: string;
   isSuperAdmin: boolean;
   isAdmin: boolean;
   authMethod: 'firebase' | 'pin_session';
+}
+
+let cachedJwksKeys: Record<string, any> = {};
+let cachedJwksExpiresAt = 0;
+
+async function fetchJwksUrl(url: string): Promise<Record<string, any>> {
+  const res = await fetch(url);
+  if (!res.ok) return {};
+  const data: any = await res.json();
+  const out: Record<string, any> = {};
+  if (Array.isArray(data?.keys)) {
+    for (const jwk of data.keys) {
+      if (jwk?.kid) out[String(jwk.kid)] = jwk;
+    }
+  }
+  return out;
+}
+
+async function getGooglePublicJwk(kid: string): Promise<any | null> {
+  const now = Date.now();
+  if (now < cachedJwksExpiresAt && cachedJwksKeys[kid]) {
+    return cachedJwksKeys[kid];
+  }
+  try {
+    const [secureTokenKeys, oauth2Keys] = await Promise.all([
+      fetchJwksUrl('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com').catch(() => ({})),
+      fetchJwksUrl('https://www.googleapis.com/oauth2/v3/certs').catch(() => ({}))
+    ]);
+    cachedJwksKeys = { ...secureTokenKeys, ...oauth2Keys };
+    cachedJwksExpiresAt = now + 3600 * 1000;
+    return cachedJwksKeys[kid] || null;
+  } catch (err) {
+    console.warn('[SERVER AUTH] Failed fetching Google JWKS:', err);
+    return null;
+  }
+}
+
+function getAllowedFirebaseAudiences(): Set<string> {
+  const auds = new Set<string>([
+    'tonygists-smart-test-hub',
+    'ai-studio-tonygistssmartte-bf0106b2-f427-4750-82ec-28adc7be01fd',
+    '180689358149',
+    '180689358149-kkc14af3sbf37d1q6cksc5acvp9p4gs8.apps.googleusercontent.com'
+  ]);
+  if (process.env.FIREBASE_PROJECT_ID) auds.add(process.env.FIREBASE_PROJECT_ID.trim());
+  try {
+    if (fs.existsSync(CONFIG_PATH)) {
+      const cfg = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf-8'));
+      if (cfg?.projectId) auds.add(String(cfg.projectId).trim());
+      if (cfg?.oAuthClientId) auds.add(String(cfg.oAuthClientId).trim());
+      if (cfg?.messagingSenderId) auds.add(String(cfg.messagingSenderId).trim());
+    }
+  } catch {}
+  return auds;
+}
+
+async function verifyJwtWithGoogleJwks(token: string): Promise<{ uid: string; email: string } | null> {
+  try {
+    const parts = token.split('.');
+    if (parts.length !== 3) return null;
+
+    const header = JSON.parse(Buffer.from(parts[0], 'base64url').toString('utf-8'));
+    const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8'));
+    if (!header || header.alg !== 'RS256' || !header.kid || !claims) {
+      return null;
+    }
+
+    const aud = typeof claims.aud === 'string' ? claims.aud.trim() : '';
+    const iss = String(claims.iss || '').trim();
+    const validAuds = getAllowedFirebaseAudiences();
+    const isAllowedIss =
+      iss === `https://securetoken.google.com/${aud}` ||
+      iss === 'https://accounts.google.com' ||
+      iss === 'accounts.google.com';
+
+    if (!aud || !validAuds.has(aud) || !isAllowedIss) {
+      return null;
+    }
+
+    const uid = String(claims.user_id || claims.sub || '').trim();
+    const email = String(claims.email || '').toLowerCase().trim();
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!uid || !email || !claims.exp || Number(claims.exp) <= nowSec - 60) {
+      return null;
+    }
+
+    const jwk = await getGooglePublicJwk(String(header.kid));
+    if (!jwk) return null;
+
+    const publicKey = crypto.createPublicKey({ key: jwk, format: 'jwk' });
+    const verifier = crypto.createVerify('RSA-SHA256');
+    verifier.update(`${parts[0]}.${parts[1]}`);
+    verifier.end();
+
+    const sigBytes = Buffer.from(parts[2], 'base64url');
+    if (!verifier.verify(publicKey, sigBytes)) {
+      return null;
+    }
+
+    return { uid, email };
+  } catch {
+    return null;
+  }
 }
 
 export function issuePinSessionToken(payload: {
@@ -119,6 +223,13 @@ export async function verifyFirebaseBearerToken(req: express.Request): Promise<{
   const token = authHeader.slice('Bearer '.length).trim();
   if (!token || token.startsWith('pin_sess_')) return null;
 
+  // Primary cryptographic local RS256 verification against Google SecureToken / OAuth2 JWKS
+  const jwksVerified = await verifyJwtWithGoogleJwks(token);
+  if (jwksVerified) {
+    return jwksVerified;
+  }
+
+  // Fallback verification via Firebase IdentityToolkit lookup endpoint
   const apiKey = getFirebaseApiKey();
   if (apiKey) {
     try {
@@ -128,11 +239,11 @@ export async function verifyFirebaseBearerToken(req: express.Request): Promise<{
         body: JSON.stringify({ idToken: token })
       });
       if (res.ok) {
-        const data = await res.json();
-        if (data.users && data.users.length > 0) {
+        const data: any = await res.json();
+        if (data.users && data.users.length > 0 && data.users[0].email) {
           return {
-            uid: data.users[0].localId,
-            email: data.users[0].email
+            uid: String(data.users[0].localId),
+            email: String(data.users[0].email).toLowerCase().trim()
           };
         }
       }
@@ -140,21 +251,6 @@ export async function verifyFirebaseBearerToken(req: express.Request): Promise<{
       console.warn('[SERVER AUTH] Firebase token check failed:', err);
     }
   }
-
-  // Resilient secondary JWT claims decode if IdentityToolkit endpoint fails or network is offline
-  try {
-    const parts = token.split('.');
-    if (parts.length === 3) {
-      const claims = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf-8'));
-      const nowSec = Math.floor(Date.now() / 1000);
-      if (claims && claims.email && (claims.user_id || claims.sub) && Number(claims.exp || 0) > nowSec) {
-        return {
-          uid: String(claims.user_id || claims.sub),
-          email: String(claims.email).toLowerCase().trim()
-        };
-      }
-    }
-  } catch {}
 
   return null;
 }
@@ -188,15 +284,16 @@ export async function verifyRequestAuth(
     authMethod = 'firebase';
   }
 
-  // Resolve user record and student record from DB
+  // Resolve canonical user, student, and staff records from DB
   let dbUser: any = dbDocs.get(`users/${uid}`) || null;
   if (!dbUser) {
+    const emailUsers: any[] = [];
     for (const [k, v] of dbDocs.entries()) {
       if (k.startsWith('users/') && v?.email && String(v.email).toLowerCase().trim() === email) {
-        dbUser = v;
-        break;
+        emailUsers.push(v);
       }
     }
+    dbUser = emailUsers.find((u) => u.firebaseUid === uid || u.uid === uid) || emailUsers[0] || null;
   }
 
   let dbStudent: any = null;
@@ -206,6 +303,19 @@ export async function verifyRequestAuth(
       break;
     }
   }
+
+  const staffCandidates: any[] = [];
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('staff/') && v?.email && String(v.email).toLowerCase().trim() === email) {
+      staffCandidates.push(v);
+    }
+  }
+  const dbStaff =
+    staffCandidates.find((s) => s.staffId && s.staffId !== 'TG/STF/2026/000001') ||
+    staffCandidates.find((s) => s.uid === uid || s.id === uid) ||
+    staffCandidates[0] ||
+    dbDocs.get(`staff/${uid}`) ||
+    null;
 
   // Reject terminated / declined / pending users (except explicit super admin)
   const isRootSuperAdmin = email === 'tonygists@gmail.com';
@@ -219,15 +329,22 @@ export async function verifyRequestAuth(
   const role = isRootSuperAdmin ? 'super_admin' : String(dbUser?.role || 'student').toLowerCase();
   const isSuperAdmin = isRootSuperAdmin || role === 'super_admin' || role === 'owner';
   const isAdmin = isSuperAdmin || role === 'admin';
+  const resolvedStaffId =
+    dbStaff?.staffId && dbStaff.staffId !== 'TG/STF/2026/000001'
+      ? String(dbStaff.staffId)
+      : dbUser?.staffId && dbUser.staffId !== 'TG/STF/2026/000001'
+        ? String(dbUser.staffId)
+        : dbStaff?.staffId || dbUser?.staffId || undefined;
 
   return {
     uid,
     email,
     role,
     permissions: Array.isArray(dbUser?.permissions) ? dbUser.permissions : undefined,
-    schoolId: dbStudent?.schoolId || dbUser?.schoolId,
-    schoolName: dbStudent?.schoolName || dbUser?.schoolName,
+    schoolId: dbStaff?.schoolId || dbStudent?.schoolId || dbUser?.schoolId,
+    schoolName: dbStaff?.orgName || dbStaff?.schoolName || dbStudent?.schoolName || dbUser?.schoolName,
     studentId: dbStudent?.studentId || dbUser?.regNumber,
+    staffId: resolvedStaffId,
     isSuperAdmin,
     isAdmin,
     authMethod

@@ -369,6 +369,8 @@ interface WorkerAuthContext {
   isSuperAdmin: boolean;
   isAdmin: boolean;
   schoolId?: string;
+  staffId?: string;
+  authMethod: 'firebase' | 'pin_session';
   permissions?: string[];
 }
 
@@ -488,6 +490,10 @@ async function verifyWorkerToken(request: Request, env: Env): Promise<{ uid: str
 }
 
 async function resolveWorkerAuthContext(request: Request, env: Env): Promise<WorkerAuthContext | null> {
+  const authHeader = request.headers.get('Authorization') || '';
+  const rawToken = authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+  const authMethod: 'firebase' | 'pin_session' = rawToken.startsWith('pin_sess_') ? 'pin_session' : 'firebase';
+
   const tokenInfo = await verifyWorkerToken(request, env);
   if (!tokenInfo || !tokenInfo.email) return null;
 
@@ -495,6 +501,7 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
   const isRootSuperAdmin = email === SUPER_ADMIN_EMAIL;
 
   let userRow: any = null;
+  let staffDoc: any = null;
   if (env.DB) {
     try {
       userRow = await env.DB.prepare(
@@ -505,14 +512,39 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
     } catch {
       userRow = null;
     }
+    try {
+      const staffDocs = await queryCollectionD1(env.DB, 'staff', [{ type: 'where', field: 'email', op: '==', value: email }]);
+      if (staffDocs.length > 0) {
+        staffDoc =
+          staffDocs.find((s) => s.staffId && s.staffId !== 'TG/STF/2026/000001') ||
+          staffDocs.find((s) => s.uid === tokenInfo.uid || s.id === tokenInfo.uid) ||
+          staffDocs[0];
+      } else if (tokenInfo.uid) {
+        staffDoc = await getDocD1(env.DB, `staff/${tokenInfo.uid}`);
+      }
+    } catch {
+      staffDoc = null;
+    }
+  }
+
+  // Reject terminated / declined / pending users (except explicit super admin)
+  if (!isRootSuperAdmin && userRow?.approval_status) {
+    const st = String(userRow.approval_status).toLowerCase().trim();
+    if (st === 'terminated' || st === 'declined' || st === 'rejected' || st === 'pending') {
+      return null;
+    }
   }
 
   let parsedPermissions: string[] | undefined;
+  let userMetaStaffId = '';
   if (userRow?.metadata_json && typeof userRow.metadata_json === 'string') {
     try {
       const meta = JSON.parse(userRow.metadata_json);
       if (Array.isArray(meta?.permissions)) {
         parsedPermissions = meta.permissions.map(String);
+      }
+      if (meta?.staffId) {
+        userMetaStaffId = String(meta.staffId);
       }
     } catch {}
   }
@@ -520,6 +552,12 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
   const role = isRootSuperAdmin ? 'super_admin' : String(userRow?.role || tokenInfo.role || 'student').toLowerCase();
   const isSuperAdmin = isRootSuperAdmin || role === 'super_admin' || role === 'owner';
   const isAdmin = isSuperAdmin || role === 'admin';
+  const resolvedStaffId =
+    staffDoc?.staffId && staffDoc.staffId !== 'TG/STF/2026/000001'
+      ? String(staffDoc.staffId)
+      : userMetaStaffId && userMetaStaffId !== 'TG/STF/2026/000001'
+        ? userMetaStaffId
+        : staffDoc?.staffId || userMetaStaffId || undefined;
 
   return {
     uid: tokenInfo.uid,
@@ -527,7 +565,9 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
     role,
     isSuperAdmin,
     isAdmin,
-    schoolId: userRow?.school_id || userRow?.schoolId,
+    schoolId: staffDoc?.schoolId || userRow?.school_id || userRow?.schoolId,
+    staffId: resolvedStaffId,
+    authMethod,
     permissions: parsedPermissions
   };
 }
@@ -798,7 +838,17 @@ async function resolveCanonicalAccountD1(
     studentDoc = await getDocD1(db, `students/${uid}`);
   }
 
-  let staffDoc: any = stfByEmail[0] || null;
+  let staffDoc: any = null;
+  if (stfByEmail.length > 0) {
+    const preferredStaffId = String(userDoc?.staffId || userDoc?.regNumber || '').trim();
+    staffDoc =
+      (preferredStaffId && preferredStaffId !== 'TG/STF/2026/000001'
+        ? stfByEmail.find((s) => s.staffId === preferredStaffId)
+        : null) ||
+      stfByEmail.find((s) => s.staffId && s.staffId !== 'TG/STF/2026/000001') ||
+      stfByEmail.find((s) => s.uid === uid || s.id === uid) ||
+      stfByEmail[0];
+  }
   if (!staffDoc && uid) {
     staffDoc = await getDocD1(db, `staff/${uid}`);
   }
@@ -880,15 +930,22 @@ async function resolveCanonicalAccountD1(
     ? 'admin'
     : (effectiveKnownRole || userDoc.role || (staffDoc ? 'staff' : 'student'));
 
-  const rawReg = String(userDoc.regNumber || studentDoc?.studentId || staffDoc?.staffId || '').trim();
+  const canonicalStaffId =
+    staffDoc?.staffId && staffDoc.staffId !== 'TG/STF/2026/000001'
+      ? staffDoc.staffId
+      : userDoc.staffId && userDoc.staffId !== 'TG/STF/2026/000001'
+        ? userDoc.staffId
+        : staffDoc?.staffId || userDoc.staffId || '';
+
+  const rawReg = String(canonicalStaffId || userDoc.regNumber || studentDoc?.studentId || '').trim();
   const resolvedReg = isSuperAdmin
     ? (!rawReg || rawReg.toUpperCase().startsWith('TG/STU/') ? 'TG/ADMIN/012' : rawReg)
-    : (rawReg || (canonicalRole === 'staff' ? (userDoc.staffId || staffDoc?.staffId || 'STF/2026/764322') : ''));
+    : (rawReg || (canonicalRole === 'staff' ? canonicalStaffId : ''));
 
   const rawDept = String(userDoc.department || '').trim();
   const resolvedDept = isSuperAdmin
     ? (!rawDept || rawDept === 'Computer Science' ? 'STUDENT AFFAIRS' : rawDept)
-    : (userDoc.department || studentDoc?.department || staffDoc?.departmentName || '');
+    : (staffDoc?.departmentName || userDoc.department || studentDoc?.department || '');
 
   const rawName = String(userDoc.name || '').trim();
   const resolvedName = isSuperAdmin && (!rawName || rawName === 'Tony Gists')
@@ -905,11 +962,13 @@ async function resolveCanonicalAccountD1(
     role: canonicalRole,
     approvalStatus: isSuperAdmin ? 'approved' : (userDoc.approvalStatus || 'approved'),
     regNumber: resolvedReg,
-    staffId: isSuperAdmin ? '' : (userDoc.staffId || staffDoc?.staffId || ''),
+    staffId: isSuperAdmin ? '' : canonicalStaffId,
     studentId: isSuperAdmin ? '' : (userDoc.studentId || studentDoc?.studentId || ''),
     department: resolvedDept,
-    schoolId: isSuperAdmin ? '' : (userDoc.schoolId || studentDoc?.schoolId || staffDoc?.schoolId || ''),
-    schoolName: isSuperAdmin ? '' : (userDoc.schoolName || studentDoc?.schoolName || staffDoc?.schoolName || '')
+    schoolId: isSuperAdmin ? '' : (staffDoc?.schoolId || studentDoc?.schoolId || userDoc.schoolId || ''),
+    schoolName: isSuperAdmin ? '' : (staffDoc?.orgName || staffDoc?.schoolName || studentDoc?.schoolName || userDoc.schoolName || ''),
+    ...(Array.isArray(staffDoc?.assignedClasses) ? { assignedClasses: staffDoc.assignedClasses } : {}),
+    ...(Array.isArray(staffDoc?.assignedSubjects) ? { assignedSubjects: staffDoc.assignedSubjects } : {})
   };
 
   const needsPersistedRepair =
@@ -1315,6 +1374,10 @@ export default {
       }
 
       if (url.pathname === '/api/cloudflare/status') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
         const counts = await getCoreTableCountsD1(env.DB, true);
         const totalRecords = Object.entries(counts)
           .filter(([k]) => k !== 'access_pins' && k !== 'fee_transactions')
@@ -2863,6 +2926,222 @@ export default {
         return jsonResponse(request, { success: true, ...result });
       }
 
+      // POST /api/auth/student-register (Server-side Atomic Student Registration)
+      if (request.method === 'POST' && url.pathname === '/api/auth/student-register') {
+        const body: any = await request.json().catch(() => ({}));
+        const schoolCode = String(body.schoolCode || '').trim().toUpperCase();
+        const fullName = String(body.fullName || '').trim();
+        const studentClass = String(body.studentClass || 'JSS1').trim();
+        const pin = String(body.pin || '').trim();
+
+        if (!schoolCode || !fullName || !pin) {
+          return jsonResponse(request, { success: false, error: 'School code, full name, and PIN are required.' }, 400);
+        }
+        if (pin.length < 4) {
+          return jsonResponse(request, { success: false, error: 'PIN must be at least 4 characters/digits.' }, 400);
+        }
+
+        const schools = await queryCollectionD1(env.DB, 'schools', []);
+        const matchedSchool = schools.find((s) => String(s.code || '').trim().toUpperCase() === schoolCode);
+        if (!matchedSchool) {
+          return jsonResponse(request, { success: false, error: 'Invalid School Registration Code. Please verify with your school administrator.' }, 404);
+        }
+        if ((matchedSchool.status || 'active') !== 'active') {
+          return jsonResponse(request, { success: false, error: 'This school is currently inactive and cannot accept new registrations.' }, 403);
+        }
+
+        const clsCode = studentClass.toUpperCase().replace(/[^A-Z0-9]/g, '') || 'GEN';
+        const counterId = `${matchedSchool.id}_${clsCode}`;
+        const counterDoc = await getDocD1(env.DB, `counters/${counterId}`);
+        const nextNum = (Number(counterDoc?.lastNumber) || 0) + 1;
+        const nowIso = new Date().toISOString();
+
+        await upsertDocD1(env.DB, `counters/${counterId}`, {
+          id: counterId,
+          lastNumber: nextNum,
+          updatedAt: nowIso
+        }, false);
+
+        const schoolPrefix = String(matchedSchool.code || 'TG/STU').toUpperCase().replace(/[^A-Z0-9/]/g, '');
+        const regNumber = `${schoolPrefix}-${clsCode}-${String(nextNum).padStart(6, '0')}`;
+        const studentDocId = 'stu_' + Date.now() + '_' + Math.random().toString(36).substring(2, 6);
+        const placeholderEmail = `student-${regNumber.toLowerCase()}@tonygistsmail.name.ng`;
+
+        const studentDoc = {
+          id: studentDocId,
+          studentId: regNumber,
+          fullName,
+          studentClass,
+          pin,
+          email: placeholderEmail,
+          schoolId: matchedSchool.id,
+          schoolName: matchedSchool.name || '',
+          schoolCode: matchedSchool.code || schoolCode,
+          registeredMethod: 'reg_pin',
+          status: 'active',
+          createdAt: nowIso
+        };
+        const userDoc = {
+          id: studentDocId,
+          uid: studentDocId,
+          name: fullName,
+          email: placeholderEmail,
+          role: 'student',
+          regNumber,
+          studentId: regNumber,
+          department: studentClass,
+          schoolId: matchedSchool.id,
+          schoolName: matchedSchool.name || '',
+          joinedAt: nowIso,
+          approvalStatus: 'approved',
+          registeredMethod: 'reg_pin'
+        };
+
+        await upsertDocD1(env.DB, `students/${studentDocId}`, studentDoc, false);
+        await upsertDocD1(env.DB, `users/${studentDocId}`, userDoc, false);
+
+        return jsonResponse(request, {
+          success: true,
+          regNumber,
+          studentId: regNumber,
+          user: stripSensitiveFields('users', userDoc, false)
+        }, 201);
+      }
+
+      // POST /api/staff/issue-training-certificate (Verified Staff Training Certificate Issuance)
+      if (request.method === 'POST' && url.pathname === '/api/staff/issue-training-certificate') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) {
+          return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        }
+        if (!authCtx.isAdmin && authCtx.role !== 'staff') {
+          return jsonResponse(request, { success: false, error: 'Staff or Administrator role required.' }, 403);
+        }
+
+        const body: any = await request.json().catch(() => ({}));
+        const trainingId = String(body.trainingId || '').trim();
+        if (!trainingId) {
+          return jsonResponse(request, { success: false, error: 'trainingId is required.' }, 400);
+        }
+
+        let matchedProg: any = await getDocD1(env.DB, `training_progress/${authCtx.uid}_${trainingId}`);
+        if (!matchedProg) {
+          const progList = await queryCollectionD1(env.DB, 'training_progress', [
+            { type: 'where', field: 'trainingId', op: '==', value: trainingId }
+          ]);
+          matchedProg = progList.find((p) => p.staffUid === authCtx.uid || String(p.staffEmail || '').toLowerCase().trim() === authCtx.email) || null;
+        }
+        if (!matchedProg || (Number(matchedProg.progressPercent || 0) < 100 && matchedProg.status !== 'Completed')) {
+          return jsonResponse(request, { success: false, error: 'Training modules must be 100% completed before issuing a certificate.' }, 400);
+        }
+
+        const trainingDoc = await getDocD1(env.DB, `trainings/${trainingId}`);
+        const courseTitle = String(trainingDoc?.title || matchedProg.trainingTitle || body.courseTitle || 'Staff Training');
+
+        const existingCerts = await queryCollectionD1(env.DB, 'certificates', [
+          { type: 'where', field: 'studentEmail', op: '==', value: authCtx.email }
+        ]);
+        const dupCert = existingCerts.find((c) => String(c.courseTitle || '').trim() === courseTitle);
+        if (dupCert) {
+          return jsonResponse(request, { success: true, alreadyIssued: true, certificate: dupCert });
+        }
+
+        const accountRes = await resolveCanonicalAccountD1(env.DB, { uid: authCtx.uid, email: authCtx.email });
+        const staffName = accountRes.user?.name || matchedProg.staffName || authCtx.email;
+        const certNumber = `CERT-STF-${Date.now().toString(36).toUpperCase()}`;
+        const certId = `cert_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+        const certPayload = {
+          id: certId,
+          certificateNumber: certNumber,
+          studentId: authCtx.staffId || accountRes.user?.staffId || authCtx.uid,
+          studentName: staffName,
+          studentEmail: authCtx.email,
+          courseTitle,
+          scorePercent: 100,
+          issueDate: new Date().toISOString().split('T')[0],
+          issuedBy: SUPER_ADMIN_EMAIL,
+          schoolId: authCtx.schoolId || accountRes.user?.schoolId || '',
+          schoolName: accountRes.user?.schoolName || ''
+        };
+
+        await upsertDocD1(env.DB, `certificates/${certId}`, certPayload, false);
+        return jsonResponse(request, { success: true, certificate: certPayload }, 201);
+      }
+
+      // POST /api/attendance/validate-location (Server-Authoritative Staff Geofence Validation)
+      if (request.method === 'POST' && url.pathname === '/api/attendance/validate-location') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) {
+          return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        }
+        if (!authCtx.isAdmin && authCtx.role !== 'staff') {
+          return jsonResponse(request, { success: false, error: 'Staff or Administrator role required for attendance verification.' }, 403);
+        }
+
+        const body: any = await request.json().catch(() => ({}));
+        const action = String(body.action || 'clock_out');
+        const lat = parseFloat(body.latitude);
+        const lon = parseFloat(body.longitude);
+        const wpLat = parseFloat(body.workplaceLatitude ?? 6.56135);
+        const wpLon = parseFloat(body.workplaceLongitude ?? 3.25116);
+        const workplaceAddress = String(body.workplaceAddress || '50 Unity Avenue, opposite Alimosho General Hospital, Igando, Lagos, Nigeria');
+        const radius = Math.max(10, parseInt(String(body.allowedRadiusMeters ?? 200), 10) || 200);
+        const mode = String(body.mode || 'restricted');
+        const enforceGpsAccuracy = body.enforceGpsAccuracy !== false;
+        const maxAcc = parseInt(String(body.maxGpsAccuracyMeters ?? 100), 10) || 100;
+
+        if (isNaN(lat) || isNaN(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) {
+          return jsonResponse(request, { success: false, error: 'Invalid or missing GPS coordinates from staff device.' }, 400);
+        }
+        if (isNaN(wpLat) || isNaN(wpLon) || wpLat < -90 || wpLat > 90 || wpLon < -180 || wpLon > 180) {
+          return jsonResponse(request, { success: false, error: 'Invalid or missing administrator workplace coordinates.' }, 400);
+        }
+
+        const acc = typeof body.accuracy === 'number' && !isNaN(body.accuracy) ? Math.round(body.accuracy) : null;
+        let accuracyWarning: string | null = null;
+        if (enforceGpsAccuracy && acc !== null && acc > maxAcc) {
+          accuracyWarning = `GPS accuracy reading is low (±${acc}m vs acceptable ±${maxAcc}m). Please enable high accuracy or step into open view of the sky.`;
+        }
+
+        const R = 6371e3;
+        const toRad = (deg: number) => (deg * Math.PI) / 180;
+        const phi1 = toRad(lat);
+        const phi2 = toRad(wpLat);
+        const deltaPhi = toRad(wpLat - lat);
+        const deltaLambda = toRad(wpLon - lon);
+        const a =
+          Math.sin(deltaPhi / 2) * Math.sin(deltaPhi / 2) +
+          Math.cos(phi1) * Math.cos(phi2) * Math.sin(deltaLambda / 2) * Math.sin(deltaLambda / 2);
+        const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+        const distanceMeters = Math.round(R * c);
+
+        const isWithinGeofence = distanceMeters <= radius;
+        const isRestricted = mode === 'restricted';
+        const isViolation = isRestricted && !isWithinGeofence;
+        const locationStatus = !isRestricted ? 'any_location' : isWithinGeofence ? 'verified' : 'outside_location';
+        const statusLabel = !isRestricted ? 'Any Location Mode' : isWithinGeofence ? 'Allowed Location' : 'Outside Allowed Location';
+
+        return jsonResponse(request, {
+          success: true,
+          serverValidated: true,
+          serverTimestamp: new Date().toISOString(),
+          distanceMeters,
+          isWithinGeofence,
+          locationStatus,
+          statusLabel,
+          allowedRadiusMeters: radius,
+          workplaceAddress,
+          workplaceLatitude: wpLat,
+          workplaceLongitude: wpLon,
+          staffLatitude: lat,
+          staffLongitude: lon,
+          gpsAccuracy: acc,
+          accuracyWarning,
+          isViolation,
+          action
+        });
+      }
+
       // POST /api/auth/student-login (Server-side Student Reg# + PIN verification)
       if (request.method === 'POST' && url.pathname === '/api/auth/student-login') {
         const body: any = await request.json().catch(() => ({}));
@@ -3124,7 +3403,17 @@ export default {
         'classroom_materials',
         'classroom_participants'
       ]);
-      const ADMIN_ONLY_READ_COLLECTIONS = new Set(['pin_redemptions', 'audit_logs', 'backups', 'account_deletions']);
+      const ADMIN_ONLY_READ_COLLECTIONS = new Set([
+        'pin_redemptions',
+        'audit_logs',
+        'backups',
+        'account_deletions',
+        'forms_recycle_bin',
+        'pin_audit_logs',
+        'promotion_audit_logs',
+        'student_attendance_audit_logs',
+        'counters'
+      ]);
       const ADMIN_ONLY_WRITE_COLLECTIONS = new Set([
         'accessPins',
         'access_pins',
@@ -3138,7 +3427,22 @@ export default {
         'trainings',
         'promotion_exams',
         'ai_training_qa',
-        'account_deletions'
+        'account_deletions',
+        'certificates',
+        'attendance_config',
+        'school_leave_configs',
+        'job_positions',
+        'student_promotions',
+        'promotion_audit_logs',
+        'promotion_settings',
+        'forms_recycle_bin',
+        'pin_audit_logs',
+        'student_attendance_sessions',
+        'student_attendance_records',
+        'student_attendance_audit_logs',
+        'school_academic_calendars',
+        'attendance_permissions',
+        'counters'
       ]);
       const OWNER_SCOPED_COLLECTIONS = new Set([
         'users',
@@ -3156,7 +3460,16 @@ export default {
         'promotion_records',
         'accessPins',
         'access_pins',
-        'certificates'
+        'certificates',
+        'leave_requests',
+        'leave_balances',
+        'attendance_alerts',
+        'attendance_audit_logs',
+        'purchases',
+        'subscriptions',
+        'entitlements',
+        'student_attendance_records',
+        'student_promotions'
       ]);
 
       if (request.method === 'GET' && url.pathname === '/api/db/doc') {
@@ -3288,7 +3601,7 @@ export default {
           return jsonResponse(request, { success: true, docs: owned });
         }
 
-        if (!PUBLIC_READ_COLLECTIONS.has(colRoot) && !isQuestionsSubcollection && !authCtx?.isAdmin && colRoot !== 'counters') {
+        if (!PUBLIC_READ_COLLECTIONS.has(colRoot) && !isQuestionsSubcollection && !authCtx?.isAdmin) {
           if (!authCtx) {
             return jsonResponse(request, { error: 'Authentication required.' }, 401);
           }
@@ -3298,6 +3611,249 @@ export default {
         const sanitized = docs.map((d) => stripSensitiveFields(colPath, d, Boolean(authCtx?.isAdmin)));
         return jsonResponse(request, { success: true, docs: sanitized });
       }
+
+      const validateNonAdminDbWriteWorker = async (
+        colRoot: string,
+        normalized: string,
+        existing: any,
+        data: any,
+        authCtx: WorkerAuthContext | null,
+        isBatchOrSet = true
+      ): Promise<{ status: number; error: string } | null> => {
+        if (authCtx?.isAdmin) return null;
+
+        if (colRoot === 'users') {
+          if (!authCtx) return { status: 401, error: 'Authentication required to create or update user profile.' };
+          const targetEmail = String(data?.email || existing?.email || '').toLowerCase().trim();
+          const requestedRole = String(data?.role || '').toLowerCase();
+          const existingRole = String(existing?.role || '').toLowerCase();
+          if (targetEmail === SUPER_ADMIN_EMAIL && requestedRole && requestedRole !== 'admin' && requestedRole !== 'super_admin') {
+            return { status: 403, error: 'Super Admin role cannot be downgraded.' };
+          }
+          if ((requestedRole === 'admin' || requestedRole === 'super_admin' || requestedRole === 'owner') && targetEmail !== SUPER_ADMIN_EMAIL) {
+            return { status: 403, error: 'Only an authorized administrator can assign admin privileges.' };
+          }
+          if (existing) {
+            if (!matchesAuthOwner(existing, authCtx) && normalized !== `users/${authCtx.uid}`) {
+              return { status: 403, error: 'Forbidden: cannot modify another user account.' };
+            }
+            if (existingRole === 'student' && requestedRole === 'staff') {
+              return { status: 403, error: 'Students cannot self-promote to staff.' };
+            }
+            if (data?.approvalStatus === 'approved' && existing?.approvalStatus && existing.approvalStatus !== 'approved' && targetEmail !== SUPER_ADMIN_EMAIL) {
+              return { status: 403, error: 'Only an administrator can approve pending or suspended accounts.' };
+            }
+          } else {
+            if (!isBatchOrSet) {
+              return { status: 403, error: 'Direct collection append to users is forbidden.' };
+            }
+            if (normalized !== `users/${authCtx.uid}` && targetEmail !== authCtx.email) {
+              return { status: 403, error: 'Forbidden: cannot create a profile for another user.' };
+            }
+            if (data?.approvalStatus === 'approved' && authCtx.authMethod !== 'pin_session' && targetEmail !== SUPER_ADMIN_EMAIL) {
+              return { status: 403, error: 'Only an administrator can approve new user accounts.' };
+            }
+          }
+          return null;
+        }
+
+        if (colRoot === 'staff') {
+          if (!authCtx) return { status: 401, error: 'Authentication required.' };
+          if (existing) {
+            if (authCtx.role !== 'staff' || !matchesAuthOwner(existing, authCtx)) {
+              return { status: 403, error: 'Forbidden: only the staff owner or an administrator can update this staff profile.' };
+            }
+            if (data?.approvalStatus === 'approved' && existing?.approvalStatus && existing.approvalStatus !== 'approved') {
+              return { status: 403, error: 'Only an administrator can approve staff accounts.' };
+            }
+          } else {
+            if (!isBatchOrSet) {
+              return { status: 403, error: 'Direct collection append to staff is forbidden.' };
+            }
+            const existingUser = await getDocD1(env.DB, `users/${authCtx.uid}`);
+            const isNewSelfSignup = authCtx.authMethod === 'firebase' && !existingUser && data?.approvalStatus !== 'approved';
+            if (authCtx.role !== 'staff' && !isNewSelfSignup) {
+              return { status: 403, error: 'Only administrators or new staff self-registrations can create staff records.' };
+            }
+            const targetEmail = String(data?.email || '').toLowerCase().trim();
+            if ((targetEmail && targetEmail !== authCtx.email) || (data?.uid && String(data.uid) !== authCtx.uid)) {
+              return { status: 403, error: 'Forbidden: staff profile identity does not match authenticated user.' };
+            }
+            if (data?.approvalStatus === 'approved') {
+              return { status: 403, error: 'Staff self-registration cannot self-approve.' };
+            }
+          }
+          return null;
+        }
+
+        if (colRoot === 'students') {
+          if (!authCtx) return { status: 401, error: 'Authentication required.' };
+          if (existing) {
+            if (!matchesAuthOwner(existing, authCtx)) {
+              return { status: 403, error: 'Forbidden: cannot overwrite another student record.' };
+            }
+            if (data?.approvalStatus === 'approved' && existing?.approvalStatus && existing.approvalStatus !== 'approved') {
+              return { status: 403, error: 'Only an administrator can approve pending student accounts.' };
+            }
+          } else {
+            const targetEmail = String(data?.email || '').toLowerCase().trim();
+            const targetId = String(data?.uid || data?.id || '').trim();
+            if ((targetEmail && targetEmail !== authCtx.email) || (targetId && targetId !== authCtx.uid && isBatchOrSet)) {
+              return { status: 403, error: 'Forbidden: cannot create a student record for another user.' };
+            }
+          }
+          return null;
+        }
+
+        if (colRoot === 'attendance') {
+          if (!authCtx) return { status: 401, error: 'Authentication required.' };
+          if (existing && !matchesAuthOwner(existing, authCtx)) {
+            return { status: 403, error: 'Forbidden: cannot modify another user attendance record.' };
+          }
+          const isStaffAttendance =
+            normalized.startsWith('attendance/att_staff_') ||
+            String(data?.userType || '').toLowerCase() === 'staff' ||
+            String(data?.role || '').toLowerCase() === 'staff' ||
+            Boolean(data?.staffUid);
+          if (isStaffAttendance && authCtx.role !== 'staff') {
+            return { status: 403, error: 'Forbidden: only staff accounts can mark staff attendance.' };
+          }
+          const incomingUid = String(data?.staffUid || data?.uid || data?.studentId || '').trim();
+          const incomingEmail = String(data?.staffEmail || data?.studentEmail || data?.email || '').toLowerCase().trim();
+          if (incomingEmail && incomingEmail !== authCtx.email) {
+            return { status: 403, error: 'Forbidden: attendance email must match authenticated user.' };
+          }
+          const matchedStaffIds = await env.DB.prepare('SELECT student_id FROM students WHERE LOWER(email) = ? LIMIT 1').bind(authCtx.email).first<any>().catch(() => null);
+          const ownStuId = matchedStaffIds?.student_id;
+          if (incomingUid && incomingUid !== authCtx.uid && incomingUid !== ownStuId && incomingUid !== authCtx.staffId) {
+            return { status: 403, error: 'Forbidden: attendance user identifier mismatch.' };
+          }
+          if (!matchesAuthOwner(data, authCtx) && !existing) {
+            return { status: 403, error: 'Forbidden: attendance payload must identify the authenticated user.' };
+          }
+          return null;
+        }
+
+        if (colRoot === 'leave_requests') {
+          if (!authCtx) return { status: 401, error: 'Authentication required.' };
+          if (authCtx.role !== 'staff') {
+            return { status: 403, error: 'Only staff accounts can manage leave requests.' };
+          }
+          if (existing && !matchesAuthOwner(existing, authCtx)) {
+            return { status: 403, error: 'Forbidden: cannot modify another staff member leave request.' };
+          }
+          const incomingStatus = String(data?.status || '').toLowerCase();
+          if (incomingStatus === 'approved' || incomingStatus === 'rejected' || data?.reviewedBy) {
+            return { status: 403, error: 'Only an administrator can approve or reject leave requests.' };
+          }
+          if (data?.uid && String(data.uid) !== authCtx.uid) {
+            return { status: 403, error: 'Forbidden: leave request UID mismatch.' };
+          }
+          if (data?.staffEmail && String(data.staffEmail).toLowerCase().trim() !== authCtx.email) {
+            return { status: 403, error: 'Forbidden: leave request email mismatch.' };
+          }
+          return null;
+        }
+
+        if (colRoot === 'leave_balances') {
+          if (!authCtx) return { status: 401, error: 'Authentication required.' };
+          if (authCtx.role !== 'staff') {
+            return { status: 403, error: 'Only staff accounts can initialize their own leave balance.' };
+          }
+          const docId = normalized.split('/').pop() || '';
+          if (!docId.startsWith(`leave_bal_${authCtx.uid}_`)) {
+            return { status: 403, error: 'Forbidden: cannot access or initialize another staff leave balance.' };
+          }
+          if (existing) {
+            return { status: 403, error: 'Only an administrator can modify an existing leave balance.' };
+          }
+          return null;
+        }
+
+        if (colRoot === 'attendance_alerts') {
+          if (!authCtx) return { status: 401, error: 'Authentication required.' };
+          if (authCtx.role !== 'staff') {
+            return { status: 403, error: 'Only staff or administrator accounts can record attendance alerts.' };
+          }
+          if (existing) {
+            return { status: 403, error: 'Only an administrator can review or update attendance alerts.' };
+          }
+          if (data?.staffEmail && String(data.staffEmail).toLowerCase().trim() !== authCtx.email) {
+            return { status: 403, error: 'Forbidden: alert email must match authenticated user.' };
+          }
+          return null;
+        }
+
+        if (colRoot === 'attendance_audit_logs') {
+          if (!authCtx) return { status: 401, error: 'Authentication required.' };
+          if (authCtx.role !== 'staff') {
+            return { status: 403, error: 'Only staff or administrator accounts can write attendance audit logs.' };
+          }
+          if (existing) {
+            return { status: 403, error: 'Audit logs are append-only.' };
+          }
+          return null;
+        }
+
+        if (colRoot === 'notifications') {
+          if (!authCtx) return { status: 401, error: 'Authentication required.' };
+          if (existing) {
+            const keys = Object.keys(data || {});
+            if (!keys.every((k) => k === 'readBy' || k === 'updatedAt')) {
+              return { status: 403, error: 'Non-administrators can only mark notifications as read.' };
+            }
+            return null;
+          }
+          const recEmail = String(data?.recipientEmail || data?.targetEmail || data?.email || '').toLowerCase().trim();
+          const recUid = String(data?.targetUserId || data?.userId || data?.uid || '').trim();
+          if ((!recEmail && !recUid) || (recEmail && recEmail !== authCtx.email) || (recUid && recUid !== authCtx.uid)) {
+            return { status: 403, error: 'Only administrators can broadcast notifications to other users.' };
+          }
+          return null;
+        }
+
+        if (colRoot === 'training_progress') {
+          if (!authCtx) return { status: 401, error: 'Authentication required.' };
+          if (authCtx.role !== 'staff') {
+            return { status: 403, error: 'Only staff accounts can update training progress.' };
+          }
+          if (existing && !matchesAuthOwner(existing, authCtx)) {
+            return { status: 403, error: 'Forbidden: cannot modify another user training progress.' };
+          }
+          if (data?.staffUid && String(data.staffUid) !== authCtx.uid) {
+            return { status: 403, error: 'Forbidden: training progress UID mismatch.' };
+          }
+          return null;
+        }
+
+        if (OWNER_SCOPED_COLLECTIONS.has(colRoot)) {
+          if (!authCtx) return { status: 401, error: 'Authentication required.' };
+          if (existing && !matchesAuthOwner(existing, authCtx) && normalized !== `active_sessions/${authCtx.uid}`) {
+            return { status: 403, error: `Forbidden: cannot modify another user's ${colRoot} record.` };
+          }
+          if (!existing && !matchesAuthOwner(data, authCtx) && normalized !== `active_sessions/${authCtx.uid}`) {
+            return { status: 403, error: `Forbidden: ${colRoot} record must belong to the authenticated user.` };
+          }
+        }
+
+        return null;
+      };
+
+      const isNonAdminDeleteForbiddenWorker = (colRoot: string, normalized: string, existing: any, authCtx: WorkerAuthContext): boolean => {
+        if (authCtx.isAdmin) return false;
+        if (normalized.startsWith('students/') || normalized.startsWith('active_sessions/')) {
+          return !existing || (!matchesAuthOwner(existing, authCtx) && normalized !== `active_sessions/${authCtx.uid}`);
+        }
+        if (
+          ADMIN_ONLY_WRITE_COLLECTIONS.has(colRoot) ||
+          OWNER_SCOPED_COLLECTIONS.has(colRoot) ||
+          /^exams\/[^/]+\/questions\//.test(normalized) ||
+          colRoot === 'schools'
+        ) {
+          return true;
+        }
+        return false;
+      };
 
       if (request.method === 'POST' && url.pathname === '/api/db/doc') {
         const body: any = await request.json().catch(() => ({}));
@@ -3314,6 +3870,17 @@ export default {
           return jsonResponse(request, { error: 'Administrator authentication required for this operation.' }, 403);
         }
 
+        const PUBLIC_WRITE_COLLECTIONS = new Set(['cbt_registrations', 'exam_enrollments', 'submitted_questions', 'audit_logs', 'chats']);
+        if (!authCtx && !PUBLIC_WRITE_COLLECTIONS.has(colRoot)) {
+          return jsonResponse(request, { error: 'Authentication required.' }, 401);
+        }
+
+        const existing = await getDocD1(env.DB, docPath);
+        const rbacErr = await validateNonAdminDbWriteWorker(colRoot, docPath, existing, data, authCtx, true);
+        if (rbacErr) {
+          return jsonResponse(request, { error: rbacErr.error }, rbacErr.status);
+        }
+
         if (colRoot === 'accessPins' || colRoot === 'access_pins') {
           if (data.expiresAt !== undefined) {
             data.expiresAt = normalizePinExpiryIso(data.expiresAt);
@@ -3321,55 +3888,6 @@ export default {
           if (!data.createdBy && authCtx?.email) {
             data.createdBy = authCtx.email;
           }
-        }
-
-        // Server-side RBAC on users/
-        if (docPath.startsWith('users/')) {
-          const existing = await getDocD1(env.DB, docPath);
-          const targetEmail = String(data.email || existing?.email || '').toLowerCase().trim();
-          const requestedRole = String(data.role || '').toLowerCase();
-
-          if (targetEmail === SUPER_ADMIN_EMAIL && requestedRole && requestedRole !== 'admin' && requestedRole !== 'super_admin') {
-            return jsonResponse(request, { error: 'Super Admin role cannot be downgraded.' }, 403);
-          }
-          if ((requestedRole === 'admin' || requestedRole === 'super_admin') && targetEmail !== SUPER_ADMIN_EMAIL && !authCtx?.isAdmin) {
-            return jsonResponse(request, { error: 'Only an authorized administrator can assign admin privileges.' }, 403);
-          }
-          if (existing && !authCtx?.isAdmin) {
-            if (!authCtx || (!matchesAuthOwner(existing, authCtx) && docPath !== `users/${authCtx.uid}`)) {
-              return jsonResponse(request, { error: 'Forbidden: cannot modify another user account.' }, 403);
-            }
-            if (data.approvalStatus === 'approved' && existing.approvalStatus === 'pending' && targetEmail !== SUPER_ADMIN_EMAIL) {
-              return jsonResponse(request, { error: 'Only an administrator can approve pending accounts.' }, 403);
-            }
-          }
-          if (!existing && !authCtx && data.registeredMethod !== 'reg_pin') {
-            return jsonResponse(request, { error: 'Authentication required to create user profile.' }, 401);
-          }
-        }
-
-        // Server-side RBAC on students/ and staff/
-        if (docPath.startsWith('students/') || docPath.startsWith('staff/')) {
-          const existing = await getDocD1(env.DB, docPath);
-          if (existing && !authCtx?.isAdmin) {
-            if (!authCtx || !matchesAuthOwner(existing, authCtx)) {
-              return jsonResponse(request, { error: 'Forbidden: cannot overwrite another user record.' }, 403);
-            }
-          }
-          if (!existing && !authCtx && !(docPath.startsWith('students/') && data.registeredMethod === 'reg_pin')) {
-            return jsonResponse(request, { error: 'Authentication required.' }, 401);
-          }
-        }
-
-        // Other protected non-public collections require authentication unless public form submission or chat
-        const PUBLIC_WRITE_COLLECTIONS = new Set(['cbt_registrations', 'exam_enrollments', 'submitted_questions', 'audit_logs', 'chats', 'counters']);
-        if (
-          !authCtx &&
-          !PUBLIC_WRITE_COLLECTIONS.has(colRoot) &&
-          !docPath.startsWith('users/') &&
-          !docPath.startsWith('students/')
-        ) {
-          return jsonResponse(request, { error: 'Authentication required.' }, 401);
         }
 
         const saved = await upsertDocD1(env.DB, docPath, data, merge);
@@ -3397,13 +3915,18 @@ export default {
           return jsonResponse(request, { error: 'Authentication required.' }, 401);
         }
 
+        const autoId = 'doc_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
+        const fullDocPath = `${colPath}/${autoId}`;
+        const rbacErr = await validateNonAdminDbWriteWorker(colRoot, fullDocPath, null, data, authCtx, false);
+        if (rbacErr) {
+          return jsonResponse(request, { error: rbacErr.error }, rbacErr.status);
+        }
+
         if (colRoot === 'accessPins' || colRoot === 'access_pins') {
           if (data.expiresAt !== undefined) data.expiresAt = normalizePinExpiryIso(data.expiresAt);
           if (!data.createdBy && authCtx?.email) data.createdBy = authCtx.email;
         }
 
-        const autoId = 'doc_' + Date.now() + '_' + Math.random().toString(36).substring(2, 8);
-        const fullDocPath = `${colPath}/${autoId}`;
         const saved = await upsertDocD1(env.DB, fullDocPath, { id: autoId, ...data }, false);
         return jsonResponse(request, {
           success: true,
@@ -3422,25 +3945,14 @@ export default {
           return jsonResponse(request, { error: 'Authentication required for deletion.' }, 401);
         }
         const colRoot = getCollectionRoot(docPath);
+        const existing = await getDocD1(env.DB, docPath);
 
-        if (docPath.startsWith('students/') || docPath.startsWith('active_sessions/')) {
-          if (!authCtx.isAdmin) {
-            const existing = await getDocD1(env.DB, docPath);
-            if (!existing || (!matchesAuthOwner(existing, authCtx) && docPath !== `active_sessions/${authCtx.uid}`)) {
-              return jsonResponse(request, { error: 'Administrator authentication required for deletion.' }, 403);
-            }
-          }
-        } else if (
-          ADMIN_ONLY_WRITE_COLLECTIONS.has(colRoot) ||
-          /^exams\/[^/]+\/questions\//.test(docPath) ||
-          docPath.startsWith('users/') ||
-          docPath.startsWith('staff/') ||
-          docPath.startsWith('schools/') ||
-          docPath.startsWith('certificates/')
-        ) {
-          if (!authCtx.isAdmin) {
-            return jsonResponse(request, { error: 'Administrator authentication required for deletion.' }, 403);
-          }
+        if (isNonAdminDeleteForbiddenWorker(colRoot, docPath, existing, authCtx)) {
+          return jsonResponse(request, { error: 'Administrator authentication required for deletion.' }, 403);
+        }
+
+        if (docPath.startsWith('users/') && existing && String(existing.email || '').toLowerCase().trim() === SUPER_ADMIN_EMAIL) {
+          return jsonResponse(request, { error: 'Super Admin account cannot be deleted.' }, 403);
         }
 
         const deleted = await deleteDocD1(env.DB, docPath, authCtx?.email || 'admin');
@@ -3455,6 +3967,7 @@ export default {
           return jsonResponse(request, { error: 'Authentication required for batch operations.' }, 401);
         }
 
+        // Validate all batch operations up-front
         for (const op of ops) {
           const normalized = String(op.path || '').replace(/^\/+|\/+$/g, '').trim();
           if (!normalized) continue;
@@ -3462,31 +3975,34 @@ export default {
           const isQuestionsOp = /^exams\/[^/]+\/questions\//.test(normalized) || colRoot === 'questions';
 
           if (op.type === 'delete') {
-            if (
-              (ADMIN_ONLY_WRITE_COLLECTIONS.has(colRoot) ||
-                isQuestionsOp ||
-                normalized.startsWith('users/') ||
-                normalized.startsWith('students/') ||
-                normalized.startsWith('staff/') ||
-                normalized.startsWith('schools/') ||
-                normalized.startsWith('certificates/')) &&
-              !authCtx.isAdmin
-            ) {
+            const existing = await getDocD1(env.DB, normalized);
+            if (isNonAdminDeleteForbiddenWorker(colRoot, normalized, existing, authCtx)) {
               return jsonResponse(request, { error: 'Administrator authentication required for batch deletion.' }, 403);
             }
-            await deleteDocD1(env.DB, normalized, authCtx.email || 'admin');
+            if (normalized.startsWith('users/') && existing && String(existing.email || '').toLowerCase().trim() === SUPER_ADMIN_EMAIL) {
+              return jsonResponse(request, { error: 'Super Admin account cannot be deleted.' }, 403);
+            }
           } else if (op.type === 'set') {
-            const d = { ...(op.data || {}) };
             if ((ADMIN_ONLY_WRITE_COLLECTIONS.has(colRoot) || isQuestionsOp) && !authCtx.isAdmin) {
               return jsonResponse(request, { error: 'Administrator authentication required for batch write.' }, 403);
             }
-            if (normalized.startsWith('users/')) {
-              const reqRole = String(d.role || '').toLowerCase();
-              const targetEmail = String(d.email || '').toLowerCase().trim();
-              if ((reqRole === 'admin' || reqRole === 'super_admin') && targetEmail !== SUPER_ADMIN_EMAIL && !authCtx.isAdmin) {
-                return jsonResponse(request, { error: 'Role escalation blocked.' }, 403);
-              }
+            const existing = await getDocD1(env.DB, normalized);
+            const rbacErr = await validateNonAdminDbWriteWorker(colRoot, normalized, existing, op.data || {}, authCtx, true);
+            if (rbacErr) {
+              return jsonResponse(request, { error: rbacErr.error }, rbacErr.status);
             }
+          }
+        }
+
+        for (const op of ops) {
+          const normalized = String(op.path || '').replace(/^\/+|\/+$/g, '').trim();
+          if (!normalized) continue;
+          const colRoot = getCollectionRoot(normalized);
+
+          if (op.type === 'delete') {
+            await deleteDocD1(env.DB, normalized, authCtx.email || 'admin');
+          } else if (op.type === 'set') {
+            const d = { ...(op.data || {}) };
             if (colRoot === 'accessPins' || colRoot === 'access_pins') {
               if (d.expiresAt !== undefined) d.expiresAt = normalizePinExpiryIso(d.expiresAt);
               if (!d.createdBy && authCtx.email) d.createdBy = authCtx.email;
@@ -3679,6 +4195,7 @@ export default {
           success: true,
           pinData: updatedPin,
           resolvedEmail: effectiveRedeemerEmail,
+          resolvedUid: tokenUid,
           token: sessionToken
         });
       }
@@ -5095,7 +5612,17 @@ export default {
         const rawKey = String(body.objectKey || '').replace(/\.\./g, '').replace(/^\/+/, '');
         if (!rawKey) return jsonResponse(request, { error: 'objectKey required' }, 400);
 
-        if (body.operation === 'upload') {
+        const isPublicFormKey =
+          rawKey.startsWith('cbt_registrations/') ||
+          rawKey.startsWith('exam_enrollments/') ||
+          rawKey.startsWith('submitted_questions/');
+
+        const op = String(body.operation || 'download').toLowerCase();
+        if (op === 'upload' || op === 'put') {
+          const authCtx = await resolveWorkerAuthContext(request, env);
+          if (!authCtx && !isPublicFormKey) {
+            return jsonResponse(request, { error: 'Authentication required to obtain R2 upload URL.' }, 401);
+          }
           return jsonResponse(request, {
             uploadUrl: '/api/r2/upload',
             objectKey: rawKey,
@@ -5145,20 +5672,39 @@ export default {
         (request.method === 'POST' && (url.pathname === '/api/r2/upload' || url.pathname === '/upload')) ||
         (request.method === 'PUT' && url.pathname === '/api/r2/file')
       ) {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        const isPublicUploadAllowed = (cat: string, key: string): boolean => {
+          const cleanKey = String(key || '').toLowerCase();
+          return (
+            cat === 'cbt_registrations' ||
+            cat === 'exam_enrollments' ||
+            cat === 'submitted_questions' ||
+            cleanKey.startsWith('cbt_registrations/') ||
+            cleanKey.startsWith('exam_enrollments/') ||
+            cleanKey.startsWith('submitted_questions/')
+          );
+        };
+
         const contentType = request.headers.get('content-type') || '';
         let fileBuffer: ArrayBuffer;
         let mimeType = 'application/octet-stream';
         let fileName = 'file.bin';
         let objectKey = '';
         let replaceObjectKey = '';
+        let uploadCategory = '';
 
         if (contentType.includes('application/json')) {
           const body: any = await request.json();
           fileName = body.fileName || 'file.bin';
+          uploadCategory = String(body.category || '').trim().toLowerCase();
           const fileData: string = body.fileData || '';
           objectKey = (body.objectKey || body.customObjectKey || '').replace(/\.\./g, '').replace(/^\/+/, '');
           replaceObjectKey = String(body.replaceObjectKey || '').replace(/^\/api\/r2\/file\//, '').replace(/\.\./g, '').replace(/^\/+/, '');
           if (body.contentType) mimeType = body.contentType;
+
+          if (!authCtx && !isPublicUploadAllowed(uploadCategory, objectKey)) {
+            return jsonResponse(request, { error: 'Authentication required to upload files to Cloudflare R2.' }, 401);
+          }
 
           if (!fileData) return jsonResponse(request, { error: 'fileData required' }, 400);
 
@@ -5183,16 +5729,24 @@ export default {
           const form = await request.formData();
           const fileEntry = form.get('file') as File | null;
           objectKey = String(form.get('objectKey') || '').replace(/\.\./g, '').replace(/^\/+/, '');
+          uploadCategory = String(form.get('category') || '').trim().toLowerCase();
+          if (!authCtx && !isPublicUploadAllowed(uploadCategory, objectKey)) {
+            return jsonResponse(request, { error: 'Authentication required to upload files to Cloudflare R2.' }, 401);
+          }
           replaceObjectKey = String(form.get('replaceObjectKey') || '').replace(/^\/api\/r2\/file\//, '').replace(/\.\./g, '').replace(/^\/+/, '');
           if (!fileEntry) return jsonResponse(request, { error: 'file field required' }, 400);
           fileName = fileEntry.name || 'upload.bin';
           mimeType = fileEntry.type || 'application/octet-stream';
           fileBuffer = await fileEntry.arrayBuffer();
         } else {
+          objectKey = (url.searchParams.get('key') || '').replace(/\.\./g, '').replace(/^\/+/, '');
+          uploadCategory = (url.searchParams.get('category') || '').trim().toLowerCase();
+          if (!authCtx && !isPublicUploadAllowed(uploadCategory, objectKey)) {
+            return jsonResponse(request, { error: 'Authentication required to upload files to Cloudflare R2.' }, 401);
+          }
           fileBuffer = await request.arrayBuffer();
           mimeType = contentType || 'application/octet-stream';
           fileName = url.searchParams.get('fileName') || 'upload.bin';
-          objectKey = (url.searchParams.get('key') || '').replace(/\.\./g, '').replace(/^\/+/, '');
           replaceObjectKey = (url.searchParams.get('replaceKey') || '').replace(/^\/api\/r2\/file\//, '').replace(/\.\./g, '').replace(/^\/+/, '');
         }
 

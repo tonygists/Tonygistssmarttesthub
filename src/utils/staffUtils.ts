@@ -66,8 +66,11 @@ export async function findExistingStaffRecord(db: any, uid?: string, email?: str
     const q = query(collection(db, 'staff'), where('email', '==', normalizedEmail));
     const snap = await getDocs(q);
     if (!snap.empty) {
-      const docSnap = snap.docs[0];
-      return { id: docSnap.id, ref: docSnap.ref, data: docSnap.data() as StaffMember };
+      const preferred = snap.docs.find((d) => {
+        const sId = (d.data() as any)?.staffId;
+        return sId && sId !== 'TG/STF/2026/000001';
+      }) || snap.docs[0];
+      return { id: preferred.id, ref: preferred.ref, data: preferred.data() as StaffMember };
     }
   }
 
@@ -137,7 +140,7 @@ export async function saveStaffMember(
   const deptName = params.departmentName || params.departmentId || 'General Staff';
   const posTitle = params.position || params.jobPosition || 'Staff Member';
   const currentStatus = params.status || params.employmentStatus || 'active';
-  const finalApprovalStatus = params.approvalStatus || (createdBy === 'self_signup' ? 'pending' : 'approved');
+  const finalApprovalStatus = params.approvalStatus || existingRecord?.data?.approvalStatus || (createdBy === 'self_signup' ? 'pending' : 'approved');
 
   // 2. Build canonical staff payload
   const staffPayload: Record<string, any> = {

@@ -9,13 +9,13 @@ import { setAuthTokenProvider } from './services/firestore-adapter';
 const app = initializeApp(firebaseConfig);
 export const auth = getAuth(app);
 
-setAuthTokenProvider(async () => {
+setAuthTokenProvider(async (forceRefresh = false) => {
   try {
     if (typeof (auth as any).authStateReady === 'function') {
       await (auth as any).authStateReady().catch(() => {});
     }
     if (auth.currentUser) {
-      return await auth.currentUser.getIdToken();
+      return await auth.currentUser.getIdToken(forceRefresh);
     }
   } catch {
     // Ignore token fetch errors

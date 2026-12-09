@@ -74,33 +74,28 @@ export default function App() {
   }, [currentUser, currentPath, loading]);
 
   useEffect(() => {
-    // Check if there is a cached custom database-backed PIN / Reg#+PIN user session
-    const cachedUser = localStorage.getItem('cbt_user');
-    const pinToken = localStorage.getItem('cbt_pin_session_token');
-    if (cachedUser) {
-      try {
-        const parsedRaw = JSON.parse(cachedUser) as CBTUser & { registeredMethod?: string };
-        const parsed = enforceCanonicalUserRole(parsedRaw);
-        const isPinSession =
-          Boolean(parsed?.uid && parsed.uid.startsWith('pin_user_')) ||
-          parsed?.registeredMethod === 'reg_pin' ||
-          Boolean(pinToken);
-        if (parsed && parsed.uid && isPinSession) {
-          localStorage.setItem('cbt_user', JSON.stringify(parsed));
-          setCurrentUser(parsed);
-          setLoading(false);
-        }
-      } catch (e) {
-        console.error("Failed to parse cached user:", e);
-      }
-    }
+    const handleAuthExpired = async () => {
+      localStorage.removeItem('cbt_user');
+      localStorage.removeItem('cbt_pin_session_token');
+      sessionStorage.setItem('auth_error', 'Your session has expired or requires re-authentication. Please sign in again.');
+      await signOut(auth).catch(() => {});
+      setCurrentUser(null);
+      setLoading(false);
+    };
+
+    window.addEventListener('sth:auth-expired', handleAuthExpired);
 
     // Listen to real-time auth changes
     const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
       if (firebaseUser) {
+        localStorage.removeItem('cbt_pin_session_token');
+        let explicitAuthDenial = false;
         try {
           const email = (firebaseUser.email || '').toLowerCase().trim();
-          const idToken = await firebaseUser.getIdToken().catch(() => '');
+          let idToken = await firebaseUser.getIdToken().catch(() => '');
+          if (!idToken) {
+            idToken = await firebaseUser.getIdToken(true).catch(() => '');
+          }
           let userData: CBTUser | null = null;
           let deletedByAdmin = false;
           let syncErrorMessage = '';
@@ -130,11 +125,18 @@ export default function App() {
                 });
               }
             } else {
+              if (syncRes.status === 401 || syncRes.status === 403) {
+                explicitAuthDenial = true;
+              }
               syncErrorMessage = syncJson?.error || `Authentication sync failed (HTTP ${syncRes.status}).`;
             }
           } catch (syncErr: any) {
             syncErrorMessage = syncErr?.message || 'Authentication sync unreachable.';
             console.warn('[AUTH SYNC] Falling back to client canonical lookup:', syncErr);
+          }
+
+          if (explicitAuthDenial && !isSuperAdminEmail(email)) {
+            throw new Error(syncErrorMessage || 'Authentication denied by server.');
           }
 
           // 2. Client canonical fallback if sync-profile returned nothing and not deleted
@@ -216,16 +218,33 @@ export default function App() {
             await signOut(auth).catch(() => {});
             setCurrentUser(null);
           }
-        } catch (err) {
+        } catch (err: any) {
           console.error("Error reading auth profile:", err);
           const email = (firebaseUser.email || '').toLowerCase();
+          if (explicitAuthDenial && !isSuperAdminEmail(email)) {
+            localStorage.removeItem('cbt_user');
+            localStorage.removeItem('cbt_pin_session_token');
+            sessionStorage.setItem('auth_error', err?.message || 'Session authentication failed. Please sign in again.');
+            await signOut(auth).catch(() => {});
+            setCurrentUser(null);
+            setLoading(false);
+            return;
+          }
           const cached = localStorage.getItem('cbt_user');
           if (cached) {
             try {
               const parsed = enforceCanonicalUserRole(JSON.parse(cached));
-              localStorage.setItem('cbt_user', JSON.stringify(parsed));
-              setCurrentUser(parsed);
-            } catch {}
+              if ((parsed.email || '').toLowerCase().trim() === email || !email) {
+                localStorage.setItem('cbt_user', JSON.stringify(parsed));
+                setCurrentUser(parsed);
+              } else {
+                localStorage.removeItem('cbt_user');
+                setCurrentUser(null);
+              }
+            } catch {
+              localStorage.removeItem('cbt_user');
+              setCurrentUser(null);
+            }
           } else if (isSuperAdminEmail(email)) {
             const adminFallback: CBTUser = enforceCanonicalUserRole({
               uid: firebaseUser.uid,
@@ -244,7 +263,7 @@ export default function App() {
       } else {
         const cached = localStorage.getItem('cbt_user');
         const activePinToken = localStorage.getItem('cbt_pin_session_token');
-        if (cached) {
+        if (cached && activePinToken) {
           try {
             const parsedRaw = JSON.parse(cached) as CBTUser & { registeredMethod?: string };
             const parsed = enforceCanonicalUserRole(parsedRaw);
@@ -253,24 +272,76 @@ export default function App() {
               parsed.registeredMethod === 'reg_pin' ||
               Boolean(activePinToken);
             if (isPinSession) {
-              localStorage.setItem('cbt_user', JSON.stringify(parsed));
-              setCurrentUser(parsed);
+              try {
+                const statusRes = await fetch('/api/auth/session-status', {
+                  headers: { Authorization: `Bearer ${activePinToken}` }
+                });
+                if (statusRes.status === 401 || statusRes.status === 403) {
+                  localStorage.removeItem('cbt_user');
+                  localStorage.removeItem('cbt_pin_session_token');
+                  sessionStorage.setItem('auth_error', 'Your session has expired or needs re-authentication. Please sign in again.');
+                  setCurrentUser(null);
+                } else if (statusRes.ok) {
+                  const statusData = await statusRes.json().catch(() => null);
+                  if (statusData?.deletedByAdmin) {
+                    localStorage.removeItem('cbt_user');
+                    localStorage.removeItem('cbt_pin_session_token');
+                    sessionStorage.setItem('auth_error', "Profile Doesn't Exist: Your dashboard session has been terminated because this account was deleted by the administrator.");
+                    setCurrentUser(null);
+                  } else if (statusData?.exists && statusData?.user) {
+                    const st = String(statusData.user.approvalStatus || 'approved').toLowerCase();
+                    if (!isSuperAdminEmail(statusData.user.email) && (st === 'pending' || st === 'declined' || st === 'rejected' || st === 'terminated')) {
+                      localStorage.removeItem('cbt_user');
+                      localStorage.removeItem('cbt_pin_session_token');
+                      sessionStorage.setItem('auth_error', `Access denied: account status is "${st}".`);
+                      setCurrentUser(null);
+                    } else {
+                      const verifiedUser = enforceCanonicalUserRole({
+                        ...parsed,
+                        ...statusData.user,
+                        uid: statusData.user.uid || statusData.user.id || parsed.uid
+                      });
+                      localStorage.setItem('cbt_user', JSON.stringify(verifiedUser));
+                      setCurrentUser(verifiedUser);
+                    }
+                  } else {
+                    localStorage.setItem('cbt_user', JSON.stringify(parsed));
+                    setCurrentUser(parsed);
+                  }
+                } else {
+                  localStorage.setItem('cbt_user', JSON.stringify(parsed));
+                  setCurrentUser(parsed);
+                }
+              } catch {
+                // Keep cached PIN session only on transient offline error when token exists
+                localStorage.setItem('cbt_user', JSON.stringify(parsed));
+                setCurrentUser(parsed);
+              }
             } else {
               localStorage.removeItem('cbt_user');
+              localStorage.removeItem('cbt_pin_session_token');
               setCurrentUser(null);
             }
           } catch {
             localStorage.removeItem('cbt_user');
+            localStorage.removeItem('cbt_pin_session_token');
             setCurrentUser(null);
           }
         } else {
+          if (cached && !activePinToken) {
+            localStorage.removeItem('cbt_user');
+            sessionStorage.setItem('auth_error', 'Your previous session expired or was not signed. Please sign in again.');
+          }
           setCurrentUser(null);
         }
       }
       setLoading(false);
     });
 
-    return () => unsubscribe();
+    return () => {
+      window.removeEventListener('sth:auth-expired', handleAuthExpired);
+      unsubscribe();
+    };
   }, []);
 
   useEffect(() => {

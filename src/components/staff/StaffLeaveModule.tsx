@@ -88,7 +88,7 @@ export const StaffLeaveModule: React.FC<StaffLeaveModuleProps> = ({
   const [typeFilter, setTypeFilter] = useState<string>('all');
 
   const resolvedOrgId = staffProfile?.orgId || staffUser?.orgId || staffUser?.schoolId || 'default_org';
-  const resolvedStaffId = staffProfile?.staffId || staffUser?.staffId || staffUser?.regNumber || 'TG/STF/2026/000001';
+  const resolvedStaffId = staffProfile?.staffId || staffUser?.staffId || staffUser?.regNumber || 'Not Assigned';
   const resolvedDept = staffProfile?.departmentName || staffUser?.department || 'General Staff';
   const resolvedJob = staffProfile?.jobPosition || 'Staff Member';
   const resolvedName = staffProfile?.fullName || staffUser?.name || staffUser?.fullName || 'Staff Member';
@@ -109,6 +109,8 @@ export const StaffLeaveModule: React.FC<StaffLeaveModuleProps> = ({
           } else {
             setSchoolLeaveConfig(null);
           }
+        }, (defErr) => {
+          console.warn('Could not read default school leave config:', defErr);
         });
         return () => unsubDef();
       } else {
@@ -180,6 +182,8 @@ export const StaffLeaveModule: React.FC<StaffLeaveModuleProps> = ({
         setLeaveBalance(initial);
         setDoc(doc(db, 'leave_balances', balDocId), initial, { merge: true }).catch(e => console.warn('Could not init balance doc:', e));
       }
+    }, (balErr) => {
+      console.warn('Could not load leave balance:', balErr);
     });
 
     return () => unsubBal();

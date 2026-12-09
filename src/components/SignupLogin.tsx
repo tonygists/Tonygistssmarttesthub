@@ -404,128 +404,24 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
     }
 
     try {
-      // 1. Verify school exists and is active (Flexible Lookup by ID, Code, Name, or Prefix)
-      let resolvedSchoolId = schoolCode;
-      let schoolData: any = null;
-
-      // Try direct document ID lookup first
-      const directRef = doc(db, 'schools', schoolCode);
-      const directSnap = await getDoc(directRef);
-
-      if (directSnap.exists()) {
-        resolvedSchoolId = directSnap.id;
-        schoolData = directSnap.data();
-      } else {
-        // Query schools collection to find by ID, code, schoolCode, prefix, or name (case-insensitive)
-        try {
-          const schoolsSnap = await getDocs(collection(db, 'schools'));
-          const targetLower = schoolCode.toLowerCase();
-          
-          for (const sDoc of schoolsSnap.docs) {
-            const data = sDoc.data();
-            const sId = sDoc.id.toLowerCase();
-            const sCode = (data.code || data.schoolCode || '').toLowerCase();
-            const sPrefix = (data.prefix || '').toLowerCase();
-            const sName = (data.name || '').toLowerCase();
-
-            if (sId === targetLower || sCode === targetLower || sPrefix === targetLower || sName === targetLower) {
-              resolvedSchoolId = sDoc.id;
-              schoolData = data;
-              break;
-            }
-          }
-        } catch (queryErr) {
-          console.warn("School collection query failed:", queryErr);
-        }
-      }
-
-      // If not explicitly found in DB but follows school identifier structure, resolve dynamically
-      if (!schoolData) {
-        if (schoolCode.toLowerCase().startsWith('school_') || schoolCode.toLowerCase().startsWith('sch-') || schoolCode.length >= 4) {
-          resolvedSchoolId = schoolCode.toLowerCase();
-          schoolData = { name: schoolCode, status: 'active', prefix: schoolCode.substring(0, 4).toUpperCase() };
-        } else {
-          setError('Invalid School Code. Please enter a valid registered school code.');
-          setLoading(false);
-          return;
-        }
-      }
-
-      if ((schoolData.status || 'active') !== 'active') {
-        setError('This school is currently inactive. Registration is disabled.');
+      const regRes = await fetch('/api/auth/student-register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          schoolCode,
+          fullName,
+          studentClass,
+          pin
+        })
+      });
+      const regData = await regRes.json().catch(() => null);
+      if (!regRes.ok || !regData?.success || !regData?.regNumber) {
+        setError(regData?.error || 'Failed to complete registration.');
         setLoading(false);
         return;
       }
 
-      // 2. Generate a unique Registration Number in format: [SCHOOL PREFIX]-[CLASS CODE]-[000001]
-      const schPrefix = getSchoolPrefix({ id: resolvedSchoolId, ...schoolData });
-      const clsCode = getClassCode(studentClass);
-      
-      const counterRef = doc(db, 'counters', `${resolvedSchoolId}_${clsCode}`);
-      const studentId = 'student_' + Math.random().toString(36).substring(2, 9);
-      const joinedAt = new Date().toISOString();
-      
-      let regNumber = '';
-      
-      try {
-        await runTransaction(db, async (transaction) => {
-          const counterSnap = await transaction.get(counterRef);
-          let currentSeq = 0;
-          if (counterSnap.exists()) {
-            currentSeq = counterSnap.data().value || 0;
-          }
-          const nextSeq = currentSeq + 1;
-          
-          regNumber = `${schPrefix}-${clsCode}-${String(nextSeq).padStart(6, '0')}`;
-          
-          // Write back the new counter value
-          transaction.set(counterRef, { value: nextSeq }, { merge: true });
-        });
-      } catch (txErr) {
-        console.warn("Counter sequence transaction skipped/failed, generating direct sequence ID:", txErr);
-        const fallbackSeq = Math.floor(100000 + Math.random() * 900000);
-        regNumber = `${schPrefix}-${clsCode}-${fallbackSeq}`;
-      }
-
-      const virtualEmail = `student-${regNumber.toLowerCase()}@tonygistsmail.name.ng`;
-
-      const newStudent = {
-        id: studentId,
-        fullName,
-        studentId: regNumber, // This is their Reg#!
-        regNumber,
-        email: virtualEmail,
-        phone: '',
-        level: studentClass,
-        department: studentClass, // set department as class for compatibility
-        pin, // Store the custom PIN
-        schoolId: resolvedSchoolId,
-        schoolName: schoolData.name || '',
-        createdAt: joinedAt,
-        status: 'active',
-        approvalStatus: 'approved', // Auto-approved for direct student login
-        registeredMethod: 'reg_pin'
-      };
-
-      // Set under 'students' collection
-      await setDoc(doc(db, 'students', studentId), newStudent);
-
-      // Set under 'users' collection too, so AuthSuccess can load them
-      const newUser = {
-        uid: studentId,
-        name: fullName,
-        email: virtualEmail, // Virtual email
-        role: 'student' as const,
-        regNumber,
-        pin,
-        department: studentClass,
-        schoolId: resolvedSchoolId,
-        schoolName: schoolData.name || '',
-        joinedAt,
-        approvalStatus: 'approved' as const,
-        registeredMethod: 'reg_pin'
-      };
-      await setDoc(doc(db, 'users', studentId), newUser);
+      const regNumber = regData.regNumber;
 
       setStudentSchoolCode('');
       setStudentFullName('');
@@ -591,7 +487,7 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
     }
   };
 
-  const verifyAccessPin = async (pinCode: string, userEmail: string, isEmailProvided: boolean): Promise<{ success: boolean; error?: string; pinData?: any; resolvedEmail?: string; token?: string }> => {
+  const verifyAccessPin = async (pinCode: string, userEmail: string, isEmailProvided: boolean): Promise<{ success: boolean; error?: string; pinData?: any; resolvedEmail?: string; resolvedUid?: string; token?: string }> => {
     try {
       const cleanedPin = pinCode.trim().toUpperCase();
       if (!cleanedPin) {
@@ -617,6 +513,7 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
           success: true,
           pinData: workerData.pinData,
           resolvedEmail: workerData.resolvedEmail || userEmail,
+          resolvedUid: workerData.resolvedUid,
           token: workerData.token
         };
       }
@@ -729,7 +626,7 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
             schoolNameFromProfile = profileData.schoolName || schoolNameFromProfile;
           }
 
-          const newUid = 'pin_user_' + Math.random().toString(36).substring(2, 9);
+          const newUid = verifyRes.resolvedUid || `pin_user_${cleanedPin}`;
           const resolvedPinRole = isSuperAdminEmail(finalEmailToUse)
             ? 'admin' as const
             : (getCanonicalRoleForKnownEmail(finalEmailToUse) || ((pinData.assignedToType === 'admin') ? 'admin' as const : 'student' as const));

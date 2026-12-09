@@ -1,19 +1,19 @@
 // Custom client-side Firestore adapter to redirect all data queries to our server API
 const API_BASE = '/api/db';
 
-let authTokenProvider: (() => Promise<string | null>) | null = null;
-export function setAuthTokenProvider(provider: () => Promise<string | null>) {
+let authTokenProvider: ((forceRefresh?: boolean) => Promise<string | null>) | null = null;
+export function setAuthTokenProvider(provider: (forceRefresh?: boolean) => Promise<string | null>) {
   authTokenProvider = provider;
 }
 
-export async function getAuthHeaders(includeJsonContentType = false): Promise<Record<string, string>> {
+export async function getAuthHeaders(includeJsonContentType = false, forceRefresh = false): Promise<Record<string, string>> {
   const headers: Record<string, string> = {};
   if (includeJsonContentType) {
     headers['Content-Type'] = 'application/json';
   }
   try {
     if (authTokenProvider) {
-      const token = await authTokenProvider();
+      const token = await authTokenProvider(forceRefresh);
       if (token) {
         headers['Authorization'] = `Bearer ${token}`;
         return headers;
@@ -29,6 +29,51 @@ export async function getAuthHeaders(includeJsonContentType = false): Promise<Re
     // Best-effort auth header
   }
   return headers;
+}
+
+let lastAuthExpiredDispatch = 0;
+function dispatchAuthExpired(detail?: { url?: string; status?: number }) {
+  if (typeof window === 'undefined') return;
+  const hasActivePortalCache = Boolean(
+    localStorage.getItem('cbt_user') || localStorage.getItem('cbt_pin_session_token')
+  );
+  if (!hasActivePortalCache) return;
+  const now = Date.now();
+  if (now - lastAuthExpiredDispatch < 3000) return;
+  lastAuthExpiredDispatch = now;
+  window.dispatchEvent(new CustomEvent('sth:auth-expired', { detail: detail || {} }));
+}
+
+export async function authFetch(
+  input: string,
+  init: RequestInit = {},
+  includeJsonContentType = false
+): Promise<Response> {
+  const initialHeaders = await getAuthHeaders(includeJsonContentType, false);
+  const mergedInitialHeaders = {
+    ...initialHeaders,
+    ...(init.headers && typeof init.headers === 'object' ? (init.headers as Record<string, string>) : {})
+  };
+  let res = await fetch(input, { ...init, headers: mergedInitialHeaders });
+
+  if (res.status === 401 && authTokenProvider) {
+    const refreshedToken = await authTokenProvider(true).catch(() => null);
+    if (refreshedToken) {
+      const refreshedHeaders: Record<string, string> = {
+        ...mergedInitialHeaders,
+        Authorization: `Bearer ${refreshedToken}`
+      };
+      if (includeJsonContentType) {
+        refreshedHeaders['Content-Type'] = 'application/json';
+      }
+      res = await fetch(input, { ...init, headers: refreshedHeaders });
+    }
+    if (res.status === 401) {
+      dispatchAuthExpired({ url: input, status: 401 });
+    }
+  }
+
+  return res;
 }
 
 export function collection(dbInstance: any, path: string, ...segments: string[]): any {
@@ -196,8 +241,7 @@ async function extractErrorMessage(action: string, res: Response): Promise<strin
 // REST call helpers
 export async function getDoc(docRef: any) {
   try {
-    const headers = await getAuthHeaders(false);
-    const res = await fetch(`${API_BASE}/doc?path=${encodeURIComponent(docRef.path)}`, { headers });
+    const res = await authFetch(`${API_BASE}/doc?path=${encodeURIComponent(docRef.path)}`, {}, false);
     if (!res.ok) {
       if (res.status === 404) return new DocumentSnapshot(docRef.id, docRef, null, false);
       const errMsg = await extractErrorMessage('getDoc', res);
@@ -220,12 +264,14 @@ export async function getDocs(queryOrColRef: any) {
       body.constraints = queryOrColRef.constraints;
     }
 
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(`${API_BASE}/query`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body)
-    });
+    const res = await authFetch(
+      `${API_BASE}/query`,
+      {
+        method: 'POST',
+        body: JSON.stringify(body)
+      },
+      true
+    );
 
     if (!res.ok) {
       const errMsg = await extractErrorMessage('getDocs', res);
@@ -246,16 +292,18 @@ export async function getDocs(queryOrColRef: any) {
 export async function setDoc(docRef: any, data: any, options?: { merge?: boolean }) {
   try {
     const serialized = serializeData(data);
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(`${API_BASE}/doc`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        path: docRef.path,
-        data: serialized,
-        merge: options?.merge ?? false
-      })
-    });
+    const res = await authFetch(
+      `${API_BASE}/doc`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          path: docRef.path,
+          data: serialized,
+          merge: options?.merge ?? false
+        })
+      },
+      true
+    );
     if (!res.ok) {
       const errMsg = await extractErrorMessage('setDoc', res);
       throw new Error(errMsg);
@@ -274,15 +322,17 @@ export async function setDoc(docRef: any, data: any, options?: { merge?: boolean
 export async function addDoc(colRef: any, data: any) {
   try {
     const serialized = serializeData(data);
-    const headers = await getAuthHeaders(true);
-    const res = await fetch(`${API_BASE}/collection`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        path: colRef.path,
-        data: serialized
-      })
-    });
+    const res = await authFetch(
+      `${API_BASE}/collection`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          path: colRef.path,
+          data: serialized
+        })
+      },
+      true
+    );
     if (!res.ok) {
       const errMsg = await extractErrorMessage('addDoc', res);
       throw new Error(errMsg);
@@ -308,11 +358,11 @@ export async function updateDoc(docRef: any, data: any) {
 
 export async function deleteDoc(docRef: any) {
   try {
-    const headers = await getAuthHeaders(false);
-    const res = await fetch(`${API_BASE}/doc?path=${encodeURIComponent(docRef.path)}`, {
-      method: 'DELETE',
-      headers
-    });
+    const res = await authFetch(
+      `${API_BASE}/doc?path=${encodeURIComponent(docRef.path)}`,
+      { method: 'DELETE' },
+      false
+    );
     if (!res.ok) {
       const errMsg = await extractErrorMessage('deleteDoc', res);
       throw new Error(errMsg);
@@ -362,12 +412,14 @@ export function writeBatch(dbInstance: any): any {
     },
     async commit() {
       try {
-        const headers = await getAuthHeaders(true);
-        const res = await fetch(`${API_BASE}/batch`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({ operations: ops })
-        });
+        const res = await authFetch(
+          `${API_BASE}/batch`,
+          {
+            method: 'POST',
+            body: JSON.stringify({ operations: ops })
+          },
+          true
+        );
         if (!res.ok) {
           const errMsg = await extractErrorMessage('batch commit', res);
           throw new Error(errMsg);

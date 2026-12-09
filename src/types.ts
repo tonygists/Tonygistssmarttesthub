@@ -1067,6 +1067,7 @@ export interface StaffMember {
   schoolId?: string;
   schoolName?: string;
   role: UserRole;
+  approvalStatus?: string;
   createdAt: string;
   updatedAt?: string;
   createdBy?: 'self_signup' | 'admin';

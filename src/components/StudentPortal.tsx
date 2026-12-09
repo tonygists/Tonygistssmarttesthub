@@ -505,6 +505,7 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
   // Mark attendance status for today
   const [attendanceLoggedToday, setAttendanceLoggedToday] = useState(false);
   const [attendanceMsg, setAttendanceMsg] = useState('');
+  const [attendanceIsError, setAttendanceIsError] = useState(false);
 
   // Selected result feedback state
   const [viewingResult, setViewingResult] = useState<ExamResult | null>(null);
@@ -959,6 +960,7 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
   // Mark attendance log in Firestore
   const punchInAttendance = async () => {
     setAttendanceMsg('');
+    setAttendanceIsError(false);
     try {
       const attId = `att_${studentUser.uid}_${todayStr}`;
       const record: AttendanceRecord = {
@@ -973,8 +975,11 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
 
       await setDoc(doc(db, 'attendance', attId), record);
       setAttendanceLoggedToday(true);
+      setAttendanceIsError(false);
       setAttendanceMsg('Online Attendance successfully logged!');
     } catch (err: any) {
+      setAttendanceLoggedToday(false);
+      setAttendanceIsError(true);
       setAttendanceMsg('Failure writing attendance: ' + err.message);
     }
   };
@@ -3002,7 +3007,14 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
               )}
 
               {attendanceMsg && (
-                <div className="bg-green-50 border border-green-200 text-green-800 p-3 rounded-lg text-xs font-medium" id="msg-attendance-success">
+                <div
+                  className={`${
+                    attendanceIsError
+                      ? 'bg-red-50 border border-red-200 text-red-800'
+                      : 'bg-green-50 border border-green-200 text-green-800'
+                  } p-3 rounded-lg text-xs font-medium`}
+                  id={attendanceIsError ? 'msg-attendance-error' : 'msg-attendance-success'}
+                >
                   {attendanceMsg}
                 </div>
               )}

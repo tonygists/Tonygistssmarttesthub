@@ -18,7 +18,7 @@ import {
   Save,
   CheckCheck
 } from 'lucide-react';
-import { getAuthHeaders } from '../../services/firestore-adapter';
+import { authFetch } from '../../services/firestore-adapter';
 import type {
   AttendancePermission,
   AttendancePeriodBreakdown,
@@ -206,14 +206,16 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
     let syncedCount = 0;
 
     try {
-      const headers = await getAuthHeaders(true);
       for (const item of current) {
         try {
-          const res = await fetch('/api/student-attendance/register', {
-            method: 'POST',
-            headers,
-            body: JSON.stringify(item)
-          });
+          const res = await authFetch(
+            '/api/student-attendance/register',
+            {
+              method: 'POST',
+              body: JSON.stringify(item)
+            },
+            true
+          );
           if (res.ok) {
             syncedCount++;
           } else {
@@ -250,8 +252,7 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
     setLoadingContext(true);
     setContextError('');
     try {
-      const headers = await getAuthHeaders(false);
-      const res = await fetch('/api/student-attendance/context', { headers });
+      const res = await authFetch('/api/student-attendance/context', {}, false);
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success) {
         setContextError(data?.error || 'Unable to load attendance workspace permissions.');
@@ -313,7 +314,6 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
     if (!schoolId || !classId || !attendanceDate) return;
     setLoadingRegister(true);
     try {
-      const headers = await getAuthHeaders(false);
       const params = new URLSearchParams({
         schoolId,
         classId,
@@ -321,7 +321,7 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
         term,
         date: attendanceDate
       });
-      const res = await fetch(`/api/student-attendance/register?${params.toString()}`, { headers });
+      const res = await authFetch(`/api/student-attendance/register?${params.toString()}`, {}, false);
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success) {
         notify('error', data?.error || 'Failed to load class register.');
@@ -359,7 +359,6 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
     if (!schoolId) return;
     setLoadingAnalytics(true);
     try {
-      const headers = await getAuthHeaders(false);
       const params = new URLSearchParams({
         schoolId,
         academicSession,
@@ -370,8 +369,8 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
       if (classId) params.set('classId', classId);
 
       const [analyticsRes, auditRes] = await Promise.all([
-        fetch(`/api/student-attendance/analytics?${params.toString()}`, { headers }),
-        fetch(`/api/student-attendance/audit-logs?schoolId=${encodeURIComponent(schoolId)}${classId ? `&classId=${encodeURIComponent(classId)}` : ''}`, { headers })
+        authFetch(`/api/student-attendance/analytics?${params.toString()}`, {}, false),
+        authFetch(`/api/student-attendance/audit-logs?schoolId=${encodeURIComponent(schoolId)}${classId ? `&classId=${encodeURIComponent(classId)}` : ''}`, {}, false)
       ]);
 
       const analyticsData = await analyticsRes.json().catch(() => ({}));
@@ -500,12 +499,14 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
 
     setSavingRegister(true);
     try {
-      const headers = await getAuthHeaders(true);
-      const res = await fetch('/api/student-attendance/register', {
-        method: 'POST',
-        headers,
-        body: JSON.stringify(payload)
-      });
+      const res = await authFetch(
+        '/api/student-attendance/register',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload)
+        },
+        true
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success) {
         notify('error', data?.error || 'Failed to submit attendance register.');
@@ -532,12 +533,14 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
     if (!deleteConfirmModal) return;
     setDeleteConfirmModal((prev) => (prev ? { ...prev, submitting: true } : null));
     try {
-      const headers = await getAuthHeaders(true);
-      const res = await fetch(`/api/student-attendance/session/${encodeURIComponent(deleteConfirmModal.sessionId)}`, {
-        method: 'DELETE',
-        headers,
-        body: JSON.stringify({ reason: deleteConfirmModal.reason.trim() || 'Register reset by authorized administrator' })
-      });
+      const res = await authFetch(
+        `/api/student-attendance/session/${encodeURIComponent(deleteConfirmModal.sessionId)}`,
+        {
+          method: 'DELETE',
+          body: JSON.stringify({ reason: deleteConfirmModal.reason.trim() || 'Register reset by authorized administrator' })
+        },
+        true
+      );
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.success) {
         notify('error', data?.error || 'Unable to reset register session.');
@@ -561,9 +564,8 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
     }
     setCellCorrectionModal((prev) => (prev ? { ...prev, submitting: true } : null));
     try {
-      const headers = await getAuthHeaders(true);
       // Use POST /register with single student or fetch record ID from date register
-      const regRes = await fetch(
+      const regRes = await authFetch(
         `/api/student-attendance/register?${new URLSearchParams({
           schoolId,
           classId,
@@ -571,7 +573,8 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
           term,
           date: cellCorrectionModal.date
         }).toString()}`,
-        { headers: await getAuthHeaders(false) }
+        {},
+        false
       );
       const regData = await regRes.json().catch(() => ({}));
       const matchedRow = Array.isArray(regData?.rows)
@@ -584,14 +587,17 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
         return;
       }
 
-      const patchRes = await fetch(`/api/student-attendance/record/${encodeURIComponent(matchedRow.recordId)}/correct`, {
-        method: 'PATCH',
-        headers,
-        body: JSON.stringify({
-          status: cellCorrectionModal.nextStatus,
-          reason: cellCorrectionModal.reason.trim()
-        })
-      });
+      const patchRes = await authFetch(
+        `/api/student-attendance/record/${encodeURIComponent(matchedRow.recordId)}/correct`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            status: cellCorrectionModal.nextStatus,
+            reason: cellCorrectionModal.reason.trim()
+          })
+        },
+        true
+      );
       const patchData = await patchRes.json().catch(() => ({}));
       if (!patchRes.ok || !patchData?.success) {
         notify('error', patchData?.error || 'Unable to correct mark.');
@@ -609,7 +615,6 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
 
   const handleFetchIndividualRecords = async (stuId: string): Promise<StudentAttendanceRecord[]> => {
     try {
-      const headers = await getAuthHeaders(false);
       const params = new URLSearchParams({
         schoolId,
         academicSession,
@@ -617,7 +622,7 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
         studentId: stuId
       });
       if (classId) params.set('classId', classId);
-      const res = await fetch(`/api/student-attendance/analytics?${params.toString()}`, { headers });
+      const res = await authFetch(`/api/student-attendance/analytics?${params.toString()}`, {}, false);
       const data = await res.json().catch(() => ({}));
       if (res.ok && Array.isArray(data.individualRecords)) {
         return data.individualRecords;
@@ -629,12 +634,14 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
   };
 
   const handleSaveCalendar = async (updated: SchoolAcademicCalendar) => {
-    const headers = await getAuthHeaders(true);
-    const res = await fetch('/api/student-attendance/calendar', {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify(updated)
-    });
+    const res = await authFetch(
+      '/api/student-attendance/calendar',
+      {
+        method: 'PUT',
+        body: JSON.stringify(updated)
+      },
+      true
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.success) {
       notify('error', data?.error || 'Failed to save calendar settings.');
@@ -649,12 +656,14 @@ export const StudentAttendanceRegisterModule: React.FC<StudentAttendanceRegister
   };
 
   const handleSavePermissions = async (updated: Record<string, AttendancePermission[]>) => {
-    const headers = await getAuthHeaders(true);
-    const res = await fetch('/api/student-attendance/permissions', {
-      method: 'PUT',
-      headers,
-      body: JSON.stringify({ permissions: updated })
-    });
+    const res = await authFetch(
+      '/api/student-attendance/permissions',
+      {
+        method: 'PUT',
+        body: JSON.stringify({ permissions: updated })
+      },
+      true
+    );
     const data = await res.json().catch(() => ({}));
     if (!res.ok || !data?.success) {
       notify('error', data?.error || 'Failed to update RBAC permissions.');

@@ -20,6 +20,7 @@ import {
   getDoc,
   db
 } from '../../firebase';
+import { authFetch } from '../../services/firestore-adapter';
 import { 
   calculateHaversineDistance, 
   formatDistance, 
@@ -113,7 +114,7 @@ export const StaffAttendanceModule: React.FC<StaffAttendanceModuleProps> = ({
 
   const todayStr = useMemo(() => new Date().toISOString().split('T')[0], []);
   const resolvedOrgId = staffProfile?.orgId || staffUser?.orgId || staffUser?.schoolId || 'default_org';
-  const resolvedStaffId = staffProfile?.staffId || staffUser?.staffId || staffUser?.regNumber || 'TG/STF/2026/000001';
+  const resolvedStaffId = staffProfile?.staffId || staffUser?.staffId || staffUser?.regNumber || 'Not Assigned';
   const resolvedDept = staffProfile?.departmentName || staffUser?.department || 'General Staff';
   const resolvedJob = staffProfile?.jobPosition || staffUser?.jobPosition || 'Staff Member';
   const resolvedName = staffProfile?.fullName || staffUser?.name || staffUser?.fullName || 'Staff Member';
@@ -185,6 +186,21 @@ export const StaffAttendanceModule: React.FC<StaffAttendanceModuleProps> = ({
 
   // Perform GPS Location capture & attendance action
   const handleAttendanceAction = (action: 'clock_in' | 'clock_out') => {
+    if (action === 'clock_in' && isClockedInToday) {
+      setFeedbackModal({
+        isOpen: true,
+        title: 'ALREADY CLOCKED IN TODAY',
+        action,
+        timeStr: todayRecord?.clockInTime ? formatTimeAMPM(todayRecord.clockInTime) : 'Today',
+        locationStatus: 'verified',
+        locationDesc: 'Daily clock-in already recorded',
+        statusLabel: 'Already Clocked In',
+        adminWorkplace: config.schoolAddress || DEFAULT_ATTENDANCE_CONFIG.schoolAddress,
+        isViolation: false,
+        error: 'You have already clocked in today. Only one daily clock-in is permitted.'
+      });
+      return;
+    }
     const workplaceAddr = config.schoolAddress || DEFAULT_ATTENDANCE_CONFIG.schoolAddress;
     const workplaceLat = config.latitude || DEFAULT_ATTENDANCE_CONFIG.latitude;
     const workplaceLon = config.longitude || DEFAULT_ATTENDANCE_CONFIG.longitude;
@@ -254,24 +270,52 @@ export const StaffAttendanceModule: React.FC<StaffAttendanceModuleProps> = ({
 
         // Run server-authoritative distance verification
         try {
-          const serverRes = await fetch('/api/attendance/validate-location', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              staffId: resolvedStaffId,
+          const serverRes = await authFetch(
+            '/api/attendance/validate-location',
+            {
+              method: 'POST',
+              body: JSON.stringify({
+                staffId: resolvedStaffId,
+                action,
+                latitude: staffLat,
+                longitude: staffLon,
+                accuracy,
+                workplaceAddress: workplaceAddr,
+                workplaceLatitude: workplaceLat,
+                workplaceLongitude: workplaceLon,
+                allowedRadiusMeters: allowedRadius,
+                mode: config.mode,
+                enforceGpsAccuracy: config.enforceGpsAccuracy ?? true,
+                maxGpsAccuracyMeters: config.maxGpsAccuracyMeters ?? 100
+              })
+            },
+            true
+          );
+
+          if (serverRes.status === 401 || serverRes.status === 403) {
+            const authErrJson = await serverRes.json().catch(() => ({}));
+            setIsCapturingLocation(false);
+            setActionType(null);
+            setFeedbackModal({
+              isOpen: true,
+              title: 'ATTENDANCE ERROR',
               action,
-              latitude: staffLat,
-              longitude: staffLon,
-              accuracy,
-              workplaceAddress: workplaceAddr,
-              workplaceLatitude: workplaceLat,
-              workplaceLongitude: workplaceLon,
+              timeStr,
+              locationStatus: 'gps_unavailable',
+              locationDesc: 'Session authentication required',
+              statusLabel: 'Authentication Required',
+              adminWorkplace: workplaceAddr,
+              staffLatitude: staffLat,
+              staffLongitude: staffLon,
+              staffAccuracy: accuracy,
+              distanceMeters: distance,
               allowedRadiusMeters: allowedRadius,
-              mode: config.mode,
-              enforceGpsAccuracy: config.enforceGpsAccuracy ?? true,
-              maxGpsAccuracyMeters: config.maxGpsAccuracyMeters ?? 100
-            })
-          });
+              isViolation: true,
+              isBlocked: true,
+              error: authErrJson?.error || 'Authentication required. Please sign in again.'
+            });
+            return;
+          }
 
           if (serverRes.ok) {
             const valData = await serverRes.json();

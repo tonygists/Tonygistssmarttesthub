@@ -47,7 +47,13 @@
     "approvalStatus": "approved",
     "uid": "GIAEHjdE3hPdJaMPw2Tow95qeoL2",
     "joinedAt": "2026-06-09T13:46:59.723Z",
-    "regNumber": "TG/ADMIN/012"
+    "regNumber": "TG/ADMIN/012",
+    "staffId": "",
+    "studentId": "",
+    "schoolId": "",
+    "schoolName": "",
+    "firebaseUid": "GIAEHjdE3hPdJaMPw2Tow95qeoL2",
+    "lastLoginAt": "2026-12-09T08:33:23.586Z"
   },
   "users/JDFyopWtF1UePg9iMD8lRURv5cB2": {
     "id": "JDFyopWtF1UePg9iMD8lRURv5cB2",
@@ -105,7 +111,10 @@
     "orgId": "org_default",
     "uid": "Tmx6eBpj61S1VZziz1kWis3dUCq2",
     "departmentId": "dept_1787333254167",
-    "department": "General"
+    "department": "General",
+    "studentId": "",
+    "firebaseUid": "Tmx6eBpj61S1VZziz1kWis3dUCq2",
+    "lastLoginAt": "2026-12-09T08:35:17.604Z"
   },
   "users/V59bgDgnxAQNAxtfzGisD8BQ62o2": {
     "id": "V59bgDgnxAQNAxtfzGisD8BQ62o2",
@@ -155,7 +164,11 @@
     "joinedAt": "2026-06-11T08:20:35.673Z",
     "email": "tonygists2@gmail.com",
     "schoolId": "school_pb4p4jj",
-    "approvalStatus": "approved"
+    "approvalStatus": "approved",
+    "staffId": "",
+    "studentId": "TG/STU/2026/529636",
+    "firebaseUid": "ZXTfsP4pexUcSRPeAOKLK5D6pow2",
+    "lastLoginAt": "2026-12-09T08:35:48.732Z"
   },
   "users/eZK0VLwTGNZYecr0jZSScKjhzVu2": {
     "id": "eZK0VLwTGNZYecr0jZSScKjhzVu2",
@@ -64150,5 +64163,37 @@
     "schoolName": "TONYGISTS SMART TEST HUB",
     "r2BucketName": "tonygists-smart-test-hubtonygists2gmail",
     "receiptFingerprint": "f8d07726d0166588"
+  },
+  "account_deletions/stu_1796805348737_t7no": {
+    "id": "stu_1796805348737_t7no",
+    "email": "student-e2etest-jss1-000001@tonygistsmail.name.ng",
+    "role": "student",
+    "deletedBy": "tonygists@gmail.com",
+    "deletedAt": "2026-12-09T08:36:47.866Z",
+    "reason": "admin_deleted"
+  },
+  "account_deletions/stu_1796805409551_ft71": {
+    "id": "stu_1796805409551_ft71",
+    "email": "student-e2etest-jss1-000001@tonygistsmail.name.ng",
+    "role": "student",
+    "deletedBy": "tonygists@gmail.com",
+    "deletedAt": "2026-12-09T08:36:49.623Z",
+    "reason": "admin_deleted"
+  },
+  "account_deletions/stu_1796805438487_4bab": {
+    "id": "stu_1796805438487_4bab",
+    "email": "student-e2etest-jss1-000001@tonygistsmail.name.ng",
+    "role": "student",
+    "deletedBy": "tonygists@gmail.com",
+    "deletedAt": "2026-12-09T08:37:18.541Z",
+    "reason": "admin_deleted"
+  },
+  "account_deletions/stu_1796805548597_1ao2": {
+    "id": "stu_1796805548597_1ao2",
+    "email": "student-e2etest-jss1-000001@tonygistsmail.name.ng",
+    "role": "student",
+    "deletedBy": "tonygists@gmail.com",
+    "deletedAt": "2026-12-09T08:39:08.679Z",
+    "reason": "admin_deleted"
   }
 }

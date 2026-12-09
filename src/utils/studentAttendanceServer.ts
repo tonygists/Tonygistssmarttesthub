@@ -321,12 +321,14 @@ export function resolveUserAttendanceScope(params: {
   const uid = String(params.authCtx.uid || '').trim();
   const role = String(params.authCtx.role || 'student').toLowerCase().trim();
 
-  const userDoc = (params.usersList || []).find(
-    (u) => u && (String(u.email || '').toLowerCase().trim() === email || String(u.id || u.uid || '') === uid)
+  const matchingUserDocs = (params.usersList || []).filter(
+    (u) => u && (String(u.email || '').toLowerCase().trim() === email || String(u.id || u.uid || '') === uid || String(u.firebaseUid || '') === uid)
   );
-  const staffDoc = (params.staffList || []).find(
-    (s) => s && (String(s.email || '').toLowerCase().trim() === email || String(s.uid || s.id || '') === uid)
+  const matchingStaffDocs = (params.staffList || []).filter(
+    (s) => s && (String(s.email || '').toLowerCase().trim() === email || String(s.uid || s.id || '') === uid || String(s.firebaseUid || '') === uid)
   );
+  const userDoc = matchingUserDocs[0];
+  const staffDoc = matchingStaffDocs.find((s) => s.staffId && s.staffId !== 'TG/STF/2026/000001') || matchingStaffDocs[0];
 
   const name = String(staffDoc?.fullName || userDoc?.name || email || 'User');
   const isSuperAdmin = Boolean(params.authCtx.isSuperAdmin || email === 'tonygists@gmail.com' || role === 'super_admin' || role === 'owner');
@@ -382,12 +384,10 @@ export function resolveUserAttendanceScope(params: {
     };
   }
 
-  // School & class assignment scoping for Admins and Teachers
+  // School & class assignment scoping for Admins and Teachers (merge across any linked staff/user docs)
   const rawSchoolCandidates = [
-    staffDoc?.schoolId,
-    staffDoc?.orgId,
-    userDoc?.schoolId,
-    userDoc?.orgId,
+    ...matchingStaffDocs.flatMap((s) => [s?.schoolId, s?.orgId]),
+    ...matchingUserDocs.flatMap((u) => [u?.schoolId, u?.orgId]),
     params.authCtx.schoolId
   ]
     .map((v) => String(v || '').trim())
@@ -414,11 +414,15 @@ export function resolveUserAttendanceScope(params: {
     : schoolsMapped.filter((s) => assignedSchoolIds.includes(s.id));
 
   const rawAssignedClasses: string[] = [];
-  if (Array.isArray(staffDoc?.assignedClasses)) {
-    rawAssignedClasses.push(...staffDoc.assignedClasses.map(String));
+  for (const s of matchingStaffDocs) {
+    if (Array.isArray(s?.assignedClasses)) {
+      rawAssignedClasses.push(...s.assignedClasses.map(String));
+    }
   }
-  if (Array.isArray(userDoc?.assignedClasses)) {
-    rawAssignedClasses.push(...userDoc.assignedClasses.map(String));
+  for (const u of matchingUserDocs) {
+    if (Array.isArray(u?.assignedClasses)) {
+      rawAssignedClasses.push(...u.assignedClasses.map(String));
+    }
   }
   const assignedClassTokens = Array.from(
     new Set(rawAssignedClasses.map((c) => normalizeClassToken(c)).filter(Boolean))
