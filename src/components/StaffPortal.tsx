@@ -77,13 +77,15 @@ import {
   PenTool,
   ShieldAlert,
   UserCheck,
-  Video
+  Video,
+  ClipboardCheck
 } from 'lucide-react';
 import SignatureCapture from './SignatureCapture';
 import { ClassroomDashboard } from './classroom/ClassroomDashboard';
 import { LiveClassroomRoom } from './classroom/LiveClassroomRoom';
 import { StaffAttendanceModule } from './staff/StaffAttendanceModule';
 import { StaffLeaveModule } from './staff/StaffLeaveModule';
+import { StudentAttendanceRegisterModule } from './attendance/StudentAttendanceRegisterModule';
 
 interface StaffPortalProps {
   staffUser: CBTUser;
@@ -91,14 +93,15 @@ interface StaffPortalProps {
 }
 
 export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'attendance' | 'leave' | 'classroom' | 'training' | 'promotions' | 'assessments' | 'results' | 'certificates' | 'profile'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'studentRegister' | 'attendance' | 'leave' | 'classroom' | 'training' | 'promotions' | 'assessments' | 'results' | 'certificates' | 'profile'>('overview');
   const [activeClassroomId, setActiveClassroomId] = useState<string | null>(null);
 
-  const handleSelectTab = (tabId: 'overview' | 'attendance' | 'leave' | 'classroom' | 'training' | 'promotions' | 'assessments' | 'results' | 'certificates' | 'profile') => {
+  const handleSelectTab = (tabId: 'overview' | 'studentRegister' | 'attendance' | 'leave' | 'classroom' | 'training' | 'promotions' | 'assessments' | 'results' | 'certificates' | 'profile') => {
     setActiveTab(tabId);
     setActiveClassroomId(null);
     const routeMap: Record<string, string> = {
       overview: '/staff/dashboard',
+      studentRegister: '/staff/student-register',
       attendance: '/staff/attendance',
       leave: '/staff/leave',
       classroom: '/staff/classroom',
@@ -121,6 +124,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
       if (route.portal === 'staff') {
         const sec = route.section;
         if (sec === 'overview' || sec === 'dashboard') setActiveTab('overview');
+        else if (sec === 'student-register' || sec === 'studentregister' || sec === 'register') setActiveTab('studentRegister');
         else if (sec === 'attendance') setActiveTab('attendance');
         else if (sec === 'leave' || sec === 'leaves') setActiveTab('leave');
         else if (sec === 'classroom') setActiveTab('classroom');
@@ -997,6 +1001,7 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
           <div className="max-w-7xl mx-auto flex gap-1 py-1.5 min-w-max">
             {[
               { id: 'overview', label: 'Dashboard Overview', icon: Layers },
+              { id: 'studentRegister', label: 'Class Attendance Register', icon: ClipboardCheck },
               { id: 'attendance', label: 'Staff Attendance (GPS)', icon: UserCheck },
               { id: 'leave', label: 'Leave Requests & Balances', icon: Calendar },
               { id: 'classroom', label: 'Classroom', icon: Video },
@@ -1379,6 +1384,18 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
               )}
             </div>
           </div>
+        )}
+
+        {/* TAB: DIGITAL STUDENT CLASS ATTENDANCE REGISTER */}
+        {activeTab === 'studentRegister' && (
+          <StudentAttendanceRegisterModule
+            mode="teacher"
+            currentUser={{
+              name: staffProfile?.fullName || staffUser.name,
+              email: staffUser.email,
+              role: staffUser.role
+            }}
+          />
         )}
 
         {/* TAB: STAFF ATTENDANCE & LOCATION VERIFICATION */}

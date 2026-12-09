@@ -222,6 +222,133 @@ export async function hydrateMemoryFromD1(dbDocs: Map<string, any>): Promise<{
       // Ignore if countdown_events table has not been created yet
     }
 
+    try {
+      const sessRows = await executeD1RestQuery(`SELECT * FROM student_attendance_sessions`);
+      tableCounts['student_attendance_sessions'] = sessRows.length;
+      for (const row of sessRows) {
+        if (!row.id) continue;
+        const pathKey = `student_attendance_sessions/${row.id}`;
+        if (!dbDocs.has(pathKey)) {
+          dbDocs.set(pathKey, {
+            id: String(row.id),
+            schoolId: String(row.school_id || ''),
+            schoolName: String(row.school_name || ''),
+            classId: String(row.class_id || ''),
+            className: String(row.class_name || ''),
+            academicSession: String(row.academic_session || ''),
+            term: String(row.term || ''),
+            attendanceDate: String(row.attendance_date || ''),
+            teacherId: String(row.teacher_id || ''),
+            markedByEmail: String(row.marked_by_email || ''),
+            markedByName: String(row.marked_by_name || ''),
+            status: row.status === 'corrected' ? 'corrected' : 'submitted',
+            submittedAt: String(row.submitted_at || ''),
+            updatedAt: String(row.updated_at || ''),
+            totalEnrolled: Number(row.total_enrolled || 0),
+            totalPresent: Number(row.total_present || 0),
+            totalAbsent: Number(row.total_absent || 0),
+            totalLate: Number(row.total_late || 0),
+            totalExcused: Number(row.total_excused || 0),
+            notes: String(row.notes || '')
+          });
+          importedCount++;
+        }
+      }
+
+      const recRows = await executeD1RestQuery(`SELECT * FROM student_attendance_records`);
+      tableCounts['student_attendance_records'] = recRows.length;
+      for (const row of recRows) {
+        if (!row.id) continue;
+        const pathKey = `student_attendance_records/${row.id}`;
+        if (!dbDocs.has(pathKey)) {
+          dbDocs.set(pathKey, {
+            id: String(row.id),
+            sessionId: String(row.session_id || ''),
+            schoolId: String(row.school_id || ''),
+            schoolName: String(row.school_name || ''),
+            classId: String(row.class_id || ''),
+            className: String(row.class_name || ''),
+            academicSession: String(row.academic_session || ''),
+            term: String(row.term || ''),
+            attendanceDate: String(row.attendance_date || ''),
+            studentId: String(row.student_id || ''),
+            studentRegNumber: String(row.student_reg_number || ''),
+            studentName: String(row.student_name || ''),
+            studentEmail: String(row.student_email || '').toLowerCase().trim(),
+            status: String(row.status || 'P'),
+            remarks: String(row.remarks || ''),
+            markedBy: String(row.marked_by || ''),
+            markedByName: String(row.marked_by_name || ''),
+            updatedBy: String(row.updated_by || ''),
+            updatedByName: String(row.updated_by_name || ''),
+            createdAt: String(row.created_at || ''),
+            updatedAt: String(row.updated_at || ''),
+            clientMutationId: String(row.client_mutation_id || '')
+          });
+          importedCount++;
+        }
+      }
+
+      const auditRows = await executeD1RestQuery(`SELECT * FROM student_attendance_audit_logs`);
+      tableCounts['student_attendance_audit_logs'] = auditRows.length;
+      for (const row of auditRows) {
+        if (!row.id) continue;
+        const pathKey = `student_attendance_audit_logs/${row.id}`;
+        if (!dbDocs.has(pathKey)) {
+          dbDocs.set(pathKey, {
+            id: String(row.id),
+            recordId: String(row.record_id || ''),
+            sessionId: String(row.session_id || ''),
+            schoolId: String(row.school_id || ''),
+            classId: String(row.class_id || ''),
+            academicSession: String(row.academic_session || ''),
+            term: String(row.term || ''),
+            attendanceDate: String(row.attendance_date || ''),
+            studentId: String(row.student_id || ''),
+            studentName: String(row.student_name || ''),
+            studentRegNumber: String(row.student_reg_number || ''),
+            previousStatus: row.previous_status || null,
+            newStatus: String(row.new_status || 'P'),
+            correctedByEmail: String(row.corrected_by_email || ''),
+            correctedByName: String(row.corrected_by_name || ''),
+            correctedAt: String(row.corrected_at || ''),
+            reason: String(row.reason || ''),
+            actionType: String(row.action_type || 'correct')
+          });
+          importedCount++;
+        }
+      }
+
+      const calRows = await executeD1RestQuery(`SELECT * FROM school_academic_calendars`);
+      tableCounts['school_academic_calendars'] = calRows.length;
+      for (const row of calRows) {
+        if (!row.id) continue;
+        const pathKey = `school_academic_calendars/${row.id}`;
+        if (!dbDocs.has(pathKey)) {
+          dbDocs.set(pathKey, {
+            id: String(row.id),
+            schoolId: String(row.school_id || ''),
+            schoolName: String(row.school_name || ''),
+            academicSession: String(row.academic_session || ''),
+            term: String(row.term || ''),
+            openingDate: String(row.opening_date || ''),
+            closingDate: String(row.closing_date || ''),
+            weekendDays: safeJson(row.weekend_days_json, [0, 6]),
+            publicHolidays: safeJson(row.public_holidays_json, []),
+            schoolHolidays: safeJson(row.school_holidays_json, []),
+            specialNonSchoolDays: safeJson(row.special_non_school_days_json, []),
+            allowStudentView: Number(row.allow_student_view) !== 0,
+            lowAttendanceThreshold: Number(row.low_attendance_threshold || 75),
+            updatedBy: String(row.updated_by || ''),
+            updatedAt: String(row.updated_at || '')
+          });
+          importedCount++;
+        }
+      }
+    } catch {
+      // Ignore if student attendance tables are not created yet
+    }
+
     return { connected: true, importedCount, tableCounts };
   } catch (err: any) {
     return {

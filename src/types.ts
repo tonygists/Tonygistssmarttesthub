@@ -1536,3 +1536,245 @@ export interface CountdownEvent {
 export interface CountdownAdminPermissionsMap {
   [emailOrUid: string]: CountdownPermission[];
 }
+
+// ==========================================
+// 📒 DIGITAL STUDENT ATTENDANCE REGISTER TYPES
+// ==========================================
+
+export type StudentAttendanceStatus = 'P' | 'A' | 'L' | 'E';
+
+export type AttendancePermission =
+  | 'view'
+  | 'create'
+  | 'edit'
+  | 'delete'
+  | 'approve'
+  | 'export'
+  | 'configure';
+
+export interface StudentAttendanceRecord {
+  id: string;
+  sessionId: string;
+  schoolId: string;
+  schoolName?: string;
+  classId: string;
+  className: string;
+  academicSession: string;
+  term: string;
+  attendanceDate: string; // YYYY-MM-DD
+  studentId: string;
+  studentRegNumber: string;
+  studentName: string;
+  studentEmail?: string;
+  status: StudentAttendanceStatus;
+  remarks?: string;
+  markedBy: string;
+  markedByName?: string;
+  updatedBy?: string;
+  updatedByName?: string;
+  createdAt: string;
+  updatedAt: string;
+  clientMutationId?: string;
+}
+
+export interface StudentAttendanceSession {
+  id: string;
+  schoolId: string;
+  schoolName?: string;
+  classId: string;
+  className: string;
+  academicSession: string;
+  term: string;
+  attendanceDate: string; // YYYY-MM-DD
+  teacherId?: string;
+  markedByEmail: string;
+  markedByName: string;
+  status: 'submitted' | 'corrected';
+  submittedAt: string;
+  updatedAt: string;
+  totalEnrolled: number;
+  totalPresent: number;
+  totalAbsent: number;
+  totalLate: number;
+  totalExcused: number;
+  notes?: string;
+}
+
+export interface StudentAttendanceAuditEntry {
+  id: string;
+  recordId: string;
+  sessionId: string;
+  schoolId: string;
+  classId: string;
+  academicSession: string;
+  term: string;
+  attendanceDate: string;
+  studentId: string;
+  studentName: string;
+  studentRegNumber?: string;
+  previousStatus: StudentAttendanceStatus | null;
+  newStatus: StudentAttendanceStatus | 'DELETED';
+  correctedByEmail: string;
+  correctedByName: string;
+  correctedAt: string;
+  reason: string;
+  actionType: 'create' | 'correct' | 'delete';
+}
+
+export interface CalendarHolidayEntry {
+  date: string; // YYYY-MM-DD
+  name: string;
+}
+
+export interface SchoolAcademicCalendar {
+  id: string;
+  schoolId: string;
+  schoolName?: string;
+  academicSession: string;
+  term: string;
+  openingDate: string; // YYYY-MM-DD
+  closingDate: string; // YYYY-MM-DD
+  weekendDays: number[]; // 0=Sun..6=Sat, default [0, 6]
+  publicHolidays: CalendarHolidayEntry[];
+  schoolHolidays: CalendarHolidayEntry[];
+  specialNonSchoolDays: CalendarHolidayEntry[];
+  allowStudentView: boolean;
+  lowAttendanceThreshold: number; // default 75 (%)
+  updatedBy?: string;
+  updatedAt?: string;
+}
+
+export interface AttendancePeriodBreakdown {
+  periodKey: string;
+  label: string;
+  present: number;
+  absent: number;
+  late: number;
+  excused: number;
+  actualSchoolDays: number;
+  countableSchoolDays: number;
+  attendanceDays: number;
+  attendancePercentage: number | null;
+  absencePercentage: number | null;
+}
+
+export interface StudentAttendanceSummary {
+  studentId: string;
+  studentRegNumber: string;
+  studentName: string;
+  studentEmail?: string;
+  schoolId: string;
+  classId: string;
+  className: string;
+  enrolledDate: string;
+  presentCount: number;
+  absentCount: number;
+  lateCount: number;
+  excusedCount: number;
+  actualSchoolDays: number;
+  countableSchoolDays: number;
+  attendanceDays: number;
+  attendancePercentage: number | null;
+  absencePercentage: number | null;
+  monthlyBreakdown: AttendancePeriodBreakdown[];
+  termBreakdown: AttendancePeriodBreakdown[];
+  annualSummary: {
+    present: number;
+    absent: number;
+    late: number;
+    excused: number;
+    actualSchoolDays: number;
+    countableSchoolDays: number;
+    attendanceDays: number;
+    attendancePercentage: number | null;
+    absencePercentage: number | null;
+  };
+}
+
+export interface ClassAttendanceSummary {
+  schoolId: string;
+  schoolName?: string;
+  classId: string;
+  className: string;
+  academicSession: string;
+  term: string;
+  totalEnrolled: number;
+  submittedDaysCount: number;
+  presentCount: number;
+  absentCount: number;
+  lateCount: number;
+  excusedCount: number;
+  actualSchoolDaysTotal: number;
+  countableSchoolDaysTotal: number;
+  attendanceDaysTotal: number;
+  attendancePercentage: number | null;
+  absencePercentage: number | null;
+  highestAttendanceStudents: StudentAttendanceSummary[];
+  lowAttendanceStudents: StudentAttendanceSummary[];
+}
+
+export interface SchoolAttendanceDashboardStats {
+  todayDate: string;
+  totalClasses: number;
+  classesSubmittedToday: number;
+  classesPendingToday: number;
+  submittedClasses: Array<{ classId: string; className: string; schoolId: string; schoolName: string; markedByName: string; present: number; absent: number; late: number; excused: number; totalEnrolled: number }>;
+  pendingClasses: Array<{ classId: string; className: string; schoolId: string; schoolName: string; totalEnrolled: number }>;
+  todayTotals: {
+    present: number;
+    absent: number;
+    late: number;
+    excused: number;
+    totalMarked: number;
+    attendancePercentage: number | null;
+    absencePercentage: number | null;
+  };
+  overallTotals: {
+    present: number;
+    absent: number;
+    late: number;
+    excused: number;
+    actualSchoolDays: number;
+    countableSchoolDays: number;
+    attendanceDays: number;
+    attendancePercentage: number | null;
+    absencePercentage: number | null;
+  };
+  monthlyTrends: AttendancePeriodBreakdown[];
+  termlyTrends: AttendancePeriodBreakdown[];
+  annualTrends: AttendancePeriodBreakdown[];
+}
+
+export interface PaperRegisterRow {
+  serialNumber: number;
+  studentId: string;
+  studentRegNumber: string;
+  studentName: string;
+  dailyMarks: Record<number, StudentAttendanceStatus | undefined>; // day 1..31 -> P/A/L/E
+  dailyRemarks?: Record<number, string | undefined>;
+  present: number;
+  absent: number;
+  late: number;
+  excused: number;
+  actualSchoolDays: number;
+  countableSchoolDays: number;
+  attendanceDays: number;
+  attendancePercentage: number | null;
+  absencePercentage: number | null;
+}
+
+export interface PaperRegisterMatrix {
+  month: string; // YYYY-MM
+  monthLabel: string;
+  daysInMonth: number;
+  dayMeta: Array<{
+    day: number;
+    date: string;
+    weekdayShort: string;
+    isValidSchoolDay: boolean;
+    excludedReason?: string;
+    hasSubmittedRegister: boolean;
+  }>;
+  rows: PaperRegisterRow[];
+  summary: ClassAttendanceSummary;
+}

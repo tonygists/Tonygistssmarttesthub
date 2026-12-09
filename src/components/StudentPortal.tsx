@@ -84,6 +84,7 @@ import StudentSchoolFeesPanel from './StudentSchoolFeesPanel';
 import OfficialFeeReceiptModal from './OfficialFeeReceiptModal';
 import { fetchWithFeesAuth, downloadOfficialReceiptPdf } from '../services/school-fees-client';
 import { CreditCard, Download, ExternalLink, X } from 'lucide-react';
+import { StudentSelfAttendanceWidget } from './attendance/StudentSelfAttendanceWidget';
 
 
 export function renderQuestionTextWithLineBreaks(text: string) {
@@ -4472,6 +4473,11 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                   </div>
                 </div>
               </div>
+
+              <StudentSelfAttendanceWidget
+                studentId={studentProfile?.studentId || studentUser.regNumber || studentUser.uid}
+                studentName={studentProfile?.fullName || studentUser.name}
+              />
 
             </div>
           )}

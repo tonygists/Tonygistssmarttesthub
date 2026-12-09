@@ -34,6 +34,7 @@ import { AdminClassroomMonitor } from './classroom/AdminClassroomMonitor';
 import { R2StorageMigrationPanel } from './admin/R2StorageMigrationPanel';
 import { CountdownManager } from './admin/CountdownManager';
 import AdminSchoolFeesPanel from './AdminSchoolFeesPanel';
+import { StudentAttendanceRegisterModule } from './attendance/StudentAttendanceRegisterModule';
 import { uploadToR2, deleteFromR2 } from '../services/r2-client';
 import * as XLSX from 'xlsx';
 
@@ -180,6 +181,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
   const [activeTab, setActiveTab] = useState<'overview' | 'exams' | 'questionsPool' | 'students' | 'attendance' | 'analytics' | 'reports' | 'superAdmin' | 'backupRestore' | 'notifications' | 'formsManagement' | 'accessPins' | 'candidatesAdmin' | 'orgStaff' | 'classroomMonitor' | 'r2Storage' | 'schoolFees' | 'countdowns'>('overview');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [studentSubTab, setStudentSubTab] = useState<'profiles' | 'accounts' | 'promotions' | 'classes'>('profiles');
+  const [attendanceDeskMode, setAttendanceDeskMode] = useState<'register' | 'online'>('register');
   const [orgCategory, setOrgCategory] = useState<OrganizationCategory>('School');
   const [orgStaffSubTab, setOrgStaffSubTab] = useState<'analytics' | 'staff' | 'attendance' | 'leaves' | 'departments' | 'positions' | 'promotions' | 'training' | 'assessor'>('analytics');
 
@@ -236,6 +238,10 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
           setActiveTab('orgStaff');
           if (route.id === 'attendance') setOrgStaffSubTab('attendance');
           else if (route.id === 'leaves') setOrgStaffSubTab('leaves');
+        }
+        else if (sec === 'student-attendance' || sec === 'student-register') {
+          setActiveTab('attendance');
+          setAttendanceDeskMode('register');
         }
         else if (sec === 'attendance') setActiveTab('attendance');
         else if (sec === 'analytics') setActiveTab('analytics');
@@ -4938,7 +4944,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
             }`}
           >
             <Clipboard className="w-4 h-4 opacity-70" />
-            <span>Exams & Attendance</span>
+            <span>Attendance &amp; Register</span>
           </button>
 
           <button
@@ -9431,9 +9437,56 @@ Answer: A`}
               </div>
             )}
 
-            {/* 4. ONLINE ATTENDANCE TAB */}
+            {/* 4. STUDENT ATTENDANCE REGISTER & ONLINE CHECK-IN DESK */}
             {activeTab === 'attendance' && (
               <div className="space-y-6" id="attendance-viewport">
+                <div className="bg-white border border-slate-200 rounded-2xl p-2 flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <button
+                      type="button"
+                      id="btn-mode-student-register"
+                      onClick={() => setAttendanceDeskMode('register')}
+                      className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                        attendanceDeskMode === 'register'
+                          ? 'bg-slate-900 text-white shadow-xs'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      Student Class Attendance Register (Digital Book)
+                    </button>
+                    <button
+                      type="button"
+                      id="btn-mode-online-checkin"
+                      onClick={() => setAttendanceDeskMode('online')}
+                      className={`px-4 py-2 rounded-xl text-xs font-bold transition cursor-pointer ${
+                        attendanceDeskMode === 'online'
+                          ? 'bg-slate-900 text-white shadow-xs'
+                          : 'text-slate-600 hover:bg-slate-100'
+                      }`}
+                    >
+                      Online Daily Check-in Desk ({attendance.length})
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={openStaffGpsAttendance}
+                    className="px-3 py-1.5 rounded-xl border border-emerald-200 bg-emerald-50 text-emerald-800 text-xs font-bold hover:bg-emerald-100 cursor-pointer"
+                  >
+                    Staff GPS Attendance →
+                  </button>
+                </div>
+
+                {attendanceDeskMode === 'register' ? (
+                  <StudentAttendanceRegisterModule
+                    mode="admin"
+                    currentUser={{
+                      name: adminUser.name,
+                      email: adminUser.email,
+                      role: 'admin'
+                    }}
+                  />
+                ) : (
+                  <>
                 <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                   <div>
                     <h1 className="text-2xl font-bold text-neutral-900">Online Daily Attendance Desk</h1>
@@ -9659,6 +9712,8 @@ Answer: A`}
                     </table>
                   </div>
                 </div>
+                  </>
+                )}
               </div>
             )}
 

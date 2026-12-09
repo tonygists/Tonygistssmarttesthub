@@ -45,7 +45,41 @@ import {
   resolveAdminCountdownPermissions,
   normalizeHostname
 } from './src/utils/countdownServerHelpers';
-import type { CountdownEvent, CountdownPermission } from './src/types';
+import type {
+  AttendancePermission,
+  CountdownEvent,
+  CountdownPermission,
+  SchoolAcademicCalendar,
+  StudentAttendanceAuditEntry,
+  StudentAttendanceRecord,
+  StudentAttendanceSession
+} from './src/types';
+import {
+  ALL_ATTENDANCE_PERMISSIONS,
+  buildClassAttendanceSummary,
+  buildDefaultCalendar,
+  buildPaperRegisterMatrix,
+  buildSchoolDashboardStats,
+  buildStudentAttendanceSummaries,
+  buildWeeklyAttendanceSummaries,
+  checkSchoolDayStatus,
+  getDefaultAcademicSession,
+  getTodayDateIso,
+  isValidIsoDate,
+  normalizeClassToken
+} from './src/utils/studentAttendanceCalc';
+import {
+  assembleAttendanceAnalytics,
+  buildAttendanceCalendarKey,
+  buildAttendanceRecordKey,
+  buildAttendanceSessionKey,
+  filterEnrolledStudentsForClass,
+  isValidAttendanceStatus,
+  recomputeSessionTotals,
+  resolveUserAttendanceScope,
+  sanitizeCalendarPayload,
+  verifyScopeAccessForTarget
+} from './src/utils/studentAttendanceServer';
 
 dotenv.config();
 
@@ -5607,6 +5641,867 @@ app.delete('/api/countdowns/:id', async (req, res) => {
   dbDocs.delete(`countdowns/${targetId}`);
   saveDbToDisk();
   return res.json({ success: true, deletedId: targetId });
+});
+
+// -----------------------------------------------------------------------------
+// DIGITAL STUDENT ATTENDANCE REGISTER (/api/student-attendance/*)
+// -----------------------------------------------------------------------------
+function getCollectionDocsLocal(prefix: string): any[] {
+  const out: any[] = [];
+  const fullPrefix = prefix.endsWith('/') ? prefix : `${prefix}/`;
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith(fullPrefix) && v && typeof v === 'object') {
+      const fallbackId = k.slice(fullPrefix.length);
+      out.push({ id: v.id || fallbackId, ...v });
+    }
+  }
+  return out;
+}
+
+function getAttendancePermissionsMapLocal(): Record<string, AttendancePermission[]> {
+  const doc = dbDocs.get('_student_attendance_config/permissions');
+  if (doc && typeof doc.permissions === 'object' && doc.permissions !== null) {
+    return doc.permissions as Record<string, AttendancePermission[]>;
+  }
+  return {};
+}
+
+function resolveLocalAttendanceScope(authCtx: any) {
+  const usersList = getCollectionDocsLocal('users');
+  const staffList = getCollectionDocsLocal('staff');
+  const schoolsList = getCollectionDocsLocal('schools');
+  const classesList = getCollectionDocsLocal('classes');
+  const studentsList = getCollectionDocsLocal('students');
+  const permsMap = getAttendancePermissionsMapLocal();
+  const calendarsList = getCollectionDocsLocal('school_academic_calendars') as SchoolAcademicCalendar[];
+
+  const scope = resolveUserAttendanceScope({
+    authCtx,
+    usersList,
+    staffList,
+    schoolsList,
+    classesList,
+    studentsList,
+    permissionsMap: permsMap
+  });
+
+  return {
+    scope,
+    usersList,
+    staffList,
+    schoolsList,
+    classesList,
+    studentsList,
+    permsMap,
+    calendarsList
+  };
+}
+
+app.get('/api/student-attendance/student-self', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope, studentsList, calendarsList } = resolveLocalAttendanceScope(authCtx);
+  const email = authCtx.email.toLowerCase().trim();
+  const qStuId = String(req.query.studentId || '').trim();
+  const stu = studentsList.find(
+    (s: any) =>
+      s &&
+      (String(s.email || '').toLowerCase().trim() === email ||
+        String(s.id || '') === authCtx.uid ||
+        (qStuId && String(s.studentId || '').trim() === qStuId))
+  );
+
+  if (!stu) {
+    return res.json({
+      success: true,
+      allowStudentView: true,
+      summary: null,
+      recentRecords: []
+    });
+  }
+
+  const schoolId = String(stu.schoolId || 'default');
+  const academicSession = String(req.query.academicSession || stu.academicSession || getDefaultAcademicSession());
+  const term = String(req.query.term || '');
+  const cal = calendarsList.find(
+    (c) => c.schoolId === schoolId && c.academicSession === academicSession && (!term || c.term === term)
+  );
+  if (cal && cal.allowStudentView === false && !scope.isSuperAdmin && !scope.isSchoolAdmin) {
+    return res.status(403).json({
+      success: false,
+      error: 'Attendance visibility is currently restricted by school administration.'
+    });
+  }
+
+  const allRecords = getCollectionDocsLocal('student_attendance_records') as StudentAttendanceRecord[];
+  const ownRecords = allRecords.filter((r) => r.studentId === stu.id);
+  const filteredRecords = ownRecords.filter((r) => !term || r.term === term);
+
+  const summaries = buildStudentAttendanceSummaries({
+    students: [stu],
+    records: filteredRecords,
+    allRecordsForAnnual: ownRecords,
+    sessions: [],
+    schoolId,
+    classId: String(stu.level || stu.classLevel || ''),
+    className: String(stu.level || stu.classLevel || ''),
+    academicSession,
+    term: term || undefined,
+    calendar: cal || buildDefaultCalendar(schoolId, academicSession, term || 'First Term'),
+    todayStr: getTodayDateIso()
+  });
+
+  return res.json({
+    success: true,
+    allowStudentView: true,
+    summary: summaries[0] || null,
+    recentRecords: filteredRecords
+      .slice()
+      .sort((a, b) => b.attendanceDate.localeCompare(a.attendanceDate))
+      .slice(0, 60)
+  });
+});
+
+app.get('/api/student-attendance/context', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope, usersList, permsMap, calendarsList } = resolveLocalAttendanceScope(authCtx);
+  if (scope.isStudent) {
+    return res.status(403).json({ success: false, error: 'Teacher or administrator access is required.' });
+  }
+
+  const staffAndAdmins = scope.permissions.includes('configure')
+    ? usersList
+        .filter((u: any) => String(u?.role || '').toLowerCase() !== 'student')
+        .map((u: any) => ({
+          id: String(u.id || u.uid || ''),
+          email: String(u.email || '').toLowerCase().trim(),
+          name: String(u.name || u.email || 'Staff'),
+          role: String(u.role || 'staff'),
+          schoolId: String(u.schoolId || '')
+        }))
+    : [];
+
+  return res.json({
+    success: true,
+    scope,
+    calendars: calendarsList.filter(
+      (c) => scope.isSuperAdmin || scope.hasUnrestrictedSchools || scope.assignedSchoolIds.includes(c.schoolId)
+    ),
+    permissionsMap: scope.permissions.includes('configure') ? permsMap : {},
+    availablePermissions: ALL_ATTENDANCE_PERMISSIONS,
+    staffAndAdmins,
+    defaultSession: getDefaultAcademicSession(),
+    todayDate: getTodayDateIso()
+  });
+});
+
+app.get('/api/student-attendance/permissions', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope, permsMap } = resolveLocalAttendanceScope(authCtx);
+  if (!scope.permissions.includes('configure')) {
+    return res.status(403).json({ success: false, error: 'Attendance configure permission is required.' });
+  }
+
+  return res.json({
+    success: true,
+    permissions: permsMap,
+    availablePermissions: ALL_ATTENDANCE_PERMISSIONS
+  });
+});
+
+app.put('/api/student-attendance/permissions', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope } = resolveLocalAttendanceScope(authCtx);
+  if (!scope.permissions.includes('configure')) {
+    return res.status(403).json({ success: false, error: 'Attendance configure permission is required.' });
+  }
+
+  const rawMap = req.body?.permissions && typeof req.body.permissions === 'object' ? req.body.permissions : {};
+  const sanitized: Record<string, AttendancePermission[]> = {};
+  for (const [k, list] of Object.entries(rawMap)) {
+    const cleanKey = String(k || '').toLowerCase().trim();
+    if (!cleanKey || !Array.isArray(list)) continue;
+    sanitized[cleanKey] = Array.from(
+      new Set(
+        list
+          .map((p) => String(p).trim() as AttendancePermission)
+          .filter((p) => ALL_ATTENDANCE_PERMISSIONS.includes(p))
+      )
+    );
+  }
+  dbDocs.set('_student_attendance_config/permissions', {
+    id: 'permissions',
+    permissions: sanitized,
+    updatedBy: authCtx.email,
+    updatedAt: new Date().toISOString()
+  });
+  saveDbToDisk();
+  return res.json({ success: true, permissions: sanitized });
+});
+
+app.get('/api/student-attendance/calendar', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope, calendarsList } = resolveLocalAttendanceScope(authCtx);
+  if (!scope.permissions.includes('view') || scope.isStudent) {
+    return res.status(403).json({ success: false, error: 'Attendance view permission is required.' });
+  }
+  const qSchoolId = String(req.query.schoolId || '').trim();
+  if (qSchoolId) {
+    const access = verifyScopeAccessForTarget(scope, qSchoolId);
+    if (!access.ok) return res.status(403).json({ success: false, error: access.error });
+  }
+  const filtered = calendarsList.filter(
+    (c) =>
+      (!qSchoolId || c.schoolId === qSchoolId) &&
+      (scope.isSuperAdmin || scope.hasUnrestrictedSchools || scope.assignedSchoolIds.includes(c.schoolId))
+  );
+  return res.json({ success: true, calendars: filtered });
+});
+
+app.put('/api/student-attendance/calendar', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope, calendarsList } = resolveLocalAttendanceScope(authCtx);
+  if (!scope.permissions.includes('configure')) {
+    return res.status(403).json({ success: false, error: 'Attendance configure permission is required.' });
+  }
+  const schoolId = String(req.body?.schoolId || '').trim();
+  const academicSession = String(req.body?.academicSession || getDefaultAcademicSession()).trim();
+  const term = String(req.body?.term || 'First Term').trim();
+  if (!schoolId) {
+    return res.status(400).json({ success: false, error: 'schoolId is required.' });
+  }
+  const access = verifyScopeAccessForTarget(scope, schoolId);
+  if (!access.ok) return res.status(403).json({ success: false, error: access.error });
+
+  const schObj = scope.allowedSchools.find((s) => s.id === schoolId);
+  const calId = buildAttendanceCalendarKey(schoolId, academicSession, term);
+  const existing =
+    calendarsList.find(
+      (c) => c.id === calId || (c.schoolId === schoolId && c.academicSession === academicSession && c.term === term)
+    ) || null;
+  const validated = sanitizeCalendarPayload(
+    req.body || {},
+    existing,
+    schoolId,
+    schObj?.name || '',
+    academicSession,
+    term,
+    authCtx.email
+  );
+  if (!validated.ok || !validated.calendar) {
+    return res.status(400).json({ success: false, error: validated.error || 'Invalid calendar settings.' });
+  }
+  dbDocs.set(`school_academic_calendars/${validated.calendar.id}`, validated.calendar);
+  saveDbToDisk();
+  return res.json({ success: true, calendar: validated.calendar });
+});
+
+app.get('/api/student-attendance/register', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope, studentsList, calendarsList } = resolveLocalAttendanceScope(authCtx);
+  if (!scope.permissions.includes('view') || scope.isStudent) {
+    return res.status(403).json({ success: false, error: 'Attendance view permission is required.' });
+  }
+
+  const schoolId = String(req.query.schoolId || '').trim();
+  const classId = String(req.query.classId || '').trim();
+  const academicSession = String(req.query.academicSession || getDefaultAcademicSession()).trim();
+  const term = String(req.query.term || 'First Term').trim();
+  const date = String(req.query.date || getTodayDateIso()).trim();
+
+  if (!schoolId || !classId || !isValidIsoDate(date)) {
+    return res.status(400).json({ success: false, error: 'schoolId, classId, and valid YYYY-MM-DD date are required.' });
+  }
+
+  const targetClassObj = scope.allowedClasses.find(
+    (c) => c.schoolId === schoolId && (c.id === classId || normalizeClassToken(c.name) === normalizeClassToken(classId))
+  );
+  const className = targetClassObj?.name || classId;
+  const classKey = normalizeClassToken(className) || classId;
+
+  const access = verifyScopeAccessForTarget(scope, schoolId, className);
+  if (!access.ok) return res.status(403).json({ success: false, error: access.error });
+
+  const schoolObj = scope.allowedSchools.find((s) => s.id === schoolId);
+  const enrolled = filterEnrolledStudentsForClass(studentsList, schoolId, className, schoolObj?.name || '');
+  const sessionId = buildAttendanceSessionKey(schoolId, classKey, academicSession, term, date);
+  const existingSession = (dbDocs.get(`student_attendance_sessions/${sessionId}`) as StudentAttendanceSession) || null;
+  const allRecords = getCollectionDocsLocal('student_attendance_records') as StudentAttendanceRecord[];
+  const existingRecords = allRecords.filter(
+    (r) =>
+      r.schoolId === schoolId &&
+      normalizeClassToken(r.className || r.classId) === classKey &&
+      r.academicSession === academicSession &&
+      r.term === term &&
+      r.attendanceDate === date
+  );
+
+  const recByStu = new Map<string, StudentAttendanceRecord>();
+  for (const r of existingRecords) {
+    recByStu.set(r.studentId, r);
+  }
+
+  const calendar =
+    calendarsList.find((c) => c.schoolId === schoolId && c.academicSession === academicSession && c.term === term) ||
+    buildDefaultCalendar(schoolId, academicSession, term, schoolObj?.name || '');
+  const dayStatus = checkSchoolDayStatus(date, calendar, getTodayDateIso());
+
+  const rows = enrolled.map((stu: any, idx: number) => {
+    const saved = recByStu.get(stu.id);
+    return {
+      serialNumber: idx + 1,
+      studentId: String(stu.id),
+      studentRegNumber: String(stu.studentId || stu.regNumber || stu.id),
+      studentName: String(stu.fullName || stu.name || 'Student'),
+      studentEmail: String(stu.email || ''),
+      enrolledDate: String(stu.enrolledDate || stu.createdAt || '').slice(0, 10),
+      recordId: saved?.id || '',
+      status: saved?.status || null,
+      remarks: saved?.remarks || '',
+      updatedAt: saved?.updatedAt || '',
+      updatedByName: saved?.updatedByName || saved?.markedByName || ''
+    };
+  });
+
+  return res.json({
+    success: true,
+    session: existingSession,
+    dayStatus,
+    calendar,
+    rows,
+    school: schoolObj || null,
+    classInfo: { id: classKey, name: className }
+  });
+});
+
+app.post('/api/student-attendance/register', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope, studentsList } = resolveLocalAttendanceScope(authCtx);
+  if (scope.isStudent) {
+    return res.status(403).json({ success: false, error: 'Students cannot mark attendance registers.' });
+  }
+
+  const schoolId = String(req.body?.schoolId || '').trim();
+  const classId = String(req.body?.classId || '').trim();
+  const academicSession = String(req.body?.academicSession || getDefaultAcademicSession()).trim();
+  const term = String(req.body?.term || 'First Term').trim();
+  const attendanceDate = String(req.body?.attendanceDate || '').trim();
+  const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
+  const correctionReason = String(req.body?.correctionReason || '').trim().slice(0, 300);
+  const clientMutationId = String(req.body?.clientMutationId || '').trim().slice(0, 80);
+
+  if (!schoolId || !classId || !isValidIsoDate(attendanceDate)) {
+    return res.status(400).json({ success: false, error: 'Valid schoolId, classId, and attendanceDate (YYYY-MM-DD) are required.' });
+  }
+  if (attendanceDate > getTodayDateIso()) {
+    return res.status(400).json({ success: false, error: 'Attendance cannot be marked for a future date.' });
+  }
+  if (entries.length === 0) {
+    return res.status(400).json({ success: false, error: 'At least one enrolled student attendance entry is required.' });
+  }
+
+  const targetClassObj = scope.allowedClasses.find(
+    (c) => c.schoolId === schoolId && (c.id === classId || normalizeClassToken(c.name) === normalizeClassToken(classId))
+  );
+  const className = targetClassObj?.name || classId;
+  const classKey = normalizeClassToken(className) || classId;
+
+  const access = verifyScopeAccessForTarget(scope, schoolId, className);
+  if (!access.ok) return res.status(403).json({ success: false, error: access.error });
+
+  const schoolObj = scope.allowedSchools.find((s) => s.id === schoolId);
+  const sessionId = buildAttendanceSessionKey(schoolId, classKey, academicSession, term, attendanceDate);
+  const existingSession = (dbDocs.get(`student_attendance_sessions/${sessionId}`) as StudentAttendanceSession) || null;
+  const allRecords = getCollectionDocsLocal('student_attendance_records') as StudentAttendanceRecord[];
+  const existingRecords = allRecords.filter(
+    (r) =>
+      r.schoolId === schoolId &&
+      normalizeClassToken(r.className || r.classId) === classKey &&
+      r.academicSession === academicSession &&
+      r.term === term &&
+      r.attendanceDate === attendanceDate
+  );
+
+  if (existingSession) {
+    if (!scope.permissions.includes('edit') && !scope.permissions.includes('approve')) {
+      return res.status(403).json({ success: false, error: 'Attendance edit permission is required to modify an existing register.' });
+    }
+  } else {
+    if (!scope.permissions.includes('create')) {
+      return res.status(403).json({ success: false, error: 'Attendance create permission is required.' });
+    }
+  }
+
+  const enrolled = filterEnrolledStudentsForClass(studentsList, schoolId, className, schoolObj?.name || '');
+  const enrolledById = new Map<string, any>(enrolled.map((s: any) => [String(s.id), s]));
+  const existingByStu = new Map<string, StudentAttendanceRecord>(existingRecords.map((r) => [String(r.studentId), r]));
+
+  const now = new Date().toISOString();
+  const recordsToSave: StudentAttendanceRecord[] = [];
+  const auditLogs: StudentAttendanceAuditEntry[] = [];
+  const seenStuIds = new Set<string>();
+
+  for (const item of entries) {
+    const stuId = String(item?.studentId || '').trim();
+    if (!stuId || seenStuIds.has(stuId)) continue;
+    const stu = enrolledById.get(stuId);
+    if (!stu) {
+      return res.status(400).json({ success: false, error: `Student ${stuId} is not enrolled in ${className}.` });
+    }
+    const rawStatus = String(item?.status || '').trim().toUpperCase();
+    if (!isValidAttendanceStatus(rawStatus)) {
+      return res.status(400).json({ success: false, error: `Invalid attendance status "${rawStatus}" for ${stu.fullName}.` });
+    }
+    seenStuIds.add(stuId);
+    const prev = existingByStu.get(stuId);
+    const recId = prev?.id || buildAttendanceRecordKey(schoolId, classKey, academicSession, term, attendanceDate, stuId);
+    const remarks = String(item?.remarks || '').trim().slice(0, 250);
+
+    const rec: StudentAttendanceRecord = {
+      id: recId,
+      sessionId,
+      schoolId,
+      schoolName: schoolObj?.name || '',
+      classId: classKey,
+      className,
+      academicSession,
+      term,
+      attendanceDate,
+      studentId: stuId,
+      studentRegNumber: String(stu.studentId || stu.regNumber || stuId),
+      studentName: String(stu.fullName || stu.name || 'Student'),
+      studentEmail: String(stu.email || '').toLowerCase().trim(),
+      status: rawStatus,
+      remarks,
+      markedBy: prev?.markedBy || scope.email,
+      markedByName: prev?.markedByName || scope.name,
+      updatedBy: scope.email,
+      updatedByName: scope.name,
+      createdAt: prev?.createdAt || now,
+      updatedAt: now,
+      clientMutationId
+    };
+    recordsToSave.push(rec);
+
+    if (prev && prev.status !== rawStatus) {
+      auditLogs.push({
+        id: `att_aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+        recordId: recId,
+        sessionId,
+        schoolId,
+        classId: classKey,
+        academicSession,
+        term,
+        attendanceDate,
+        studentId: stuId,
+        studentName: rec.studentName,
+        studentRegNumber: rec.studentRegNumber,
+        previousStatus: prev.status,
+        newStatus: rawStatus,
+        correctedByEmail: scope.email,
+        correctedByName: scope.name,
+        correctedAt: now,
+        reason: correctionReason || 'Register updated',
+        actionType: 'correct'
+      });
+    }
+  }
+
+  if (existingSession && auditLogs.length > 0 && !correctionReason) {
+    return res.status(400).json({
+      success: false,
+      error: 'Please enter a correction reason when changing previously saved student marks.'
+    });
+  }
+
+  const totals = recomputeSessionTotals(recordsToSave, enrolled.length);
+  const sessionObj: StudentAttendanceSession = {
+    id: sessionId,
+    schoolId,
+    schoolName: schoolObj?.name || '',
+    classId: classKey,
+    className,
+    academicSession,
+    term,
+    attendanceDate,
+    teacherId: existingSession?.teacherId || scope.uid,
+    markedByEmail: existingSession?.markedByEmail || scope.email,
+    markedByName: existingSession?.markedByName || scope.name,
+    status: existingSession && auditLogs.length > 0 ? 'corrected' : existingSession?.status || 'submitted',
+    submittedAt: existingSession?.submittedAt || now,
+    updatedAt: now,
+    totalEnrolled: enrolled.length,
+    ...totals,
+    notes: String(req.body?.notes || existingSession?.notes || '').slice(0, 300)
+  };
+
+  dbDocs.set(`student_attendance_sessions/${sessionObj.id}`, sessionObj);
+  for (const r of recordsToSave) {
+    dbDocs.set(`student_attendance_records/${r.id}`, r);
+  }
+  for (const a of auditLogs) {
+    dbDocs.set(`student_attendance_audit_logs/${a.id}`, a);
+  }
+  saveDbToDisk();
+
+  return res.status(existingSession ? 200 : 201).json({
+    success: true,
+    session: sessionObj,
+    records: recordsToSave,
+    auditLogsCreated: auditLogs.length
+  });
+});
+
+app.patch('/api/student-attendance/record/:id/correct', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope } = resolveLocalAttendanceScope(authCtx);
+  if (scope.isStudent || (!scope.permissions.includes('edit') && !scope.permissions.includes('approve'))) {
+    return res.status(403).json({ success: false, error: 'Attendance edit or approve permission is required.' });
+  }
+
+  const recId = decodeURIComponent(String(req.params.id || '')).trim();
+  const existing = dbDocs.get(`student_attendance_records/${recId}`) as StudentAttendanceRecord | undefined;
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Attendance record not found.' });
+  }
+
+  const access = verifyScopeAccessForTarget(scope, existing.schoolId, existing.className || existing.classId);
+  if (!access.ok) return res.status(403).json({ success: false, error: access.error });
+
+  const newStatus = String(req.body?.status || '').trim().toUpperCase();
+  const reason = String(req.body?.reason || '').trim().slice(0, 300);
+  const remarks = req.body?.remarks !== undefined ? String(req.body.remarks || '').trim().slice(0, 250) : existing.remarks || '';
+  if (!isValidAttendanceStatus(newStatus)) {
+    return res.status(400).json({ success: false, error: 'Valid status (P, A, L, or E) is required.' });
+  }
+  if (!reason) {
+    return res.status(400).json({ success: false, error: 'A correction reason is required for audit logging.' });
+  }
+
+  const now = new Date().toISOString();
+  const updatedRecord: StudentAttendanceRecord = {
+    ...existing,
+    status: newStatus,
+    remarks,
+    updatedBy: scope.email,
+    updatedByName: scope.name,
+    updatedAt: now
+  };
+  dbDocs.set(`student_attendance_records/${updatedRecord.id}`, updatedRecord);
+
+  const allRecords = getCollectionDocsLocal('student_attendance_records') as StudentAttendanceRecord[];
+  const mergedAll = allRecords.filter(
+    (r) =>
+      r.schoolId === existing.schoolId &&
+      r.classId === existing.classId &&
+      r.academicSession === existing.academicSession &&
+      r.term === existing.term &&
+      r.attendanceDate === existing.attendanceDate
+  );
+
+  const parentSession = dbDocs.get(`student_attendance_sessions/${existing.sessionId}`) as StudentAttendanceSession | undefined;
+  const totals = recomputeSessionTotals(mergedAll, parentSession?.totalEnrolled || mergedAll.length);
+  const updatedSession: StudentAttendanceSession = {
+    ...(parentSession || {
+      id: existing.sessionId,
+      schoolId: existing.schoolId,
+      schoolName: existing.schoolName,
+      classId: existing.classId,
+      className: existing.className,
+      academicSession: existing.academicSession,
+      term: existing.term,
+      attendanceDate: existing.attendanceDate,
+      markedByEmail: existing.markedBy,
+      markedByName: existing.markedByName || existing.markedBy,
+      submittedAt: existing.createdAt,
+      totalEnrolled: mergedAll.length
+    }),
+    status: 'corrected',
+    updatedAt: now,
+    ...totals
+  };
+  dbDocs.set(`student_attendance_sessions/${updatedSession.id}`, updatedSession);
+
+  const audit: StudentAttendanceAuditEntry = {
+    id: `att_aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+    recordId: updatedRecord.id,
+    sessionId: updatedSession.id,
+    schoolId: existing.schoolId,
+    classId: existing.classId,
+    academicSession: existing.academicSession,
+    term: existing.term,
+    attendanceDate: existing.attendanceDate,
+    studentId: existing.studentId,
+    studentName: existing.studentName,
+    studentRegNumber: existing.studentRegNumber,
+    previousStatus: existing.status,
+    newStatus,
+    correctedByEmail: scope.email,
+    correctedByName: scope.name,
+    correctedAt: now,
+    reason,
+    actionType: 'correct'
+  };
+  dbDocs.set(`student_attendance_audit_logs/${audit.id}`, audit);
+  saveDbToDisk();
+
+  return res.json({ success: true, record: updatedRecord, session: updatedSession, audit });
+});
+
+app.delete('/api/student-attendance/session/:id', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope } = resolveLocalAttendanceScope(authCtx);
+  if (scope.isStudent || !scope.permissions.includes('delete')) {
+    return res.status(403).json({ success: false, error: 'Attendance delete permission is required.' });
+  }
+
+  const sessionId = decodeURIComponent(String(req.params.id || '')).trim();
+  const existingSession = dbDocs.get(`student_attendance_sessions/${sessionId}`) as StudentAttendanceSession | undefined;
+  if (!existingSession) {
+    return res.status(404).json({ success: false, error: 'Attendance register session not found.' });
+  }
+
+  const access = verifyScopeAccessForTarget(scope, existingSession.schoolId, existingSession.className || existingSession.classId);
+  if (!access.ok) return res.status(403).json({ success: false, error: access.error });
+
+  const reason = String(req.body?.reason || 'Register reset by authorized administrator').trim().slice(0, 300);
+  const allRecords = getCollectionDocsLocal('student_attendance_records') as StudentAttendanceRecord[];
+  const recs = allRecords.filter(
+    (r) =>
+      r.schoolId === existingSession.schoolId &&
+      r.classId === existingSession.classId &&
+      r.academicSession === existingSession.academicSession &&
+      r.term === existingSession.term &&
+      r.attendanceDate === existingSession.attendanceDate
+  );
+
+  const now = new Date().toISOString();
+  for (const r of recs) {
+    const audit: StudentAttendanceAuditEntry = {
+      id: `att_aud_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`,
+      recordId: r.id,
+      sessionId: existingSession.id,
+      schoolId: existingSession.schoolId,
+      classId: existingSession.classId,
+      academicSession: existingSession.academicSession,
+      term: existingSession.term,
+      attendanceDate: existingSession.attendanceDate,
+      studentId: r.studentId,
+      studentName: r.studentName,
+      studentRegNumber: r.studentRegNumber,
+      previousStatus: r.status,
+      newStatus: 'DELETED',
+      correctedByEmail: scope.email,
+      correctedByName: scope.name,
+      correctedAt: now,
+      reason,
+      actionType: 'delete'
+    };
+    dbDocs.set(`student_attendance_audit_logs/${audit.id}`, audit);
+    dbDocs.delete(`student_attendance_records/${r.id}`);
+  }
+  dbDocs.delete(`student_attendance_sessions/${existingSession.id}`);
+  saveDbToDisk();
+
+  return res.json({ success: true, deletedSessionId: sessionId });
+});
+
+app.get('/api/student-attendance/audit-logs', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope } = resolveLocalAttendanceScope(authCtx);
+  if (scope.isStudent || !scope.permissions.includes('view')) {
+    return res.status(403).json({ success: false, error: 'Attendance view permission is required.' });
+  }
+
+  const qSchoolId = String(req.query.schoolId || '').trim();
+  const qClassId = String(req.query.classId || '').trim();
+  const qStudentId = String(req.query.studentId || '').trim();
+  if (qSchoolId) {
+    const access = verifyScopeAccessForTarget(scope, qSchoolId, qClassId || undefined);
+    if (!access.ok) return res.status(403).json({ success: false, error: access.error });
+  }
+
+  const allLogs = getCollectionDocsLocal('student_attendance_audit_logs') as StudentAttendanceAuditEntry[];
+  const allowedSchoolIds = new Set(scope.allowedSchools.map((s) => s.id));
+  const allowedClassTokens = new Set(
+    scope.allowedClasses.map((c) => `${c.schoolId}::${normalizeClassToken(c.name || c.id)}`)
+  );
+  const filteredLogs = allLogs
+    .filter((l) => {
+      if (qSchoolId && l.schoolId !== qSchoolId) return false;
+      if (qClassId && normalizeClassToken(l.classId) !== normalizeClassToken(qClassId)) return false;
+      if (qStudentId && l.studentId !== qStudentId) return false;
+      if (scope.isSuperAdmin) return true;
+      if (!scope.hasUnrestrictedSchools && !allowedSchoolIds.has(l.schoolId)) return false;
+      if (!scope.hasUnrestrictedClasses && !allowedClassTokens.has(`${l.schoolId}::${normalizeClassToken(l.classId)}`)) {
+        return false;
+      }
+      return true;
+    })
+    .sort((a, b) => String(b.correctedAt || '').localeCompare(String(a.correctedAt || '')))
+    .slice(0, 200);
+
+  return res.json({ success: true, logs: filteredLogs });
+});
+
+app.get('/api/student-attendance/analytics', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+
+  const { scope, studentsList, calendarsList } = resolveLocalAttendanceScope(authCtx);
+  if (scope.isStudent || !scope.permissions.includes('view')) {
+    return res.status(403).json({ success: false, error: 'Attendance view permission is required.' });
+  }
+
+  const qSchoolId = String(req.query.schoolId || '').trim();
+  const qClassId = String(req.query.classId || '').trim();
+  const qSession = String(req.query.academicSession || '').trim();
+  const qTerm = String(req.query.term || '').trim();
+  const qMonth = String(req.query.month || '').trim();
+  const qStudentId = String(req.query.studentId || '').trim();
+  const qStartDate = String(req.query.startDate || '').trim();
+  const qEndDate = String(req.query.endDate || '').trim();
+  const qDate = String(req.query.date || '').trim();
+
+  if (qSchoolId) {
+    const access = verifyScopeAccessForTarget(scope, qSchoolId, qClassId || undefined);
+    if (!access.ok) return res.status(403).json({ success: false, error: access.error });
+  }
+
+  const sessionsList = getCollectionDocsLocal('student_attendance_sessions') as StudentAttendanceSession[];
+  const recordsList = getCollectionDocsLocal('student_attendance_records') as StudentAttendanceRecord[];
+
+  const todayStr = getTodayDateIso();
+  const ctx = assembleAttendanceAnalytics({
+    scope,
+    studentsList,
+    recordsList,
+    sessionsList,
+    calendarsList,
+    schoolId: qSchoolId || undefined,
+    classId: qClassId || undefined,
+    academicSession: qSession || undefined,
+    term: qTerm || undefined,
+    month: qMonth || undefined,
+    studentId: qStudentId || undefined,
+    startDate: qStartDate || undefined,
+    endDate: qEndDate || undefined,
+    date: qDate || undefined,
+    todayStr
+  });
+
+  const studentSummaries = buildStudentAttendanceSummaries({
+    students: ctx.enrolledStudentsForClass,
+    records: ctx.scopedRecords,
+    allRecordsForAnnual: ctx.annualRecords,
+    sessions: ctx.scopedSessions,
+    schoolId: ctx.resolvedSchoolId,
+    classId: ctx.resolvedClassId,
+    className: ctx.resolvedClassName,
+    academicSession: ctx.academicSession || undefined,
+    term: ctx.term || undefined,
+    startDate: qStartDate || undefined,
+    endDate: qEndDate || undefined,
+    calendar: ctx.activeCalendar,
+    calendarMap: ctx.calendarMap,
+    todayStr
+  });
+
+  const classSummary = buildClassAttendanceSummary({
+    studentSummaries,
+    sessions: ctx.scopedSessions,
+    schoolId: ctx.resolvedSchoolId,
+    schoolName: ctx.resolvedSchoolName,
+    classId: ctx.resolvedClassId,
+    className: ctx.resolvedClassName,
+    academicSession: ctx.academicSession,
+    term: ctx.term,
+    lowThreshold: ctx.activeCalendar.lowAttendanceThreshold
+  });
+
+  const paperMatrix = ctx.resolvedClassName
+    ? buildPaperRegisterMatrix({
+        month: ctx.targetMonth,
+        students: ctx.enrolledStudentsForClass,
+        records: ctx.scopedRecords,
+        sessions: ctx.scopedSessions,
+        schoolId: ctx.resolvedSchoolId,
+        schoolName: ctx.resolvedSchoolName,
+        classId: ctx.resolvedClassId,
+        className: ctx.resolvedClassName,
+        academicSession: ctx.academicSession,
+        term: ctx.term,
+        calendar: ctx.activeCalendar,
+        todayStr
+      })
+    : null;
+
+  const weeklySummaries = buildWeeklyAttendanceSummaries({
+    students: ctx.enrolledStudentsForClass,
+    records: ctx.scopedRecords,
+    sessions: ctx.scopedSessions,
+    schoolId: ctx.resolvedSchoolId,
+    schoolName: ctx.resolvedSchoolName,
+    classId: ctx.resolvedClassId,
+    className: ctx.resolvedClassName,
+    academicSession: ctx.academicSession,
+    term: ctx.term,
+    calendar: ctx.activeCalendar,
+    todayStr
+  });
+
+  const classesWithEnrollmentCounts = scope.allowedClasses
+    .filter((c) => !qSchoolId || c.schoolId === qSchoolId)
+    .map((c) => ({
+      id: c.id,
+      name: c.name,
+      schoolId: c.schoolId,
+      schoolName: c.schoolName,
+      totalEnrolled: filterEnrolledStudentsForClass(studentsList, c.schoolId, c.name, c.schoolName).length
+    }));
+
+  const dashboardStats = buildSchoolDashboardStats({
+    todayDate: ctx.targetDate,
+    classes: classesWithEnrollmentCounts,
+    sessions: ctx.scopedSessions,
+    records: ctx.scopedRecords,
+    calendarMap: ctx.calendarMap,
+    academicSession: ctx.academicSession || undefined,
+    term: ctx.term || undefined
+  });
+
+  return res.json({
+    success: true,
+    calendar: ctx.activeCalendar,
+    studentSummaries,
+    classSummary,
+    paperMatrix,
+    weeklySummaries,
+    dashboardStats,
+    sessions: ctx.scopedSessions.slice(0, 100),
+    individualRecords: qStudentId ? ctx.scopedRecords : undefined
+  });
 });
 
 // Ensure unmatched /api/* endpoints always return JSON 404 rather than HTML/empty body

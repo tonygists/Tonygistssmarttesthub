@@ -127,7 +127,109 @@ export async function ensureSupportTables(db: D1Database): Promise<void> {
         )
       `),
       db.prepare(`CREATE INDEX IF NOT EXISTS idx_countdown_status ON countdown_events(status, is_active)`),
-      db.prepare(`CREATE INDEX IF NOT EXISTS idx_countdown_default ON countdown_events(is_default)`)
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_countdown_default ON countdown_events(is_default)`),
+      db.prepare(`
+        CREATE TABLE IF NOT EXISTS student_attendance_sessions (
+          id TEXT PRIMARY KEY,
+          school_id TEXT NOT NULL DEFAULT '',
+          school_name TEXT DEFAULT '',
+          class_id TEXT NOT NULL DEFAULT '',
+          class_name TEXT NOT NULL DEFAULT '',
+          academic_session TEXT NOT NULL DEFAULT '',
+          term TEXT NOT NULL DEFAULT '',
+          attendance_date TEXT NOT NULL,
+          teacher_id TEXT DEFAULT '',
+          marked_by_email TEXT NOT NULL DEFAULT '',
+          marked_by_name TEXT DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'submitted',
+          submitted_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          total_enrolled INTEGER NOT NULL DEFAULT 0,
+          total_present INTEGER NOT NULL DEFAULT 0,
+          total_absent INTEGER NOT NULL DEFAULT 0,
+          total_late INTEGER NOT NULL DEFAULT 0,
+          total_excused INTEGER NOT NULL DEFAULT 0,
+          notes TEXT DEFAULT '',
+          metadata_json TEXT DEFAULT '{}',
+          UNIQUE(school_id, class_id, academic_session, term, attendance_date)
+        )
+      `),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_stu_att_sess_lookup ON student_attendance_sessions(school_id, class_id, attendance_date)`),
+      db.prepare(`
+        CREATE TABLE IF NOT EXISTS student_attendance_records (
+          id TEXT PRIMARY KEY,
+          session_id TEXT NOT NULL DEFAULT '',
+          school_id TEXT NOT NULL DEFAULT '',
+          school_name TEXT DEFAULT '',
+          class_id TEXT NOT NULL DEFAULT '',
+          class_name TEXT NOT NULL DEFAULT '',
+          academic_session TEXT NOT NULL DEFAULT '',
+          term TEXT NOT NULL DEFAULT '',
+          attendance_date TEXT NOT NULL,
+          student_id TEXT NOT NULL,
+          student_reg_number TEXT DEFAULT '',
+          student_name TEXT NOT NULL DEFAULT '',
+          student_email TEXT DEFAULT '',
+          status TEXT NOT NULL DEFAULT 'P',
+          remarks TEXT DEFAULT '',
+          marked_by TEXT NOT NULL DEFAULT '',
+          marked_by_name TEXT DEFAULT '',
+          updated_by TEXT DEFAULT '',
+          updated_by_name TEXT DEFAULT '',
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          client_mutation_id TEXT DEFAULT '',
+          metadata_json TEXT DEFAULT '{}',
+          UNIQUE(school_id, class_id, academic_session, term, attendance_date, student_id)
+        )
+      `),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_stu_att_rec_class_date ON student_attendance_records(school_id, class_id, attendance_date)`),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_stu_att_rec_student ON student_attendance_records(student_id, attendance_date)`),
+      db.prepare(`
+        CREATE TABLE IF NOT EXISTS student_attendance_audit_logs (
+          id TEXT PRIMARY KEY,
+          record_id TEXT NOT NULL DEFAULT '',
+          session_id TEXT NOT NULL DEFAULT '',
+          school_id TEXT NOT NULL DEFAULT '',
+          class_id TEXT NOT NULL DEFAULT '',
+          academic_session TEXT NOT NULL DEFAULT '',
+          term TEXT NOT NULL DEFAULT '',
+          attendance_date TEXT NOT NULL DEFAULT '',
+          student_id TEXT NOT NULL DEFAULT '',
+          student_name TEXT DEFAULT '',
+          student_reg_number TEXT DEFAULT '',
+          previous_status TEXT,
+          new_status TEXT NOT NULL,
+          corrected_by_email TEXT NOT NULL DEFAULT '',
+          corrected_by_name TEXT DEFAULT '',
+          corrected_at TEXT NOT NULL,
+          reason TEXT DEFAULT '',
+          action_type TEXT NOT NULL DEFAULT 'correct',
+          metadata_json TEXT DEFAULT '{}'
+        )
+      `),
+      db.prepare(`CREATE INDEX IF NOT EXISTS idx_stu_att_audit_lookup ON student_attendance_audit_logs(school_id, class_id, corrected_at)`),
+      db.prepare(`
+        CREATE TABLE IF NOT EXISTS school_academic_calendars (
+          id TEXT PRIMARY KEY,
+          school_id TEXT NOT NULL DEFAULT '',
+          school_name TEXT DEFAULT '',
+          academic_session TEXT NOT NULL DEFAULT '',
+          term TEXT NOT NULL DEFAULT '',
+          opening_date TEXT DEFAULT '',
+          closing_date TEXT DEFAULT '',
+          weekend_days_json TEXT DEFAULT '[0,6]',
+          public_holidays_json TEXT DEFAULT '[]',
+          school_holidays_json TEXT DEFAULT '[]',
+          special_non_school_days_json TEXT DEFAULT '[]',
+          allow_student_view INTEGER NOT NULL DEFAULT 1,
+          low_attendance_threshold REAL NOT NULL DEFAULT 75,
+          updated_by TEXT DEFAULT '',
+          updated_at TEXT NOT NULL,
+          metadata_json TEXT DEFAULT '{}',
+          UNIQUE(school_id, academic_session, term)
+        )
+      `)
     ];
 
     if (typeof db.batch === 'function') {
@@ -3746,6 +3848,548 @@ export async function saveCountdownPermissionsMapD1(
     .run();
   return permissions;
 }
+
+// ==========================================
+// 📒 DIGITAL STUDENT ATTENDANCE REGISTER D1 HELPERS
+// ==========================================
+
+function mapStudentAttendanceSessionRow(row: any) {
+  if (!row) return null;
+  const meta = safeJsonParse(row.metadata_json, {});
+  return {
+    ...meta,
+    id: String(row.id || ''),
+    schoolId: String(row.school_id || ''),
+    schoolName: String(row.school_name || ''),
+    classId: String(row.class_id || ''),
+    className: String(row.class_name || ''),
+    academicSession: String(row.academic_session || ''),
+    term: String(row.term || ''),
+    attendanceDate: String(row.attendance_date || ''),
+    teacherId: String(row.teacher_id || ''),
+    markedByEmail: String(row.marked_by_email || ''),
+    markedByName: String(row.marked_by_name || ''),
+    status: row.status === 'corrected' ? 'corrected' : 'submitted',
+    submittedAt: String(row.submitted_at || ''),
+    updatedAt: String(row.updated_at || ''),
+    totalEnrolled: Number(row.total_enrolled || 0),
+    totalPresent: Number(row.total_present || 0),
+    totalAbsent: Number(row.total_absent || 0),
+    totalLate: Number(row.total_late || 0),
+    totalExcused: Number(row.total_excused || 0),
+    notes: String(row.notes || '')
+  };
+}
+
+function mapStudentAttendanceRecordRow(row: any) {
+  if (!row) return null;
+  const meta = safeJsonParse(row.metadata_json, {});
+  return {
+    ...meta,
+    id: String(row.id || ''),
+    sessionId: String(row.session_id || ''),
+    schoolId: String(row.school_id || ''),
+    schoolName: String(row.school_name || ''),
+    classId: String(row.class_id || ''),
+    className: String(row.class_name || ''),
+    academicSession: String(row.academic_session || ''),
+    term: String(row.term || ''),
+    attendanceDate: String(row.attendance_date || ''),
+    studentId: String(row.student_id || ''),
+    studentRegNumber: String(row.student_reg_number || ''),
+    studentName: String(row.student_name || ''),
+    studentEmail: String(row.student_email || '').toLowerCase().trim(),
+    status: (['P', 'A', 'L', 'E'].includes(String(row.status)) ? String(row.status) : 'P') as 'P' | 'A' | 'L' | 'E',
+    remarks: String(row.remarks || ''),
+    markedBy: String(row.marked_by || ''),
+    markedByName: String(row.marked_by_name || ''),
+    updatedBy: String(row.updated_by || ''),
+    updatedByName: String(row.updated_by_name || ''),
+    createdAt: String(row.created_at || ''),
+    updatedAt: String(row.updated_at || ''),
+    clientMutationId: String(row.client_mutation_id || '')
+  };
+}
+
+function mapStudentAttendanceAuditRow(row: any) {
+  if (!row) return null;
+  const meta = safeJsonParse(row.metadata_json, {});
+  return {
+    ...meta,
+    id: String(row.id || ''),
+    recordId: String(row.record_id || ''),
+    sessionId: String(row.session_id || ''),
+    schoolId: String(row.school_id || ''),
+    classId: String(row.class_id || ''),
+    academicSession: String(row.academic_session || ''),
+    term: String(row.term || ''),
+    attendanceDate: String(row.attendance_date || ''),
+    studentId: String(row.student_id || ''),
+    studentName: String(row.student_name || ''),
+    studentRegNumber: String(row.student_reg_number || ''),
+    previousStatus: row.previous_status || null,
+    newStatus: String(row.new_status || 'P'),
+    correctedByEmail: String(row.corrected_by_email || ''),
+    correctedByName: String(row.corrected_by_name || ''),
+    correctedAt: String(row.corrected_at || ''),
+    reason: String(row.reason || ''),
+    actionType: String(row.action_type || 'correct')
+  };
+}
+
+function mapSchoolCalendarRow(row: any) {
+  if (!row) return null;
+  const meta = safeJsonParse(row.metadata_json, {});
+  const weekends = safeJsonParse(row.weekend_days_json, [0, 6]);
+  return {
+    ...meta,
+    id: String(row.id || ''),
+    schoolId: String(row.school_id || ''),
+    schoolName: String(row.school_name || ''),
+    academicSession: String(row.academic_session || ''),
+    term: String(row.term || ''),
+    openingDate: String(row.opening_date || ''),
+    closingDate: String(row.closing_date || ''),
+    weekendDays: Array.isArray(weekends) ? weekends.map(Number) : [0, 6],
+    publicHolidays: safeJsonParse(row.public_holidays_json, []),
+    schoolHolidays: safeJsonParse(row.school_holidays_json, []),
+    specialNonSchoolDays: safeJsonParse(row.special_non_school_days_json, []),
+    allowStudentView: Number(row.allow_student_view) !== 0,
+    lowAttendanceThreshold: Number(row.low_attendance_threshold || 75),
+    updatedBy: String(row.updated_by || ''),
+    updatedAt: String(row.updated_at || '')
+  };
+}
+
+export async function listStudentAttendanceSessionsD1(
+  db: D1Database,
+  filters: { schoolId?: string; classId?: string; academicSession?: string; term?: string; date?: string } = {}
+): Promise<any[]> {
+  await ensureSupportTables(db);
+  const clauses: string[] = [];
+  const binds: any[] = [];
+  if (filters.schoolId) {
+    clauses.push('school_id = ?');
+    binds.push(filters.schoolId);
+  }
+  if (filters.classId) {
+    clauses.push('class_id = ?');
+    binds.push(filters.classId);
+  }
+  if (filters.academicSession) {
+    clauses.push('academic_session = ?');
+    binds.push(filters.academicSession);
+  }
+  if (filters.term) {
+    clauses.push('term = ?');
+    binds.push(filters.term);
+  }
+  if (filters.date) {
+    clauses.push('attendance_date = ?');
+    binds.push(filters.date);
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const sql = `SELECT * FROM student_attendance_sessions ${whereSql} ORDER BY attendance_date DESC, updated_at DESC`;
+  try {
+    const res = await db.prepare(sql).bind(...binds).all<any>();
+    return (res.results || []).map(mapStudentAttendanceSessionRow).filter(Boolean);
+  } catch (err) {
+    console.warn('[D1 STU ATT SESSIONS WARNING]', err);
+    return [];
+  }
+}
+
+export async function listStudentAttendanceRecordsD1(
+  db: D1Database,
+  filters: {
+    schoolId?: string;
+    classId?: string;
+    academicSession?: string;
+    term?: string;
+    attendanceDate?: string;
+    studentId?: string;
+    studentEmail?: string;
+  } = {}
+): Promise<any[]> {
+  await ensureSupportTables(db);
+  const clauses: string[] = [];
+  const binds: any[] = [];
+  if (filters.schoolId) {
+    clauses.push('school_id = ?');
+    binds.push(filters.schoolId);
+  }
+  if (filters.classId) {
+    clauses.push('class_id = ?');
+    binds.push(filters.classId);
+  }
+  if (filters.academicSession) {
+    clauses.push('academic_session = ?');
+    binds.push(filters.academicSession);
+  }
+  if (filters.term) {
+    clauses.push('term = ?');
+    binds.push(filters.term);
+  }
+  if (filters.attendanceDate) {
+    clauses.push('attendance_date = ?');
+    binds.push(filters.attendanceDate);
+  }
+  if (filters.studentId) {
+    clauses.push('student_id = ?');
+    binds.push(filters.studentId);
+  }
+  if (filters.studentEmail) {
+    clauses.push('LOWER(student_email) = ?');
+    binds.push(filters.studentEmail.toLowerCase().trim());
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  const sql = `SELECT * FROM student_attendance_records ${whereSql} ORDER BY attendance_date ASC, student_name ASC`;
+  try {
+    const res = await db.prepare(sql).bind(...binds).all<any>();
+    return (res.results || []).map(mapStudentAttendanceRecordRow).filter(Boolean);
+  } catch (err) {
+    console.warn('[D1 STU ATT RECORDS WARNING]', err);
+    return [];
+  }
+}
+
+export async function getStudentAttendanceRecordByIdD1(db: D1Database, id: string): Promise<any | null> {
+  if (!id) return null;
+  await ensureSupportTables(db);
+  try {
+    const row = await db.prepare('SELECT * FROM student_attendance_records WHERE id = ? LIMIT 1').bind(id).first<any>();
+    return mapStudentAttendanceRecordRow(row);
+  } catch {
+    return null;
+  }
+}
+
+export async function getStudentAttendanceSessionByIdD1(db: D1Database, id: string): Promise<any | null> {
+  if (!id) return null;
+  await ensureSupportTables(db);
+  try {
+    const row = await db.prepare('SELECT * FROM student_attendance_sessions WHERE id = ? LIMIT 1').bind(id).first<any>();
+    return mapStudentAttendanceSessionRow(row);
+  } catch {
+    return null;
+  }
+}
+
+export async function saveStudentAttendanceBatchD1(
+  db: D1Database,
+  session: any,
+  records: any[],
+  auditLogs: any[]
+): Promise<void> {
+  await ensureSupportTables(db);
+  const stmts: D1PreparedStatement[] = [];
+
+  stmts.push(
+    db.prepare(`
+      INSERT INTO student_attendance_sessions (
+        id, school_id, school_name, class_id, class_name, academic_session, term,
+        attendance_date, teacher_id, marked_by_email, marked_by_name, status,
+        submitted_at, updated_at, total_enrolled, total_present, total_absent,
+        total_late, total_excused, notes, metadata_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(school_id, class_id, academic_session, term, attendance_date) DO UPDATE SET
+        status = excluded.status,
+        updated_at = excluded.updated_at,
+        total_enrolled = excluded.total_enrolled,
+        total_present = excluded.total_present,
+        total_absent = excluded.total_absent,
+        total_late = excluded.total_late,
+        total_excused = excluded.total_excused,
+        notes = excluded.notes,
+        metadata_json = excluded.metadata_json
+    `).bind(
+      String(session.id),
+      String(session.schoolId || ''),
+      String(session.schoolName || ''),
+      String(session.classId || ''),
+      String(session.className || ''),
+      String(session.academicSession || ''),
+      String(session.term || ''),
+      String(session.attendanceDate || ''),
+      String(session.teacherId || ''),
+      String(session.markedByEmail || ''),
+      String(session.markedByName || ''),
+      String(session.status || 'submitted'),
+      String(session.submittedAt || new Date().toISOString()),
+      String(session.updatedAt || new Date().toISOString()),
+      Number(session.totalEnrolled || 0),
+      Number(session.totalPresent || 0),
+      Number(session.totalAbsent || 0),
+      Number(session.totalLate || 0),
+      Number(session.totalExcused || 0),
+      String(session.notes || ''),
+      '{}'
+    )
+  );
+
+  for (const r of records) {
+    stmts.push(
+      db.prepare(`
+        INSERT INTO student_attendance_records (
+          id, session_id, school_id, school_name, class_id, class_name, academic_session,
+          term, attendance_date, student_id, student_reg_number, student_name, student_email,
+          status, remarks, marked_by, marked_by_name, updated_by, updated_by_name,
+          created_at, updated_at, client_mutation_id, metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(school_id, class_id, academic_session, term, attendance_date, student_id) DO UPDATE SET
+          session_id = excluded.session_id,
+          status = excluded.status,
+          remarks = excluded.remarks,
+          updated_by = excluded.updated_by,
+          updated_by_name = excluded.updated_by_name,
+          updated_at = excluded.updated_at,
+          client_mutation_id = excluded.client_mutation_id
+      `).bind(
+        String(r.id),
+        String(r.sessionId || session.id),
+        String(r.schoolId || ''),
+        String(r.schoolName || ''),
+        String(r.classId || ''),
+        String(r.className || ''),
+        String(r.academicSession || ''),
+        String(r.term || ''),
+        String(r.attendanceDate || ''),
+        String(r.studentId || ''),
+        String(r.studentRegNumber || ''),
+        String(r.studentName || ''),
+        String(r.studentEmail || '').toLowerCase().trim(),
+        String(r.status || 'P'),
+        String(r.remarks || ''),
+        String(r.markedBy || ''),
+        String(r.markedByName || ''),
+        String(r.updatedBy || ''),
+        String(r.updatedByName || ''),
+        String(r.createdAt || new Date().toISOString()),
+        String(r.updatedAt || new Date().toISOString()),
+        String(r.clientMutationId || ''),
+        '{}'
+      )
+    );
+  }
+
+  for (const log of auditLogs) {
+    stmts.push(
+      db.prepare(`
+        INSERT OR IGNORE INTO student_attendance_audit_logs (
+          id, record_id, session_id, school_id, class_id, academic_session, term,
+          attendance_date, student_id, student_name, student_reg_number, previous_status,
+          new_status, corrected_by_email, corrected_by_name, corrected_at, reason,
+          action_type, metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        String(log.id),
+        String(log.recordId || ''),
+        String(log.sessionId || ''),
+        String(log.schoolId || ''),
+        String(log.classId || ''),
+        String(log.academicSession || ''),
+        String(log.term || ''),
+        String(log.attendanceDate || ''),
+        String(log.studentId || ''),
+        String(log.studentName || ''),
+        String(log.studentRegNumber || ''),
+        log.previousStatus ?? null,
+        String(log.newStatus || 'P'),
+        String(log.correctedByEmail || ''),
+        String(log.correctedByName || ''),
+        String(log.correctedAt || new Date().toISOString()),
+        String(log.reason || ''),
+        String(log.actionType || 'correct'),
+        '{}'
+      )
+    );
+  }
+
+  if (typeof db.batch === 'function' && stmts.length > 0) {
+    // Execute in chunks of 40 statements to respect D1 batch limits
+    for (let i = 0; i < stmts.length; i += 40) {
+      await db.batch(stmts.slice(i, i + 40));
+    }
+  } else {
+    for (const s of stmts) {
+      await s.run();
+    }
+  }
+}
+
+export async function deleteStudentAttendanceSessionD1(
+  db: D1Database,
+  session: any,
+  auditLogs: any[]
+): Promise<void> {
+  await ensureSupportTables(db);
+  const stmts: D1PreparedStatement[] = [
+    db.prepare('DELETE FROM student_attendance_records WHERE session_id = ?').bind(String(session.id)),
+    db.prepare('DELETE FROM student_attendance_sessions WHERE id = ?').bind(String(session.id))
+  ];
+  for (const log of auditLogs) {
+    stmts.push(
+      db.prepare(`
+        INSERT OR IGNORE INTO student_attendance_audit_logs (
+          id, record_id, session_id, school_id, class_id, academic_session, term,
+          attendance_date, student_id, student_name, student_reg_number, previous_status,
+          new_status, corrected_by_email, corrected_by_name, corrected_at, reason,
+          action_type, metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).bind(
+        String(log.id),
+        String(log.recordId || ''),
+        String(log.sessionId || ''),
+        String(log.schoolId || ''),
+        String(log.classId || ''),
+        String(log.academicSession || ''),
+        String(log.term || ''),
+        String(log.attendanceDate || ''),
+        String(log.studentId || ''),
+        String(log.studentName || ''),
+        String(log.studentRegNumber || ''),
+        log.previousStatus ?? null,
+        String(log.newStatus || 'DELETED'),
+        String(log.correctedByEmail || ''),
+        String(log.correctedByName || ''),
+        String(log.correctedAt || new Date().toISOString()),
+        String(log.reason || ''),
+        'delete',
+        '{}'
+      )
+    );
+  }
+  if (typeof db.batch === 'function') {
+    for (let i = 0; i < stmts.length; i += 40) {
+      await db.batch(stmts.slice(i, i + 40));
+    }
+  } else {
+    for (const s of stmts) await s.run();
+  }
+}
+
+export async function listStudentAttendanceAuditLogsD1(
+  db: D1Database,
+  filters: { schoolId?: string; classId?: string; studentId?: string } = {}
+): Promise<any[]> {
+  await ensureSupportTables(db);
+  const clauses: string[] = [];
+  const binds: any[] = [];
+  if (filters.schoolId) {
+    clauses.push('school_id = ?');
+    binds.push(filters.schoolId);
+  }
+  if (filters.classId) {
+    clauses.push('class_id = ?');
+    binds.push(filters.classId);
+  }
+  if (filters.studentId) {
+    clauses.push('student_id = ?');
+    binds.push(filters.studentId);
+  }
+  const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+  try {
+    const res = await db
+      .prepare(`SELECT * FROM student_attendance_audit_logs ${whereSql} ORDER BY corrected_at DESC LIMIT 500`)
+      .bind(...binds)
+      .all<any>();
+    return (res.results || []).map(mapStudentAttendanceAuditRow).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export async function listSchoolAcademicCalendarsD1(db: D1Database, schoolId?: string): Promise<any[]> {
+  await ensureSupportTables(db);
+  try {
+    const sql = schoolId
+      ? 'SELECT * FROM school_academic_calendars WHERE school_id = ? ORDER BY academic_session DESC, term ASC'
+      : 'SELECT * FROM school_academic_calendars ORDER BY academic_session DESC, term ASC';
+    const stmt = schoolId ? db.prepare(sql).bind(schoolId) : db.prepare(sql);
+    const res = await stmt.all<any>();
+    return (res.results || []).map(mapSchoolCalendarRow).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+export async function upsertSchoolAcademicCalendarD1(db: D1Database, cal: any): Promise<any> {
+  await ensureSupportTables(db);
+  await db
+    .prepare(`
+      INSERT INTO school_academic_calendars (
+        id, school_id, school_name, academic_session, term, opening_date, closing_date,
+        weekend_days_json, public_holidays_json, school_holidays_json,
+        special_non_school_days_json, allow_student_view, low_attendance_threshold,
+        updated_by, updated_at, metadata_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(school_id, academic_session, term) DO UPDATE SET
+        opening_date = excluded.opening_date,
+        closing_date = excluded.closing_date,
+        weekend_days_json = excluded.weekend_days_json,
+        public_holidays_json = excluded.public_holidays_json,
+        school_holidays_json = excluded.school_holidays_json,
+        special_non_school_days_json = excluded.special_non_school_days_json,
+        allow_student_view = excluded.allow_student_view,
+        low_attendance_threshold = excluded.low_attendance_threshold,
+        updated_by = excluded.updated_by,
+        updated_at = excluded.updated_at
+    `)
+    .bind(
+      String(cal.id),
+      String(cal.schoolId || ''),
+      String(cal.schoolName || ''),
+      String(cal.academicSession || ''),
+      String(cal.term || ''),
+      String(cal.openingDate || ''),
+      String(cal.closingDate || ''),
+      JSON.stringify(cal.weekendDays || [0, 6]),
+      JSON.stringify(cal.publicHolidays || []),
+      JSON.stringify(cal.schoolHolidays || []),
+      JSON.stringify(cal.specialNonSchoolDays || []),
+      cal.allowStudentView === false ? 0 : 1,
+      Number(cal.lowAttendanceThreshold || 75),
+      String(cal.updatedBy || ''),
+      String(cal.updatedAt || new Date().toISOString()),
+      '{}'
+    )
+    .run();
+  return cal;
+}
+
+export async function getAttendancePermissionsMapD1(db: D1Database): Promise<Record<string, string[]>> {
+  await ensureSupportTables(db);
+  try {
+    const row = await db
+      .prepare("SELECT data_json FROM generic_documents WHERE path = '_student_attendance_config/permissions' LIMIT 1")
+      .first<any>();
+    if (row?.data_json) {
+      const parsed = safeJsonParse(row.data_json, {});
+      if (parsed && typeof parsed.permissions === 'object' && parsed.permissions !== null) {
+        return parsed.permissions;
+      }
+    }
+  } catch {}
+  return {};
+}
+
+export async function saveAttendancePermissionsMapD1(
+  db: D1Database,
+  permissions: Record<string, string[]>,
+  updatedBy: string
+): Promise<Record<string, string[]>> {
+  await ensureSupportTables(db);
+  const now = new Date().toISOString();
+  await db
+    .prepare(
+      `INSERT OR REPLACE INTO generic_documents (path, collection_name, doc_id, data_json, updated_at)
+       VALUES ('_student_attendance_config/permissions', '_student_attendance_config', 'permissions', ?, ?)`
+    )
+    .bind(JSON.stringify({ permissions, updatedAt: now, updatedBy }), now)
+    .run();
+  return permissions;
+}
+
 
 
 
