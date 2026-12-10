@@ -23,36 +23,7 @@ import {
 import { CBTUser, Exam, Question, ExamResult, AttendanceRecord, Student, isTheoryAnswerCorrect, Certificate, EDUCATION_LEVEL_GROUPS, isStudentEligibleForExam } from '../types';
 import { uploadToR2 } from '../services/r2-client';
 import { getAuthHeaders } from '../services/firestore-adapter';
-
-async function loadImageAsDataUrl(src?: string): Promise<{ dataUrl: string; format: 'JPEG' | 'PNG' } | null> {
-  if (!src) return null;
-  const trimmed = src.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('data:image/')) {
-    return {
-      dataUrl: trimmed,
-      format: trimmed.toLowerCase().startsWith('data:image/png') ? 'PNG' : 'JPEG'
-    };
-  }
-  try {
-    const res = await fetch(trimmed);
-    if (!res.ok) return null;
-    const blob = await res.blob();
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('Failed to load image'));
-      reader.readAsDataURL(blob);
-    });
-    if (!dataUrl.startsWith('data:image/')) return null;
-    return {
-      dataUrl,
-      format: dataUrl.toLowerCase().startsWith('data:image/png') || blob.type.includes('png') ? 'PNG' : 'JPEG'
-    };
-  } catch {
-    return null;
-  }
-}
+import { buildCertificatePdfDoc, loadImageAsDataUrl } from '../utils/certificatePdf';
 import { 
   BookOpen, 
   Bell,
@@ -76,7 +47,9 @@ import {
   GraduationCap,
   PlusCircle,
   Search,
-  Video
+  Video,
+  AlertTriangle,
+  ShieldAlert
 } from 'lucide-react';
 import { StudentClassroomList } from './classroom/StudentClassroomList';
 import { LiveClassroomRoom } from './classroom/LiveClassroomRoom';
@@ -360,8 +333,40 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
 
   const certScale = Math.min(1, Math.max(0.3, (certContainerWidth - 32) / 800));
 
-  const certPhotoForModal = selectedCertForView?.studentPassportPhoto || studentProfile?.passportPhoto;
-  const certSignatureForModal = selectedCertForView?.studentSignature || studentProfile?.signature;
+  const certPhotoCandidates = Array.from(
+    new Set(
+      [
+        selectedCertForView?.studentPassportPhoto,
+        studentProfile?.passportPhoto,
+        studentUser?.passportPhoto
+      ]
+        .map((v) => String(v || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const certSignatureCandidates = Array.from(
+    new Set(
+      [
+        selectedCertForView?.studentSignature,
+        studentProfile?.signature,
+        studentUser?.signature
+      ]
+        .map((v) => String(v || '').trim())
+        .filter(Boolean)
+    )
+  );
+  const [certPhotoFallbackIdx, setCertPhotoFallbackIdx] = useState(0);
+  const [certSigFallbackIdx, setCertSigFallbackIdx] = useState(0);
+  const [certSchoolLogoError, setCertSchoolLogoError] = useState(false);
+
+  useEffect(() => {
+    setCertPhotoFallbackIdx(0);
+    setCertSigFallbackIdx(0);
+    setCertSchoolLogoError(false);
+  }, [selectedCertForView?.id]);
+
+  const certPhotoForModal = certPhotoCandidates[certPhotoFallbackIdx] || '';
+  const certSignatureForModal = certSignatureCandidates[certSigFallbackIdx] || '';
 
   // Certificate Request Submission
   const handleRequestCertificateSubmit = async (e: React.FormEvent) => {
@@ -532,6 +537,17 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
   const hasRegisteredActiveSession = useRef<boolean>(false);
   const isSubmittingRef = useRef<boolean>(false);
   const selfSubmittedRef = useRef<boolean>(false);
+  const cheatingWarningsRef = useRef<number>(0);
+  const isTerminatedRef = useRef<boolean>(false);
+  const lastBreachAtRef = useRef<number>(0);
+  const proctorListenersCleanupRef = useRef<(() => void) | null>(null);
+  const [proctorNoticeModal, setProctorNoticeModal] = useState<{
+    kind: 'warning' | 'terminated' | 'supervisor' | 'info';
+    title: string;
+    message: string;
+    warnings?: number;
+    maxWarnings?: number;
+  } | null>(null);
 
   // Daily attendance lock checker
   const todayStr = new Date().toISOString().split('T')[0];
@@ -963,12 +979,19 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
     setAttendanceIsError(false);
     try {
       const attId = `att_${studentUser.uid}_${todayStr}`;
-      const record: AttendanceRecord = {
+      const normalizedEmail = String(studentUser.email || '').toLowerCase().trim();
+      const record: AttendanceRecord & { uid?: string } = {
         id: attId,
         date: todayStr,
+        uid: studentUser.uid,
         studentId: studentUser.uid,
-        studentName: studentUser.name,
-        studentEmail: studentUser.email,
+        regNumber: studentProfile?.studentId || studentUser.regNumber || '',
+        studentName: studentProfile?.fullName || studentUser.name,
+        studentEmail: normalizedEmail,
+        userType: 'student',
+        role: 'student',
+        schoolId: studentProfile?.schoolId || studentUser.schoolId || '',
+        schoolName: studentProfile?.schoolName || studentUser.schoolName || '',
         signInTime: new Date().toISOString(),
         status: 'online'
       };
@@ -984,10 +1007,24 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
     }
   };
 
+  const clearExamLocalCaches = () => {
+    localStorage.removeItem(`cbt_active_exam_id_${studentUser.uid}`);
+    localStorage.removeItem(`cbt_exam_end_timestamp_${studentUser.uid}`);
+    localStorage.removeItem(`cbt_active_exam_${studentUser.uid}`);
+    localStorage.removeItem(`cbt_active_exam_questions_${studentUser.uid}`);
+    localStorage.removeItem(`cbt_exam_responses_${studentUser.uid}`);
+  };
+
   // Check if there is an active incomplete CBT session on load for the student
   useEffect(() => {
     const resumeExamId = localStorage.getItem(`cbt_active_exam_id_${studentUser.uid}`);
     if (resumeExamId) {
+      // Do not resume an exam that already has a submitted or terminated result
+      if (results.some((r) => r.examId === resumeExamId)) {
+        clearExamLocalCaches();
+        return;
+      }
+
       const endTimestamp = Number(localStorage.getItem(`cbt_exam_end_timestamp_${studentUser.uid}`));
       const now = Date.now();
       const remaining = Math.floor((endTimestamp - now) / 1000);
@@ -1007,6 +1044,10 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
             }
             isSubmittingRef.current = false;
             selfSubmittedRef.current = false;
+            isTerminatedRef.current = false;
+            cheatingWarningsRef.current = 0;
+            lastBreachAtRef.current = 0;
+            setCheatingWarningsCount(0);
             setIsExamMode(true);
             console.log(`CBT automatic secure resume activated. Seconds remaining: ${remaining}`);
           }
@@ -1015,24 +1056,38 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
         }
       } else {
         // If expired during departure, clear cache silently
-        localStorage.removeItem(`cbt_active_exam_id_${studentUser.uid}`);
-        localStorage.removeItem(`cbt_exam_end_timestamp_${studentUser.uid}`);
-        localStorage.removeItem(`cbt_active_exam_${studentUser.uid}`);
-        localStorage.removeItem(`cbt_active_exam_questions_${studentUser.uid}`);
-        localStorage.removeItem(`cbt_exam_responses_${studentUser.uid}`);
+        clearExamLocalCaches();
       }
     }
-  }, [studentUser.uid]);
+  }, [studentUser.uid, results]);
+
+  // Guard against active session staying open if an authoritative result already exists
+  useEffect(() => {
+    if (isExamMode && activeExam && !isSubmittingRef.current && results.some((r) => r.examId === activeExam.id)) {
+      teardownProctoringLockdown();
+      clearExamLocalCaches();
+      setIsExamMode(false);
+    }
+  }, [results, isExamMode, activeExam]);
 
   // Sync exam response choices live to lock answer state
   useEffect(() => {
-    if (isExamMode && activeExam) {
+    if (isExamMode && activeExam && !isTerminatedRef.current) {
       localStorage.setItem(`cbt_exam_responses_${studentUser.uid}`, JSON.stringify(studentResponses));
     }
   }, [studentResponses, isExamMode, activeExam, studentUser.uid]);
 
   // Initiate dynamic exam session
   const startExam = async (exam: Exam) => {
+    if (hasResultOfExam(exam.id)) {
+      clearExamLocalCaches();
+      setProctorNoticeModal({
+        kind: 'info',
+        title: 'Assessment Already Recorded',
+        message: 'This examination session has already been finalized and recorded on your account.'
+      });
+      return;
+    }
     try {
       setLoading(true);
       // Pull questions for that specific exam
@@ -1094,6 +1149,11 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       setQuizSubmitted(null);
       isSubmittingRef.current = false;
       selfSubmittedRef.current = false;
+      isTerminatedRef.current = false;
+      cheatingWarningsRef.current = 0;
+      lastBreachAtRef.current = 0;
+      setCheatingWarningsCount(0);
+      setProctorNoticeModal(null);
       setIsExamMode(true);
       
       // Wire up monitoring streams if required on launch
@@ -1181,11 +1241,21 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
     const unsubscribeSession = onSnapshot(sessionDocRef, (snap) => {
       // ONLY trigger the supervisor dismissal if we have successfully registered the session document at least once.
       // This defends against race conditions during starting/resuming exams where onSnapshot hears about doc lack of existence prior to sync finish.
-      if (hasRegisteredActiveSession.current && !snap.exists() && !isDismissed && !selfSubmittedRef.current) {
+      if (hasRegisteredActiveSession.current && !snap.exists() && !isDismissed && !selfSubmittedRef.current && !isTerminatedRef.current) {
         isDismissed = true;
+        isTerminatedRef.current = true;
+        teardownProctoringLockdown();
         console.warn("Session document was deleted by Admin. Terminating exam.");
-        alert("🚨 EXAM SESSION TERMINATED BY SUPERVISOR\n\nYour active session has been administratively terminated or closed by the supervisor desk. Your current answers will be submitted automatically.");
-        submitExamResults();
+        setProctorNoticeModal({
+          kind: 'supervisor',
+          title: 'EXAM SESSION TERMINATED BY SUPERVISOR',
+          message: 'Your active session has been administratively terminated or closed by the supervisor desk. Your current answers will be submitted automatically.'
+        });
+        submitExamResults({
+          terminated: true,
+          terminationReason: 'Session terminated by supervisor desk',
+          securityViolationsCount: cheatingWarningsRef.current
+        });
       }
     }, (err) => {
       console.warn("Error listening to session document: ", err);
@@ -1197,7 +1267,7 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
   // Exam session clock loop
   useEffect(() => {
     if (!isExamMode || secondsRemaining <= 0) {
-      if (isExamMode && secondsRemaining === 0) {
+      if (isExamMode && secondsRemaining === 0 && !isSubmittingRef.current) {
         // Auto-submit immediately on timeout
         console.log("Timer expired, triggering auto-submit");
         submitExamResults();
@@ -1236,13 +1306,21 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
   // Per-question timer countdown loop
   useEffect(() => {
     if (!isExamMode || questionSecondsRemaining === null || questionSecondsRemaining <= 0) {
-      if (isExamMode && questionSecondsRemaining === 0) {
+      if (isExamMode && questionSecondsRemaining === 0 && !isSubmittingRef.current && !isTerminatedRef.current) {
         console.log("Question timer expired");
         if (currentQuestionIdx < examQuestions.length - 1) {
-          alert("Time's up for this question! Advancing automatically.");
+          setProctorNoticeModal({
+            kind: 'info',
+            title: 'Question Time Elapsed',
+            message: "Time's up for this question. Advancing to the next question automatically."
+          });
           setCurrentQuestionIdx(prev => prev + 1);
         } else {
-          alert("Time's up for the final question. Auto-submitting the exam!");
+          setProctorNoticeModal({
+            kind: 'info',
+            title: 'Final Question Time Elapsed',
+            message: "Time's up for the final question. Your exam is being submitted automatically."
+          });
           submitExamResults();
         }
       }
@@ -1263,52 +1341,128 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
     return () => clearInterval(timer);
   }, [isExamMode, questionSecondsRemaining, currentQuestionIdx, examQuestions.length]);
 
+  const teardownProctoringLockdown = () => {
+    if (proctorListenersCleanupRef.current) {
+      try {
+        proctorListenersCleanupRef.current();
+      } catch {}
+      proctorListenersCleanupRef.current = null;
+    }
+    if (typeof document !== 'undefined' && document.fullscreenElement) {
+      document.exitFullscreen().catch(() => {});
+    }
+    setIsFullScreenActive(false);
+    setCameraStream((prev) => {
+      if (prev) prev.getTracks().forEach((track) => track.stop());
+      return null;
+    });
+    setMicStream((prev) => {
+      if (prev) prev.getTracks().forEach((track) => track.stop());
+      return null;
+    });
+  };
+
   // Tab deviation / Browser lockdown cheating detector hook
   useEffect(() => {
-    if (!isExamMode || !activeExam) return;
+    if (!isExamMode || !activeExam) {
+      if (proctorListenersCleanupRef.current) {
+        proctorListenersCleanupRef.current();
+        proctorListenersCleanupRef.current = null;
+      }
+      return;
+    }
 
-    const isLockdownActive = activeExam.isFullScreen || 
+    const isLockdownActive = activeExam.isFullScreen ||
       (activeExam.isProctored && activeExam.proctoringConfig?.browserLockdown);
 
     if (!isLockdownActive) return;
 
-    const handleVisibilityChange = () => {
-      if (document.hidden) {
-        setCheatingWarningsCount(prev => {
-          const updated = prev + 1;
-          alert(`⚠️ SECURITY BREACH DETECTED!\n\nTab switches or loss of browser focus are strictly forbidden during this proctored lockdown exam.\n\nWarning ${updated} of 3. Reaching 3 warnings will result in automated exam termination.`);
-          if (updated >= 3) {
-            alert("❌ EXAM TERMINATED!\n\nDue to multiple security lockdown breaches, your exam session has been terminated and recorded. Your current answers will be submitted immediately.");
-            submitExamResults();
-          }
-          return updated;
+    const recordLockdownBreach = (sourceTitle: string, sourceBody: string) => {
+      if (
+        isTerminatedRef.current ||
+        isSubmittingRef.current ||
+        selfSubmittedRef.current ||
+        !isExamMode
+      ) {
+        return;
+      }
+      const nowMs = Date.now();
+      // Coalesce simultaneous visibilitychange + blur firing for the same switch event
+      if (nowMs - lastBreachAtRef.current < 1200) {
+        return;
+      }
+      lastBreachAtRef.current = nowMs;
+
+      const updated = cheatingWarningsRef.current + 1;
+      cheatingWarningsRef.current = updated;
+      setCheatingWarningsCount(updated);
+
+      if (updated >= 3) {
+        isTerminatedRef.current = true;
+        teardownProctoringLockdown();
+        setProctorNoticeModal({
+          kind: 'terminated',
+          title: 'EXAM TERMINATED!',
+          message:
+            'Due to multiple security lockdown breaches, your exam session has been terminated and recorded. Your current answers will be submitted immediately.',
+          warnings: updated,
+          maxWarnings: 3
+        });
+        submitExamResults({
+          terminated: true,
+          terminationReason: 'Multiple security lockdown breaches',
+          securityViolationsCount: updated
+        });
+      } else {
+        setProctorNoticeModal({
+          kind: 'warning',
+          title: sourceTitle,
+          message: `${sourceBody}\n\nWarning ${updated} of 3. Reaching 3 warnings will result in automated exam termination.`,
+          warnings: updated,
+          maxWarnings: 3
         });
       }
     };
 
+    const handleVisibilityChange = () => {
+      if (document.hidden) {
+        recordLockdownBreach(
+          'SECURITY BREACH DETECTED!',
+          'Tab switches or loss of browser focus are strictly forbidden during this proctored lockdown exam.'
+        );
+      }
+    };
+
     const handleBlur = () => {
-      setCheatingWarningsCount(prev => {
-        const updated = prev + 1;
-        alert(`⚠️ FOCUS DEVIATION DETECTED!\n\nYou have clicked outside of the exam environment or opened another application. This is a proctoring violation.\n\nWarning ${updated} of 3. Reaching 3 warnings will result in automated exam termination.`);
-        if (updated >= 3) {
-          alert("❌ EXAM TERMINATED!\n\nDue to multiple security lockdown breaches, your exam session has been terminated and recorded. Your current answers will be submitted immediately.");
-          submitExamResults();
-        }
-        return updated;
-      });
+      recordLockdownBreach(
+        'FOCUS DEVIATION DETECTED!',
+        'You have clicked outside of the exam environment or opened another application. This is a proctoring violation.'
+      );
     };
 
     document.addEventListener('visibilitychange', handleVisibilityChange);
     window.addEventListener('blur', handleBlur);
 
-    return () => {
+    const cleanup = () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('blur', handleBlur);
     };
+    proctorListenersCleanupRef.current = cleanup;
+
+    return () => {
+      cleanup();
+      if (proctorListenersCleanupRef.current === cleanup) {
+        proctorListenersCleanupRef.current = null;
+      }
+    };
   }, [isExamMode, activeExam]);
 
-  // Submit test scoring
-  const submitExamResults = async () => {
+  // Submit test scoring (idempotent, non-blocking, teardown-first)
+  const submitExamResults = async (options?: {
+    terminated?: boolean;
+    terminationReason?: string;
+    securityViolationsCount?: number;
+  }) => {
     if (!activeExam) return;
     if (isSubmittingRef.current) {
       console.warn("An exam submission is already in progress. Ignoring duplicate call.");
@@ -1316,6 +1470,11 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
     }
     isSubmittingRef.current = true;
     selfSubmittedRef.current = true;
+    const isTerminatedSubmission = Boolean(options?.terminated || isTerminatedRef.current);
+    isTerminatedRef.current = isTerminatedSubmission;
+
+    // Synchronously detach lockdown listeners & stop streams BEFORE any async awaits
+    teardownProctoringLockdown();
     setLoading(true);
 
     try {
@@ -1343,8 +1502,9 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       });
 
       const percentage = totalMaxPoints > 0 ? (finalScore / totalMaxPoints) * 100 : 0;
-      const passed = percentage >= activeExam.passingScore;
+      const passed = !isTerminatedSubmission && percentage >= activeExam.passingScore;
       const resultId = `res_${studentUser.uid}_${activeExam.id}`;
+      const nowIso = new Date().toISOString();
 
       const submittedRecord: ExamResult = {
         id: resultId,
@@ -1357,7 +1517,7 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
         score: finalScore,
         maxScore: totalMaxPoints,
         percentage,
-        submittedAt: new Date().toISOString(),
+        submittedAt: nowIso,
         passed,
         responses: currentResponses,
         isTranscriptShared: false,
@@ -1365,10 +1525,26 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
         schoolId: studentUser.schoolId || '',
         schoolName: studentUser.schoolName || '',
         resultDisplayMode: activeExam.resultDisplayMode || 'immediate',
-        resultReleaseTime: activeExam.resultReleaseTime || ''
+        resultReleaseTime: activeExam.resultReleaseTime || '',
+        status: isTerminatedSubmission ? 'terminated' : 'completed',
+        terminated: isTerminatedSubmission,
+        terminationReason: options?.terminationReason || (isTerminatedSubmission ? 'Multiple security lockdown breaches' : ''),
+        securityViolationsCount: options?.securityViolationsCount ?? cheatingWarningsRef.current,
+        ...(isTerminatedSubmission ? { terminatedAt: nowIso } : {})
       };
 
-      await setDoc(doc(db, 'exam_results', resultId), submittedRecord);
+      let finalPersistedRecord: ExamResult = submittedRecord;
+      try {
+        await setDoc(doc(db, 'exam_results', resultId), submittedRecord);
+      } catch (writeErr: any) {
+        // If server guarded against double submission (409), load the finalized result record
+        const existingSnap = await getDoc(doc(db, 'exam_results', resultId)).catch(() => null);
+        if (existingSnap && existingSnap.exists()) {
+          finalPersistedRecord = { ...existingSnap.data() as ExamResult, id: existingSnap.id };
+        } else {
+          throw writeErr;
+        }
+      }
 
       // Clean up active session from Firestore
       try {
@@ -1378,14 +1554,13 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       }
 
       // Clean up secure localStorage state caches upon successful submission
-      localStorage.removeItem(`cbt_active_exam_id_${studentUser.uid}`);
-      localStorage.removeItem(`cbt_exam_end_timestamp_${studentUser.uid}`);
-      localStorage.removeItem(`cbt_active_exam_${studentUser.uid}`);
-      localStorage.removeItem(`cbt_active_exam_questions_${studentUser.uid}`);
-      localStorage.removeItem(`cbt_exam_responses_${studentUser.uid}`);
+      clearExamLocalCaches();
 
-      setQuizSubmitted(submittedRecord);
+      setStudentActiveTab('dashboard');
+      setQuizSubmitted(finalPersistedRecord);
       setIsExamMode(false);
+      cheatingWarningsRef.current = 0;
+      setCheatingWarningsCount(0);
 
       // Dispatch automated exam completion notifications to candidate & admin
       getAuthHeaders(true)
@@ -1431,26 +1606,14 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
           }).catch(() => {});
         })
         .catch(() => {});
-
-      // System Lockdown stream cleanup releases
-      if (document.fullscreenElement) {
-        document.exitFullscreen().catch(err => console.log("Exit fullscreen err", err));
-      }
-      setIsFullScreenActive(false);
-      setCheatingWarningsCount(0);
-
-      if (cameraStream) {
-        cameraStream.getTracks().forEach(track => track.stop());
-        setCameraStream(null);
-      }
-      if (micStream) {
-        micStream.getTracks().forEach(track => track.stop());
-        setMicStream(null);
-      }
     } catch (err: any) {
       isSubmittingRef.current = false;
       selfSubmittedRef.current = false;
-      alert('Submitting exam failed: ' + err.message);
+      setProctorNoticeModal({
+        kind: 'info',
+        title: 'Submission Error',
+        message: 'Submitting exam encountered an error: ' + (err?.message || 'Network error. Please retry.')
+      });
     } finally {
       setLoading(false);
     }
@@ -3024,13 +3187,23 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                 const isReleased = !quizSubmitted.resultDisplayMode || 
                   quizSubmitted.resultDisplayMode === 'immediate' || 
                   (quizSubmitted.resultDisplayMode === 'scheduled' && quizSubmitted.resultReleaseTime && new Date().getTime() >= new Date(quizSubmitted.resultReleaseTime).getTime());
+                const isTerminatedResult = Boolean(quizSubmitted.terminated || quizSubmitted.status === 'terminated');
+                const safePct = Number.isFinite(Number(quizSubmitted.percentage)) ? Number(quizSubmitted.percentage) : 0;
                 
                 return (
-                  <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-5" id="post-test-review">
+                  <div className={`bg-white p-6 rounded-2xl border shadow-sm space-y-5 ${isTerminatedResult ? 'border-rose-200' : 'border-slate-200'}`} id="post-test-review">
                     <div className="text-center space-y-1">
-                      <span className="text-3xl">🎉</span>
-                      <h3 className="font-bold text-slate-900 text-base">Assessment Sheet Submitted Successfully!</h3>
-                      <p className="text-[10px] text-slate-400 font-mono">Automated Academic Evaluation System</p>
+                      <span className="text-3xl">{isTerminatedResult ? '🛑' : '🎉'}</span>
+                      <h3 className={`font-bold text-base ${isTerminatedResult ? 'text-rose-800' : 'text-slate-900'}`}>
+                        {isTerminatedResult
+                          ? 'Exam Session Terminated & Submitted'
+                          : 'Assessment Sheet Submitted Successfully!'}
+                      </h3>
+                      <p className="text-[10px] text-slate-400 font-mono">
+                        {isTerminatedResult
+                          ? `Termination Recorded: ${quizSubmitted.terminationReason || 'Multiple security lockdown breaches'}`
+                          : 'Automated Academic Evaluation System'}
+                      </p>
                     </div>
 
                     {isReleased ? (
@@ -3043,8 +3216,8 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                         </div>
                         <div className="p-3 border text-slate-700 rounded-xl bg-slate-50/50 border-slate-200">
                           <span className="text-[10px] text-slate-400 font-mono uppercase block tracking-wider font-bold">Status</span>
-                          <span className={`text-base font-extrabold mt-1 block ${quizSubmitted.passed ? 'text-green-600' : 'text-rose-650'}`}>
-                            {quizSubmitted.passed ? 'PASS ✔️' : 'FAIL ❌'} ({quizSubmitted.percentage.toFixed(0)}%)
+                          <span className={`text-base font-extrabold mt-1 block ${isTerminatedResult ? 'text-rose-700' : quizSubmitted.passed ? 'text-green-600' : 'text-rose-650'}`}>
+                            {isTerminatedResult ? 'TERMINATED' : quizSubmitted.passed ? 'PASS ✔️' : 'FAIL ❌'} ({safePct.toFixed(0)}%)
                           </span>
                         </div>
                       </div>
@@ -3055,7 +3228,9 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                         </div>
                         <h4 className="font-extrabold text-indigo-900 text-xs uppercase tracking-wide">Detailed Scorecard Locked</h4>
                         <p className="text-[11px] text-indigo-700 leading-normal font-sans">
-                          Thank you for completing this assessment. The examiner has restricted immediate result display for this test:
+                          {isTerminatedResult
+                            ? 'Your terminated examination session has been recorded and submitted. The examiner has restricted immediate result display for this test:'
+                            : 'Thank you for completing this assessment. The examiner has restricted immediate result display for this test:'}
                         </p>
                         <div className="text-[10px] font-bold text-indigo-800 bg-indigo-100/75 border border-indigo-200/50 rounded-lg py-1.5 px-3 inline-block mt-1 font-mono">
                           {quizSubmitted.resultDisplayMode === 'hidden' 
@@ -3651,8 +3826,10 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                                       {userResult ? (
                                         <div className="flex border border-slate-100 p-2 bg-slate-50/50 rounded-lg items-center justify-between text-xs font-semibold">
                                           <span className="font-mono uppercase text-slate-400 text-[9px]">Grade Status:</span>
-                                          <span className={`${userResult.passed ? 'text-green-600 font-bold' : 'text-red-500 font-bold'}`}>
-                                            {userResult.passed ? 'PASS ✓' : 'FAIL ✗'} ({userResult.percentage.toFixed(0)}%)
+                                          <span className={`${(userResult.terminated || userResult.status === 'terminated') ? 'text-rose-700 font-bold' : userResult.passed ? 'text-green-600 font-bold' : 'text-red-500 font-bold'}`}>
+                                            {(userResult.terminated || userResult.status === 'terminated')
+                                              ? 'TERMINATED'
+                                              : `${userResult.passed ? 'PASS ✓' : 'FAIL ✗'} (${Number(userResult.percentage ?? 0).toFixed(0)}%)`}
                                           </span>
                                         </div>
                                       ) : (
@@ -4298,18 +4475,23 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
 
                     {/* Certified Receipts List */}
                     <div className="space-y-2 max-h-52 overflow-y-auto pr-0.5">
-                      {studentFeesSummary?.transactions && studentFeesSummary.transactions.length > 0 ? (
-                        studentFeesSummary.transactions.map((tx: any) => (
+                      {Array.isArray(studentFeesSummary?.transactions) && studentFeesSummary.transactions.length > 0 ? (
+                        studentFeesSummary.transactions.map((tx: any, idx: number) => {
+                          const safeRef = String(tx?.reference || tx?.id || 'TX');
+                          const safeAmount = Number(tx?.amountPaid ?? tx?.amount ?? 0);
+                          const safeDateObj = new Date(tx?.createdAt || tx?.paidAt || Date.now());
+                          const safeDateStr = Number.isNaN(safeDateObj.getTime()) ? '—' : safeDateObj.toLocaleDateString();
+                          return (
                           <div
-                            key={tx.id || tx.reference}
+                            key={tx?.id || tx?.reference || idx}
                             className="p-2.5 rounded-lg border border-slate-150 bg-slate-50/50 hover:bg-indigo-50/40 hover:border-indigo-200 transition-all text-xs space-y-2"
                           >
                             <div className="flex justify-between items-start">
                               <div>
-                                <span className="font-mono font-bold text-indigo-600 text-[11px] block">{tx.receiptNumber || 'RCP-' + tx.reference.slice(-6)}</span>
-                                <span className="text-[9px] text-slate-400 font-mono">{new Date(tx.createdAt || Date.now()).toLocaleDateString()} &bull; {tx.reference}</span>
+                                <span className="font-mono font-bold text-indigo-600 text-[11px] block">{tx?.receiptNumber || 'RCP-' + safeRef.slice(-6)}</span>
+                                <span className="text-[9px] text-slate-400 font-mono">{safeDateStr} &bull; {safeRef}</span>
                               </div>
-                              <span className="font-mono font-black text-slate-900 text-xs">₦{Number(tx.amountPaid || tx.amount || 0).toLocaleString()}</span>
+                              <span className="font-mono font-black text-slate-900 text-xs">₦{(Number.isFinite(safeAmount) ? safeAmount : 0).toLocaleString()}</span>
                             </div>
 
                             <div className="flex items-center gap-1.5 pt-1 border-t border-slate-150/70">
@@ -4352,7 +4534,8 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                               )}
                             </div>
                           </div>
-                        ))
+                          );
+                        })
                       ) : (
                         <p className="text-[10px] text-slate-400 text-center font-mono py-3">No payment receipts logged yet.</p>
                       )}
@@ -5443,15 +5626,16 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                     <span className="text-[6px] font-mono font-bold uppercase text-amber-800/80 tracking-wider">SCAN TO VERIFY</span>
                   </div>
 
-                  {/* Student Photo (Passport Photograph) */}
+                  {/* Student Photo (Passport Photograph with fallback & clean error suppression) */}
                   {certPhotoForModal && (
                     <div className="absolute top-8 right-8 flex flex-col items-center space-y-1 z-10">
                       <div className="h-16 w-16 bg-white rounded-lg border-2 border-amber-800/70 p-0.5 shadow-md overflow-hidden flex items-center justify-center">
                         <img 
                           src={certPhotoForModal} 
                           alt="Candidate Photo" 
-                          className="h-full w-full object-cover rounded-md"
+                          className="h-full w-full object-contain rounded-md"
                           referrerPolicy="no-referrer"
+                          onError={() => setCertPhotoFallbackIdx((prev) => prev + 1)}
                         />
                       </div>
                       <span className="text-[6px] font-mono font-bold uppercase text-amber-800/80 tracking-wider">VERIFIED CANDIDATE</span>
@@ -5463,10 +5647,11 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                     <div className="flex flex-col justify-center items-center gap-1">
                       <div className="flex justify-center items-center gap-1.5">
                         <img 
-                          src={selectedCertForView.schoolLogo || logoUrl} 
+                          src={!certSchoolLogoError && selectedCertForView.schoolLogo ? selectedCertForView.schoolLogo : logoUrl} 
                           alt="School Seal" 
-                          className="h-10 w-10 object-cover rounded-full border border-amber-600"
+                          className="h-10 w-10 object-contain rounded-full border border-amber-600 bg-white"
                           referrerPolicy="no-referrer"
+                          onError={() => setCertSchoolLogoError(true)}
                         />
                         <span className="font-mono text-[10px] font-bold text-amber-800 uppercase tracking-widest">
                           {selectedCertForView.schoolName || studentProfile?.schoolName || studentUser?.schoolName || 'TONYGISTS SMART TEST HUB'}
@@ -5523,7 +5708,7 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                     <div className="text-right">
                       <span className="text-slate-400 block uppercase font-sans text-[8px] font-black">Issue Timestamp</span>
                       <span className="font-extrabold text-slate-750">
-                        {new Date(selectedCertForView.issueDate).toLocaleDateString()}
+                        {new Date(selectedCertForView.issueDate || Date.now()).toLocaleDateString()}
                       </span>
                     </div>
                   </div>
@@ -5536,14 +5721,15 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                       <strong className="text-slate-600 font-extrabold select-all block truncate">{selectedCertForView.certificateNumber}</strong>
                     </div>
 
-                    {/* Center-Left: Student Handwritten Signature */}
+                    {/* Center-Left: Student Handwritten Signature (with fallback & clean blank line) */}
                     <div className="flex flex-col items-center justify-end min-h-[42px] w-[20%] text-center">
                       {certSignatureForModal ? (
                         <img 
                           src={certSignatureForModal} 
                           alt="Candidate Signature" 
-                          className="h-7 max-w-[85px] object-contain mb-0.5"
+                          className="h-8 max-w-[96px] object-contain mb-0.5"
                           referrerPolicy="no-referrer"
+                          onError={() => setCertSigFallbackIdx((prev) => prev + 1)}
                         />
                       ) : (
                         <div className="h-7 w-20 border-b border-dashed border-slate-300 mb-0.5"></div>
@@ -5583,228 +5769,11 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                 type="button"
                 onClick={async () => {
                   if (!selectedCertForView) return;
-
-                  let qrCodeBase64 = '';
-                  try {
-                    const qrUrl = `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(`${window.location.origin}/?verifyCert=${selectedCertForView.id}`)}`;
-                    const res = await fetch(qrUrl);
-                    if (res.ok) {
-                      const blob = await res.blob();
-                      qrCodeBase64 = await new Promise<string>((resolve, reject) => {
-                        const reader = new FileReader();
-                        reader.onloadend = () => resolve(reader.result as string);
-                        reader.onerror = reject;
-                        reader.readAsDataURL(blob);
-                      });
-                    }
-                  } catch (err) {
-                    console.error("Failed to fetch certificate verification QR code:", err);
-                  }
-
-                  const [loadedCertPhoto, loadedCertSig] = await Promise.all([
-                    loadImageAsDataUrl(certPhotoForModal),
-                    loadImageAsDataUrl(certSignatureForModal)
-                  ]);
-
-                  const doc = new jsPDF({
-                    orientation: 'l',
-                    unit: 'mm',
-                    format: 'a4'
+                  const doc = await buildCertificatePdfDoc(selectedCertForView, {
+                    studentPassportPhoto: studentProfile?.passportPhoto || studentUser?.passportPhoto,
+                    studentSignature: studentProfile?.signature || studentUser?.signature,
+                    schoolLogo: selectedCertForView.schoolLogo
                   });
-
-                  // Outermost golden/bronze double border
-                  doc.setDrawColor(146, 64, 14); // #92400e (amber-800)
-                  doc.setLineWidth(1.5);
-                  doc.rect(10, 10, 277, 190);
-
-                  doc.setDrawColor(217, 119, 6); // #d97706 (amber-600)
-                  doc.setLineWidth(0.5);
-                  doc.rect(13, 13, 271, 184);
-
-                  // Warm cream/parchment background fill
-                  doc.setFillColor(255, 254, 252);
-                  doc.rect(14, 14, 269, 182, 'F');
-
-                  // Vintage Corner L-Accents
-                  doc.setDrawColor(146, 64, 14);
-                  doc.setLineWidth(1);
-                  // Top-left
-                  doc.line(16, 16, 24, 16);
-                  doc.line(16, 16, 16, 24);
-                  // Top-right
-                  doc.line(281, 16, 273, 16);
-                  doc.line(281, 16, 281, 24);
-                  // Bottom-left
-                  doc.line(16, 194, 24, 194);
-                  doc.line(16, 194, 16, 186);
-                  // Bottom-right
-                  doc.line(281, 194, 273, 194);
-                  doc.line(281, 194, 281, 186);
-
-                  // Academy logo placement
-                  if (logoUrl) {
-                    try {
-                      doc.addImage(logoUrl, 'JPEG', 143.5, 18, 10, 10);
-                    } catch (err) {
-                      console.error("Failed to add logo image to certificate PDF:", err);
-                    }
-                  }
-
-                  // 1. Academy / School Title
-                  const certSchoolHeading = (selectedCertForView.schoolName || studentProfile?.schoolName || studentUser?.schoolName || 'TONYGISTS SMART TEST HUB').toUpperCase();
-                  doc.setFont('Helvetica', 'bold');
-                  doc.setFontSize(10);
-                  doc.setTextColor(146, 64, 14); // amber-800
-                  doc.text(certSchoolHeading, 148.5, 33, { align: 'center' });
-                  if (selectedCertForView.schoolAddress) {
-                    doc.setFont('Helvetica', 'normal');
-                    doc.setFontSize(7);
-                    doc.setTextColor(100, 116, 139);
-                    doc.text(selectedCertForView.schoolAddress, 148.5, 38, { align: 'center' });
-                  }
-
-                  // 2. Certificate Title
-                  doc.setFont('Helvetica', 'bold');
-                  doc.setFontSize(26);
-                  doc.setTextColor(120, 53, 4); // #78350f (amber-900)
-                  doc.text('Certificate of Achievement', 148.5, 46, { align: 'center' });
-
-                  // 3. Conferred Subtitle
-                  doc.setFont('Helvetica', 'bold');
-                  doc.setFontSize(8);
-                  doc.setTextColor(180, 83, 9); // amber-700
-                  doc.text('THIS OFFICIAL CREDENTIAL IS PROUDLY CONFERRED UPON', 148.5, 56, { align: 'center' });
-
-                  // 4. Candidate Name
-                  doc.setFont('Helvetica', 'bold');
-                  doc.setFontSize(22);
-                  doc.setTextColor(15, 23, 42); // slate-900
-                  doc.text(selectedCertForView.studentName, 148.5, 73, { align: 'center' });
-
-                  // Golden separator line
-                  doc.setDrawColor(245, 158, 11); // amber-500
-                  doc.setLineWidth(0.5);
-                  doc.line(80, 77, 217, 77);
-
-                  // 5. Contact Index
-                  doc.setFont('Helvetica', 'normal');
-                  doc.setFontSize(9);
-                  doc.setTextColor(100, 116, 139); // slate-500
-                  doc.text('Candidate student under index: ' + selectedCertForView.studentEmail, 148.5, 83, { align: 'center' });
-
-                  // 6. Subtext block
-                  doc.setFont('Helvetica', 'normal');
-                  doc.setFontSize(9.5);
-                  doc.setTextColor(71, 85, 105); // slate-600
-                  doc.text('having successfully completed the prescribed course of studies and demonstrated advanced', 148.5, 95, { align: 'center' });
-                  doc.text('competence in the computer-based academic evaluation of', 148.5, 101, { align: 'center' });
-
-                  // 7. Course Subject Title (Bold)
-                  doc.setFont('Helvetica', 'bold');
-                  doc.setFontSize(15);
-                  doc.setTextColor(15, 23, 42);
-                  doc.text(selectedCertForView.courseTitle.toUpperCase(), 148.5, 113, { align: 'center' });
-
-                  // 8. Performance and Timestamp Box Row
-                  doc.setFillColor(254, 252, 243); // warm light amber fill
-                  doc.setDrawColor(254, 243, 199); // border
-                  doc.setLineWidth(0.5);
-                  doc.rect(58.5, 121, 180, 20, 'FD');
-
-                  // Column 1: Score
-                  doc.setFont('Helvetica', 'normal'); doc.setFontSize(7); doc.setTextColor(100, 116, 139);
-                  doc.text('SCORE CONFERRED', 88.5, 126, { align: 'center' });
-                  doc.setFont('Helvetica', 'bold'); doc.setFontSize(11); doc.setTextColor(16, 185, 129);
-                  doc.text(selectedCertForView.scorePercent ? selectedCertForView.scorePercent + '%' : 'N/A', 88.5, 136, { align: 'center' });
-
-                  // Column 2: Grade
-                  doc.setFont('Helvetica', 'normal'); doc.setFontSize(7); doc.setTextColor(100, 116, 139);
-                  doc.text('GRADE AWARDED', 148.5, 126, { align: 'center' });
-                  doc.setFont('Helvetica', 'bold'); doc.setFontSize(11); doc.setTextColor(180, 83, 9);
-                  doc.text(selectedCertForView.grade || 'PASSED', 148.5, 136, { align: 'center' });
-
-                  // Column 3: Timestamp
-                  doc.setFont('Helvetica', 'normal'); doc.setFontSize(7); doc.setTextColor(100, 116, 139);
-                  doc.text('ISSUE TIMESTAMP', 208.5, 126, { align: 'center' });
-                  doc.setFont('Helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(15, 23, 42);
-                  doc.text(new Date(selectedCertForView.issueDate).toLocaleDateString(), 208.5, 136, { align: 'center' });
-
-                  // 9. Student Passport Photo Placement
-                  if (loadedCertPhoto) {
-                    try {
-                      doc.addImage(loadedCertPhoto.dataUrl, loadedCertPhoto.format, 240, 20, 28, 28);
-                      doc.setDrawColor(180, 83, 9);
-                      doc.setLineWidth(0.75);
-                      doc.rect(240, 20, 28, 28);
-                      
-                      doc.setFont('Helvetica', 'bold');
-                      doc.setFontSize(5);
-                      doc.setTextColor(180, 83, 9);
-                      doc.text('VERIFIED CANDIDATE', 254, 51, { align: 'center' });
-                    } catch (photoErr) {
-                      console.error("Could not add photo to PDF:", photoErr);
-                    }
-                  }
-
-                  // 9.5 Verification QR Code (Barcode) Placement
-                  if (qrCodeBase64) {
-                    try {
-                      doc.addImage(qrCodeBase64, 'JPEG', 20, 20, 28, 28);
-                      doc.setDrawColor(180, 83, 9);
-                      doc.setLineWidth(0.75);
-                      doc.rect(20, 20, 28, 28);
-                      
-                      doc.setFont('Helvetica', 'bold');
-                      doc.setFontSize(5);
-                      doc.setTextColor(180, 83, 9);
-                      doc.text('SCAN TO VERIFY', 34, 51, { align: 'center' });
-                    } catch (qrErr) {
-                      console.error("Could not add QR code to PDF:", qrErr);
-                    }
-                  }
-
-                  // 10. Bottom Verification Serial (Left)
-                  doc.setFont('Helvetica', 'bold'); doc.setFontSize(7); doc.setTextColor(148, 163, 184);
-                  doc.text('VERIFICATION REFERENCE', 22, 172);
-                  doc.setFont('Courier', 'bold'); doc.setFontSize(9); doc.setTextColor(30, 41, 59);
-                  doc.text(selectedCertForView.certificateNumber, 22, 178);
-
-                  // 11. Student Handwritten Signature (Middle Left)
-                  doc.setFont('Helvetica', 'bold'); doc.setFontSize(7); doc.setTextColor(148, 163, 184);
-                  doc.text('CANDIDATE STUDENT', 110, 172, { align: 'center' });
-                  if (loadedCertSig) {
-                    try {
-                      doc.addImage(loadedCertSig.dataUrl, loadedCertSig.format, 95, 154, 30, 11);
-                    } catch (sigErr) {
-                      console.error("Could not add student signature to PDF:", sigErr);
-                    }
-                  } else {
-                    doc.setDrawColor(226, 232, 240);
-                    doc.setLineWidth(0.5);
-                    doc.line(95, 165, 125, 165);
-                  }
-
-                  // 12. Gold Badge Seal (Middle Right)
-                  doc.setFillColor(245, 158, 11); // Amber-500
-                  doc.setDrawColor(180, 83, 9); // Amber-800
-                  doc.setLineWidth(0.75);
-                  doc.circle(175, 168, 10, 'FD');
-                  doc.setTextColor(255, 255, 255);
-                  doc.setFont('Helvetica', 'bold');
-                  doc.setFontSize(5);
-                  doc.text('OFFICIAL', 175, 167, { align: 'center' });
-                  doc.text('SEAL', 175, 170, { align: 'center' });
-
-                  // 13. Dean Signature (Right)
-                  doc.setFont('Helvetica', 'bold'); doc.setFontSize(7); doc.setTextColor(148, 163, 184);
-                  doc.text('DEAN OF STUDENTS', 248, 178, { align: 'center' });
-                  doc.setFont('Times', 'italic'); doc.setFontSize(11); doc.setTextColor(15, 23, 42);
-                  doc.text('Tony Gists', 248, 168, { align: 'center' });
-                  doc.setDrawColor(226, 232, 240);
-                  doc.setLineWidth(0.5);
-                  doc.line(228, 171, 268, 171);
-
-                  // Save the beautiful landscape PDF
                   doc.save(`Certificate_${selectedCertForView.certificateNumber}.pdf`);
                 }}
                 className="px-4 py-2 bg-neutral-900 border border-neutral-950 hover:bg-neutral-800 text-white font-extrabold rounded-xl text-xs transition cursor-pointer flex items-center gap-1.5 shadow-sm"
@@ -5815,17 +5784,35 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
               
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
+                  // Ensure all visible images inside printable certificate are decoded before invoking print
+                  const printRoot = document.getElementById('cbt-printable-certificate');
+                  if (printRoot) {
+                    const imgs = Array.from(printRoot.querySelectorAll('img'));
+                    await Promise.all(
+                      imgs.map((img) =>
+                        img.complete
+                          ? Promise.resolve()
+                          : new Promise<void>((resolve) => {
+                              const done = () => resolve();
+                              img.addEventListener('load', done, { once: true });
+                              img.addEventListener('error', done, { once: true });
+                              setTimeout(done, 2000);
+                            })
+                      )
+                    );
+                  }
+
                   // Dynamically insert style block to force landscape layout and suppress headers/footers
+                  const existingStyle = document.getElementById('print-certificate-landscape-style');
+                  if (existingStyle) existingStyle.remove();
                   const style = document.createElement('style');
                   style.id = 'print-certificate-landscape-style';
                   style.innerHTML = `@page { size: A4 landscape !important; margin: 0 !important; }`;
                   document.head.appendChild(style);
 
-                  // Open the native browser print dialogue
                   window.print();
 
-                  // Safely clean up the style tag once rendering has finished
                   setTimeout(() => {
                     const el = document.getElementById('print-certificate-landscape-style');
                     if (el) el.remove();
@@ -5967,6 +5954,66 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
         autoPrint={autoPrintReceipt}
         onClose={handleCloseReceiptModal}
       />
+
+      {/* Non-blocking Proctoring Warning & Termination Modal */}
+      {proctorNoticeModal && (
+        <div
+          id="proctor-notice-modal"
+          className="fixed inset-0 z-60 bg-slate-950/80 backdrop-blur-xs flex items-center justify-center p-4 print:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="proctor-notice-title"
+        >
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-2xl max-w-md w-full overflow-hidden">
+            <div
+              className={`px-5 py-4 flex items-center gap-3 border-b ${
+                proctorNoticeModal.kind === 'terminated' || proctorNoticeModal.kind === 'supervisor'
+                  ? 'bg-rose-50 border-rose-200 text-rose-900'
+                  : proctorNoticeModal.kind === 'warning'
+                  ? 'bg-amber-50 border-amber-200 text-amber-900'
+                  : 'bg-slate-50 border-slate-200 text-slate-900'
+              }`}
+            >
+              {proctorNoticeModal.kind === 'terminated' || proctorNoticeModal.kind === 'supervisor' ? (
+                <ShieldAlert className="h-6 w-6 text-rose-600 shrink-0" />
+              ) : proctorNoticeModal.kind === 'warning' ? (
+                <AlertTriangle className="h-6 w-6 text-amber-600 shrink-0" />
+              ) : (
+                <Clock className="h-6 w-6 text-slate-700 shrink-0" />
+              )}
+              <div>
+                <h3 id="proctor-notice-title" className="text-sm font-black uppercase tracking-wide">
+                  {proctorNoticeModal.title}
+                </h3>
+                {proctorNoticeModal.warnings !== undefined && proctorNoticeModal.maxWarnings !== undefined && (
+                  <p className="text-[11px] font-mono font-bold opacity-80">
+                    Security Breach Counter: {proctorNoticeModal.warnings} / {proctorNoticeModal.maxWarnings}
+                  </p>
+                )}
+              </div>
+            </div>
+            <div className="p-5 space-y-4">
+              <p className="text-xs text-slate-700 leading-relaxed whitespace-pre-line font-medium">
+                {proctorNoticeModal.message}
+              </p>
+              <div className="flex justify-end">
+                <button
+                  type="button"
+                  id="btn-proctor-notice-ok"
+                  onClick={() => setProctorNoticeModal(null)}
+                  className={`px-5 py-2 rounded-xl text-xs font-black text-white shadow-sm cursor-pointer transition ${
+                    proctorNoticeModal.kind === 'terminated' || proctorNoticeModal.kind === 'supervisor'
+                      ? 'bg-rose-600 hover:bg-rose-700'
+                      : 'bg-slate-900 hover:bg-slate-800'
+                  }`}
+                >
+                  OK
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

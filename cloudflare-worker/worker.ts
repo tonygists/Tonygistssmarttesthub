@@ -364,6 +364,10 @@ async function verifyPinSessionToken(
 
 interface WorkerAuthContext {
   uid: string;
+  canonicalUid?: string;
+  studentDocId?: string;
+  studentId?: string;
+  selfIdentifiers: string[];
   email: string;
   role: string;
   isSuperAdmin: boolean;
@@ -501,6 +505,9 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
   const isRootSuperAdmin = email === SUPER_ADMIN_EMAIL;
 
   let userRow: any = null;
+  let userDocs: any[] = [];
+  let studentDocs: any[] = [];
+  let staffDocs: any[] = [];
   let staffDoc: any = null;
   if (env.DB) {
     try {
@@ -513,7 +520,21 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
       userRow = null;
     }
     try {
-      const staffDocs = await queryCollectionD1(env.DB, 'staff', [{ type: 'where', field: 'email', op: '==', value: email }]);
+      userDocs = await queryCollectionD1(env.DB, 'users', [{ type: 'where', field: 'email', op: '==', value: email }]);
+    } catch {
+      userDocs = [];
+    }
+    try {
+      studentDocs = await queryCollectionD1(env.DB, 'students', [{ type: 'where', field: 'email', op: '==', value: email }]);
+      if (studentDocs.length === 0 && tokenInfo.uid) {
+        const directStudent = await getDocD1(env.DB, `students/${tokenInfo.uid}`);
+        if (directStudent) studentDocs.push(directStudent);
+      }
+    } catch {
+      studentDocs = [];
+    }
+    try {
+      staffDocs = await queryCollectionD1(env.DB, 'staff', [{ type: 'where', field: 'email', op: '==', value: email }]);
       if (staffDocs.length > 0) {
         staffDoc =
           staffDocs.find((s) => s.staffId && s.staffId !== 'TG/STF/2026/000001') ||
@@ -521,6 +542,7 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
           staffDocs[0];
       } else if (tokenInfo.uid) {
         staffDoc = await getDocD1(env.DB, `staff/${tokenInfo.uid}`);
+        if (staffDoc) staffDocs = [staffDoc];
       }
     } catch {
       staffDoc = null;
@@ -537,6 +559,8 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
 
   let parsedPermissions: string[] | undefined;
   let userMetaStaffId = '';
+  let userMetaRegNumber = '';
+  let userMetaFirebaseUid = '';
   if (userRow?.metadata_json && typeof userRow.metadata_json === 'string') {
     try {
       const meta = JSON.parse(userRow.metadata_json);
@@ -546,8 +570,19 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
       if (meta?.staffId) {
         userMetaStaffId = String(meta.staffId);
       }
+      if (meta?.regNumber) {
+        userMetaRegNumber = String(meta.regNumber);
+      }
+      if (meta?.firebaseUid) {
+        userMetaFirebaseUid = String(meta.firebaseUid);
+      }
     } catch {}
   }
+
+  const matchedStudent =
+    studentDocs.find((s) => s.uid === tokenInfo.uid || s.id === tokenInfo.uid) ||
+    studentDocs[0] ||
+    null;
 
   const role = isRootSuperAdmin ? 'super_admin' : String(userRow?.role || tokenInfo.role || 'student').toLowerCase();
   const isSuperAdmin = isRootSuperAdmin || role === 'super_admin' || role === 'owner';
@@ -559,13 +594,45 @@ async function resolveWorkerAuthContext(request: Request, env: Env): Promise<Wor
         ? userMetaStaffId
         : staffDoc?.staffId || userMetaStaffId || undefined;
 
+  const selfIdSet = new Set<string>();
+  const addId = (val: unknown) => {
+    const cleaned = String(val || '').trim();
+    if (cleaned) selfIdSet.add(cleaned);
+  };
+  addId(tokenInfo.uid);
+  addId(userRow?.id);
+  addId(userMetaFirebaseUid);
+  addId(userMetaRegNumber);
+  for (const u of userDocs) {
+    addId(u?.id);
+    addId(u?.uid);
+    addId(u?.firebaseUid);
+    addId(u?.regNumber);
+  }
+  for (const s of studentDocs) {
+    addId(s?.id);
+    addId(s?.uid);
+    addId(s?.studentId);
+    addId(s?.regNumber);
+  }
+  for (const st of staffDocs) {
+    addId(st?.id);
+    addId(st?.uid);
+    addId(st?.staffId);
+  }
+  addId(resolvedStaffId);
+
   return {
     uid: tokenInfo.uid,
+    canonicalUid: userRow?.id || userDocs[0]?.id || tokenInfo.uid,
+    studentDocId: matchedStudent?.id ? String(matchedStudent.id) : undefined,
+    studentId: matchedStudent?.studentId || userMetaRegNumber || undefined,
+    selfIdentifiers: Array.from(selfIdSet),
     email,
     role,
     isSuperAdmin,
     isAdmin,
-    schoolId: staffDoc?.schoolId || userRow?.school_id || userRow?.schoolId,
+    schoolId: staffDoc?.schoolId || matchedStudent?.schoolId || userRow?.school_id || userRow?.schoolId,
     staffId: resolvedStaffId,
     authMethod,
     permissions: parsedPermissions
@@ -612,7 +679,18 @@ function getCollectionRoot(path: string): string {
 function matchesAuthOwner(doc: any, authCtx?: WorkerAuthContext | null): boolean {
   if (!doc || typeof doc !== 'object' || !authCtx) return false;
   const email = String(authCtx.email || '').toLowerCase().trim();
-  const uid = String(authCtx.uid || '').trim();
+  const selfIds = new Set<string>(
+    [
+      authCtx.uid,
+      authCtx.canonicalUid,
+      authCtx.studentDocId,
+      authCtx.studentId,
+      authCtx.staffId,
+      ...(Array.isArray(authCtx.selfIdentifiers) ? authCtx.selfIdentifiers : [])
+    ]
+      .map((s) => String(s || '').trim())
+      .filter(Boolean)
+  );
   const emailFields = [
     doc.email,
     doc.studentEmail,
@@ -629,9 +707,9 @@ function matchesAuthOwner(doc: any, authCtx?: WorkerAuthContext | null): boolean
   for (const val of emailFields) {
     if (email && typeof val === 'string' && val.toLowerCase().trim() === email) return true;
   }
-  const idFields = [doc.id, doc.uid, doc.firebaseUid, doc.userId, doc.user_id, doc.staffUid];
+  const idFields = [doc.id, doc.uid, doc.firebaseUid, doc.userId, doc.user_id, doc.staffUid, doc.studentId, doc.regNumber];
   for (const val of idFields) {
-    if (uid && typeof val === 'string' && val.trim() === uid) return true;
+    if (typeof val === 'string' && selfIds.has(val.trim())) return true;
   }
   return false;
 }
@@ -2081,7 +2159,10 @@ export default {
         const safeRemarks = escapeHtml(remarks);
         const safePin = escapeHtml(pinCode);
         const safePhone = escapeHtml(phone);
-        const appUrl = escapeHtml(env.APP_URL || 'https://sth.tonygists.name.ng');
+        const rawAppOrigin = String(env.APP_URL || 'https://sth.tonygists.name.ng').trim().replace(/\/+$/, '');
+        const appOrigin = !rawAppOrigin || rawAppOrigin.includes('.run.app') ? 'https://sth.tonygists.name.ng' : rawAppOrigin;
+        const appUrl = escapeHtml(appOrigin);
+        const certDeskUrl = escapeHtml(`${appOrigin}/admin/certificates?form=certificate_requests`);
         const timestamp = escapeHtml(new Date().toUTCString());
 
         const supportFooterHtml = `
@@ -2172,7 +2253,7 @@ export default {
                   ${safeRemarks ? `<p style="margin: 4px 0;"><strong>Remarks:</strong> "${safeRemarks}"</p>` : ''}
                   <p style="margin: 4px 0;"><strong>Submitted At:</strong> ${timestamp}</p>
                 </div>
-                <p><a href="${appUrl}" style="display:inline-block;background:#0f172a;border:1px solid #f59e0b;color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-weight:bold;">Open Certificate Desk</a></p>
+                <p><a href="${certDeskUrl}" style="display:inline-block;background:#0f172a;border:1px solid #f59e0b;color:#fff;text-decoration:none;padding:10px 20px;border-radius:6px;font-weight:bold;">Open Certificate Desk</a></p>
               </div>
               ${supportFooterHtml}
             </div>
@@ -3723,9 +3804,19 @@ export default {
           if (incomingEmail && incomingEmail !== authCtx.email) {
             return { status: 403, error: 'Forbidden: attendance email must match authenticated user.' };
           }
-          const matchedStaffIds = await env.DB.prepare('SELECT student_id FROM students WHERE LOWER(email) = ? LIMIT 1').bind(authCtx.email).first<any>().catch(() => null);
-          const ownStuId = matchedStaffIds?.student_id;
-          if (incomingUid && incomingUid !== authCtx.uid && incomingUid !== ownStuId && incomingUid !== authCtx.staffId) {
+          const allowedIds = new Set<string>(
+            [
+              authCtx.uid,
+              authCtx.canonicalUid,
+              authCtx.studentDocId,
+              authCtx.studentId,
+              authCtx.staffId,
+              ...(Array.isArray(authCtx.selfIdentifiers) ? authCtx.selfIdentifiers : [])
+            ]
+              .map((v) => String(v || '').trim())
+              .filter(Boolean)
+          );
+          if (incomingUid && !allowedIds.has(incomingUid)) {
             return { status: 403, error: 'Forbidden: attendance user identifier mismatch.' };
           }
           if (!matchesAuthOwner(data, authCtx) && !existing) {
@@ -3828,11 +3919,55 @@ export default {
 
         if (OWNER_SCOPED_COLLECTIONS.has(colRoot)) {
           if (!authCtx) return { status: 401, error: 'Authentication required.' };
-          if (existing && !matchesAuthOwner(existing, authCtx) && normalized !== `active_sessions/${authCtx.uid}`) {
+          const sessionDocId = normalized.startsWith('active_sessions/') ? normalized.slice('active_sessions/'.length) : '';
+          const isOwnSessionDoc = Boolean(
+            sessionDocId &&
+            (sessionDocId === authCtx.uid || (Array.isArray(authCtx.selfIdentifiers) && authCtx.selfIdentifiers.includes(sessionDocId)))
+          );
+          if (existing && !matchesAuthOwner(existing, authCtx) && !isOwnSessionDoc) {
             return { status: 403, error: `Forbidden: cannot modify another user's ${colRoot} record.` };
           }
-          if (!existing && !matchesAuthOwner(data, authCtx) && normalized !== `active_sessions/${authCtx.uid}`) {
+          if (!existing && !matchesAuthOwner(data, authCtx) && !isOwnSessionDoc) {
             return { status: 403, error: `Forbidden: ${colRoot} record must belong to the authenticated user.` };
+          }
+
+          if (colRoot === 'exam_results' || colRoot === 'results') {
+            if (existing && (existing.submittedAt || existing.terminated || existing.status === 'terminated')) {
+              return { status: 409, error: 'Examination result is already finalized and cannot be overwritten.' };
+            }
+            const targetExamId = String(data?.examId || '').trim();
+            if (!existing && targetExamId) {
+              const allExamResults = await queryCollectionD1(env.DB, 'exam_results', [
+                { type: 'where', field: 'examId', op: '==', value: targetExamId }
+              ]).catch(() => []);
+              const alreadyFinalized = allExamResults.some(
+                (r: any) =>
+                  r &&
+                  matchesAuthOwner(r, authCtx) &&
+                  (r.submittedAt || r.terminated || r.status === 'terminated')
+              );
+              if (alreadyFinalized) {
+                return { status: 409, error: 'Examination result is already finalized and cannot be overwritten.' };
+              }
+            }
+          }
+
+          if (colRoot === 'active_sessions') {
+            const sessionExamId = String(data?.examId || '').trim();
+            if (sessionExamId) {
+              const allExamResults = await queryCollectionD1(env.DB, 'exam_results', [
+                { type: 'where', field: 'examId', op: '==', value: sessionExamId }
+              ]).catch(() => []);
+              const alreadyFinalized = allExamResults.some(
+                (r: any) =>
+                  r &&
+                  matchesAuthOwner(r, authCtx) &&
+                  (r.submittedAt || r.terminated || r.status === 'terminated')
+              );
+              if (alreadyFinalized) {
+                return { status: 409, error: 'Examination session is already finalized/terminated.' };
+              }
+            }
           }
         }
 
@@ -3842,7 +3977,12 @@ export default {
       const isNonAdminDeleteForbiddenWorker = (colRoot: string, normalized: string, existing: any, authCtx: WorkerAuthContext): boolean => {
         if (authCtx.isAdmin) return false;
         if (normalized.startsWith('students/') || normalized.startsWith('active_sessions/')) {
-          return !existing || (!matchesAuthOwner(existing, authCtx) && normalized !== `active_sessions/${authCtx.uid}`);
+          const sessionDocId = normalized.startsWith('active_sessions/') ? normalized.slice('active_sessions/'.length) : '';
+          const isOwnSessionDoc = Boolean(
+            sessionDocId &&
+            (sessionDocId === authCtx.uid || (Array.isArray(authCtx.selfIdentifiers) && authCtx.selfIdentifiers.includes(sessionDocId)))
+          );
+          return !existing || (!matchesAuthOwner(existing, authCtx) && !isOwnSessionDoc);
         }
         if (
           ADMIN_ONLY_WRITE_COLLECTIONS.has(colRoot) ||
@@ -4431,21 +4571,262 @@ export default {
 
       if (request.method === 'GET' && url.pathname.startsWith('/api/school-fees/student/')) {
         const authCtx = await resolveWorkerAuthContext(request, env);
-        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required to access student fee records.' }, 401);
 
         const targetIdent = decodeURIComponent(url.pathname.replace('/api/school-fees/student/', '')).toLowerCase().trim();
-        if (!authCtx.isAdmin && authCtx.email !== targetIdent) {
-          return jsonResponse(request, { success: false, error: 'Forbidden' }, 403);
+        const canAccessAdminFeesWorker =
+          authCtx.isSuperAdmin ||
+          (authCtx.role === 'admin' &&
+            (!authCtx.permissions ||
+              authCtx.permissions.length === 0 ||
+              authCtx.permissions.some((p) => new Set(['schoolFees', 'school_fees', 'bursary', 'finance', 'all', '*']).has(String(p)))));
+        const isSelfIdent =
+          authCtx.email === targetIdent ||
+          authCtx.selfIdentifiers.some((id) => id.toLowerCase() === targetIdent);
+
+        if (!canAccessAdminFeesWorker && !isSelfIdent) {
+          return jsonResponse(request, { success: false, error: 'Forbidden: You may only view your own fee records.' }, 403);
         }
 
-        const allTx = await queryCollectionD1(env.DB, 'feeTransactions');
-        const matching = allTx.filter(
-          (tx: any) =>
-            String(tx.studentEmail || '').toLowerCase().trim() === targetIdent ||
-            String(tx.studentId || '').toLowerCase().trim() === targetIdent ||
-            String(tx.studentIdentifier || '').toLowerCase().trim() === targetIdent
-        );
-        return jsonResponse(request, { success: true, transactions: matching });
+        const [allStudents, allUsers, allSchools, allTx, genericFeeStructs] = await Promise.all([
+          queryCollectionD1(env.DB, 'students').catch(() => []),
+          queryCollectionD1(env.DB, 'users').catch(() => []),
+          queryCollectionD1(env.DB, 'schools').catch(() => []),
+          queryCollectionD1(env.DB, 'feeTransactions').catch(() => []),
+          queryCollectionD1(env.DB, 'feeStructures').catch(() => [])
+        ]);
+
+        let sqlFeeStructs: any[] = [];
+        try {
+          const rows = await env.DB.prepare('SELECT * FROM fee_structures ORDER BY created_at DESC').all<any>();
+          sqlFeeStructs = (rows.results || []).map((r: any) => ({
+            id: r.id,
+            schoolId: r.school_id,
+            schoolName: r.school_name,
+            classLevel: r.class_level,
+            academicSession: r.academic_session,
+            term: r.term,
+            totalAmount: Number(r.total_amount || 0),
+            currency: r.currency || 'NGN',
+            items: r.items_json ? JSON.parse(r.items_json) : [],
+            categories: r.items_json ? JSON.parse(r.items_json) : [],
+            active: Boolean(r.active)
+          }));
+        } catch {
+          sqlFeeStructs = [];
+        }
+
+        const studentDoc =
+          allStudents.find(
+            (s: any) =>
+              String(s?.email || '').toLowerCase().trim() === targetIdent ||
+              String(s?.id || '').toLowerCase().trim() === targetIdent ||
+              String(s?.studentId || '').toLowerCase().trim() === targetIdent ||
+              String(s?.uid || '').toLowerCase().trim() === targetIdent
+          ) || null;
+        const userDoc =
+          allUsers.find(
+            (u: any) =>
+              String(u?.email || '').toLowerCase().trim() === targetIdent ||
+              String(u?.id || '').toLowerCase().trim() === targetIdent ||
+              String(u?.uid || '').toLowerCase().trim() === targetIdent ||
+              String(u?.regNumber || '').toLowerCase().trim() === targetIdent
+          ) || null;
+        const studentProfile = studentDoc || userDoc;
+        if (!studentProfile) {
+          return jsonResponse(request, { success: false, error: 'Student profile not found.' }, 404);
+        }
+
+        const resolvedEmail = String(
+          studentDoc?.email || userDoc?.email || (targetIdent.includes('@') ? targetIdent : authCtx.email)
+        )
+          .toLowerCase()
+          .trim();
+
+        const GENERIC_SCHOOL_IDS_WORKER = new Set([
+          '',
+          'default_school',
+          'tonygists_hub_main',
+          'org_default',
+          'general',
+          'none',
+          'null',
+          'undefined'
+        ]);
+        const isGenericHubNameWorker = (name?: string): boolean => {
+          const clean = String(name || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+          return (
+            clean === 'tonygists' ||
+            clean === 'tonygist' ||
+            clean === 'tonygistssmarttesthub' ||
+            clean === 'tonygistsmarttesthub' ||
+            clean === 'smarttesthub' ||
+            clean === 'defaultschool'
+          );
+        };
+        const isTonygistsHubSchoolDocWorker = (doc: any): boolean => {
+          if (!doc) return false;
+          const hasCustomLogo = Boolean(
+            String(doc.logo || '').trim() || String(doc.logoMetadata?.objectKey || '').trim()
+          );
+          return isGenericHubNameWorker(doc.name) && !hasCustomLogo;
+        };
+
+        const rawStudentSchoolId = String(studentDoc?.schoolId || userDoc?.schoolId || '').trim();
+        let schoolDoc: any = null;
+        if (rawStudentSchoolId && !GENERIC_SCHOOL_IDS_WORKER.has(rawStudentSchoolId.toLowerCase())) {
+          schoolDoc =
+            allSchools.find(
+              (sc: any) =>
+                sc &&
+                (String(sc.id || '').trim() === rawStudentSchoolId ||
+                  String(sc.code || '').trim() === rawStudentSchoolId)
+            ) || null;
+        }
+        if (!schoolDoc) {
+          const candidateName = String(studentDoc?.schoolName || userDoc?.schoolName || '').trim();
+          if (
+            candidateName &&
+            !isGenericHubNameWorker(candidateName) &&
+            (!rawStudentSchoolId || !GENERIC_SCHOOL_IDS_WORKER.has(rawStudentSchoolId.toLowerCase()))
+          ) {
+            const targetName = candidateName.toLowerCase();
+            schoolDoc = allSchools.find((sc: any) => sc?.name && String(sc.name).toLowerCase().trim() === targetName) || null;
+          }
+        }
+
+        const isHubAliasSchool = isTonygistsHubSchoolDocWorker(schoolDoc);
+        const isRegisteredSchool = Boolean(schoolDoc) && !isHubAliasSchool;
+        const structureSchoolId = schoolDoc ? String(schoolDoc.id || rawStudentSchoolId).trim() : '';
+        const schoolId = isRegisteredSchool ? structureSchoolId : '';
+        const schoolName = isRegisteredSchool
+          ? String(schoolDoc.name || '').trim() || 'TONYGISTS SMART TEST HUB'
+          : 'TONYGISTS SMART TEST HUB';
+
+        const classLevel =
+          studentDoc?.level || userDoc?.level || studentDoc?.classLevel || userDoc?.classLevel || 'JSS1';
+        const academicSession = '2025/2026';
+        const term = 'First Term';
+
+        const combinedStructs = [...genericFeeStructs, ...sqlFeeStructs].map((s: any) => ({
+          ...s,
+          categories: Array.isArray(s?.categories)
+            ? s.categories
+            : Array.isArray(s?.items)
+              ? s.items
+              : []
+        }));
+
+        const cleanClass = String(classLevel || '').toLowerCase().trim();
+        const cleanSession = academicSession.toLowerCase().trim();
+        const cleanTerm = term.toLowerCase().trim();
+        const targetStructSchool = structureSchoolId || schoolId;
+        let bestScore = -1;
+        let feeStructure: any = null;
+        for (const v of combinedStructs) {
+          if (!v) continue;
+          const structSchool = String(v.schoolId || '').trim();
+          const isGenericStruct = GENERIC_SCHOOL_IDS_WORKER.has(structSchool.toLowerCase());
+          if (targetStructSchool) {
+            if (!isGenericStruct && structSchool !== targetStructSchool) continue;
+          } else if (!isGenericStruct) {
+            continue;
+          }
+          const structClass = String(v.classLevel || 'All Classes').toLowerCase().trim();
+          const isClassExact = Boolean(cleanClass && structClass === cleanClass);
+          const isClassWildcard = structClass === 'all classes' || !v.classLevel;
+          if (!isClassExact && !isClassWildcard) continue;
+          if (cleanSession && v.academicSession && String(v.academicSession).toLowerCase().trim() !== cleanSession) continue;
+          if (cleanTerm && v.term && String(v.term).toLowerCase().trim() !== cleanTerm) continue;
+
+          let score = 0;
+          if (targetStructSchool && structSchool === targetStructSchool) score += 10;
+          if (isClassExact) score += 5;
+          if (cleanSession && v.academicSession) score += 2;
+          if (cleanTerm && v.term) score += 1;
+          if (score > bestScore) {
+            bestScore = score;
+            feeStructure = v;
+          }
+        }
+
+        if (!feeStructure) {
+          feeStructure = {
+            id: 'default_struct',
+            schoolId: structureSchoolId || schoolId || 'default_school',
+            academicSession,
+            term,
+            classLevel,
+            categories: [],
+            allowInstallments: true,
+            dueDate: new Date(Date.now() + 30 * 86400000).toISOString()
+          };
+        }
+
+        const categoriesArr = Array.isArray(feeStructure.categories) ? feeStructure.categories : [];
+        const totalFeeAmount =
+          categoriesArr.length > 0
+            ? categoriesArr.reduce((sum: number, c: any) => sum + (Number(c?.amount) || 0), 0)
+            : Number(feeStructure.totalAmount || 0);
+
+        const matching = allTx
+          .filter((tx: any) => {
+            const txEmail = String(tx?.studentEmail || '').toLowerCase().trim();
+            const txStuId = String(tx?.studentId || '').toLowerCase().trim();
+            const txIdent = String(tx?.studentIdentifier || '').toLowerCase().trim();
+            return (
+              (resolvedEmail && txEmail === resolvedEmail) ||
+              txEmail === targetIdent ||
+              txStuId === targetIdent ||
+              txIdent === targetIdent
+            );
+          })
+          .map((tx: any) => ({
+            ...tx,
+            schoolName: tx.schoolName || schoolName,
+            receiptPdfUrl: tx.reference
+              ? `/api/school-fees/receipt/${encodeURIComponent(String(tx.reference))}/pdf`
+              : tx.receiptPdfUrl
+          }))
+          .sort((a: any, b: any) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+
+        const isSuccessTxWorker = (tx: any) => {
+          if (!tx) return false;
+          const st = String(tx.status || '').toLowerCase().trim();
+          if (st === 'refunded' || st === 'failed' || st === 'cancelled') return false;
+          return st === 'successful' || st === 'paid' || tx.paystackVerified === true;
+        };
+        const amountPaid = matching
+          .filter(isSuccessTxWorker)
+          .reduce((sum: number, t: any) => sum + (Number(t.amountPaid || t.amount) || 0), 0);
+        const outstandingBalance = totalFeeAmount > 0 ? Math.max(0, totalFeeAmount - amountPaid) : 0;
+
+        let paymentStatus = 'Pending';
+        if (totalFeeAmount > 0 && amountPaid >= totalFeeAmount) {
+          paymentStatus = 'Paid';
+        } else if (amountPaid > 0) {
+          paymentStatus = totalFeeAmount === 0 ? 'Paid' : 'Partially Paid';
+        }
+
+        return jsonResponse(request, {
+          success: true,
+          student: {
+            name: studentDoc?.fullName || userDoc?.name || studentProfile.name || 'Student',
+            email: resolvedEmail || studentProfile.email || '',
+            regNumber: studentDoc?.studentId || userDoc?.regNumber || 'N/A',
+            classLevel,
+            department: studentDoc?.department || userDoc?.department || '',
+            schoolId,
+            schoolName,
+            isRegisteredSchool
+          },
+          feeStructure,
+          totalFeeAmount,
+          amountPaid,
+          outstandingBalance,
+          paymentStatus,
+          transactions: matching
+        });
       }
 
       if (request.method === 'GET' && url.pathname === '/api/school-fees/admin/transactions') {

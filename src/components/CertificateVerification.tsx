@@ -13,6 +13,8 @@ export default function CertificateVerification({ certId, onClose }: Certificate
   const [loading, setLoading] = useState(true);
   const [cert, setCert] = useState<Certificate | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [photoLoadError, setPhotoLoadError] = useState(false);
+  const [sigLoadError, setSigLoadError] = useState(false);
 
   useEffect(() => {
     async function fetchCertificate() {
@@ -161,13 +163,14 @@ export default function CertificateVerification({ certId, onClose }: Certificate
             </div>
 
             {/* Candidate Photo */}
-            {cert.studentPassportPhoto ? (
+            {cert.studentPassportPhoto && !photoLoadError ? (
               <div className="my-6">
                 <div className="h-24 w-24 rounded-2xl border-2 border-amber-500/50 p-1 bg-slate-900 overflow-hidden shadow-lg mx-auto flex items-center justify-center">
                   <img 
                     src={cert.studentPassportPhoto} 
                     alt="Verified Candidate Student" 
-                    className="h-full w-full object-cover rounded-xl"
+                    className="h-full w-full object-contain rounded-xl"
+                    onError={() => setPhotoLoadError(true)}
                   />
                 </div>
                 <div className="text-[9px] font-mono font-bold text-amber-500 uppercase mt-1 tracking-wider">Verified Identity Photograph</div>
@@ -206,11 +209,11 @@ export default function CertificateVerification({ certId, onClose }: Certificate
                 </div>
                 <div>
                   <span className="text-[10px] text-slate-500 uppercase font-bold block">Conferred Date</span>
-                  <span className="text-sm font-bold text-slate-200">{new Date(cert.issueDate).toLocaleDateString()}</span>
+                  <span className="text-sm font-bold text-slate-200">{new Date(cert.issueDate || Date.now()).toLocaleDateString()}</span>
                 </div>
                 <div>
                   <span className="text-[10px] text-slate-500 uppercase font-bold block">Performance Rating</span>
-                  <span className="text-sm font-bold text-emerald-400">{cert.scorePercent ? `${cert.scorePercent}%` : 'N/A'}</span>
+                  <span className="text-sm font-bold text-emerald-400">{cert.scorePercent !== undefined && cert.scorePercent !== null ? `${cert.scorePercent}%` : 'N/A'}</span>
                 </div>
                 <div>
                   <span className="text-[10px] text-slate-500 uppercase font-bold block">Academic Class Grade</span>
@@ -234,14 +237,15 @@ export default function CertificateVerification({ certId, onClose }: Certificate
                 </div>
               )}
 
-              {cert.studentSignature && (
+              {cert.studentSignature && !sigLoadError && (
                 <div className="pt-2">
                   <span className="text-[10px] text-slate-500 uppercase font-bold block mb-1">Electronic Signature</span>
-                  <div className="h-10 w-28 bg-white/5 border border-slate-800/80 p-1.5 rounded-xl flex items-center justify-center">
+                  <div className="h-10 w-28 bg-white border border-slate-800/80 p-1.5 rounded-xl flex items-center justify-center">
                     <img 
                       src={cert.studentSignature} 
                       alt="Student E-Signature" 
-                      className="h-full max-w-full object-contain invert"
+                      className="h-full max-w-full object-contain"
+                      onError={() => setSigLoadError(true)}
                     />
                   </div>
                 </div>

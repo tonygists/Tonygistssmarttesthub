@@ -1,56 +1,221 @@
 import { jsPDF } from 'jspdf';
+import QRCode from 'qrcode';
 import { Certificate } from '../types';
 // @ts-ignore
 import logoUrl from '../assets/images/tonygists_logo_1781254317413.jpg';
 
-async function loadImageAsDataUrl(src?: string): Promise<{ dataUrl: string; format: 'JPEG' | 'PNG' } | null> {
-  if (!src) return null;
-  const trimmed = src.trim();
-  if (!trimmed) return null;
-  if (trimmed.startsWith('data:image/')) {
-    return {
-      dataUrl: trimmed,
-      format: trimmed.toLowerCase().startsWith('data:image/png') ? 'PNG' : 'JPEG'
-    };
+export interface LoadedImageMetrics {
+  dataUrl: string;
+  format: 'JPEG' | 'PNG';
+  width: number;
+  height: number;
+}
+
+function getCandidateImageUrls(rawSrc?: string): string[] {
+  if (!rawSrc) return [];
+  const trimmed = String(rawSrc).trim();
+  if (!trimmed) return [];
+  if (trimmed.startsWith('data:image/') || trimmed.startsWith('blob:')) {
+    return [trimmed];
   }
+  const candidates: string[] = [trimmed];
+  if (trimmed.startsWith('/api/r2/file/') || trimmed.includes('/api/r2/file/')) {
+    const separator = trimmed.includes('?') ? '&' : '?';
+    if (!trimmed.includes('proxy=1')) {
+      candidates.push(`${trimmed}${separator}proxy=1`);
+    }
+  } else if (
+    !trimmed.startsWith('http://') &&
+    !trimmed.startsWith('https://') &&
+    !trimmed.startsWith('/')
+  ) {
+    // Raw R2 object key stored directly (e.g. "students/.../passportPhoto.jpg")
+    const r2Path = `/api/r2/file/${trimmed.replace(/^\/+/, '')}`;
+    candidates.push(r2Path, `${r2Path}?proxy=1`);
+  }
+  return Array.from(new Set(candidates));
+}
+
+async function normalizeBlobOrUrlToPngDataUrl(src: string): Promise<LoadedImageMetrics | null> {
+  if (typeof document === 'undefined' || typeof Image === 'undefined') {
+    return null;
+  }
+
+  // Try fetching bytes first (supports same-origin R2 proxy & avoids canvas CORS taint when allowed)
+  let objectUrlToRevoke: string | null = null;
+  let loadSrc = src;
+
   try {
-    const res = await fetch(trimmed);
-    if (!res.ok) return null;
-    const blob = await res.blob();
-    const dataUrl = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('Failed to read image blob'));
-      reader.readAsDataURL(blob);
+    if (!src.startsWith('data:image/') && !src.startsWith('blob:')) {
+      const res = await fetch(src, { credentials: 'include' });
+      if (res.ok) {
+        const ct = (res.headers.get('content-type') || '').toLowerCase();
+        const blob = await res.blob();
+        if (blob.size > 0 && (!ct || ct.startsWith('image/') || ct.includes('octet-stream'))) {
+          objectUrlToRevoke = URL.createObjectURL(blob);
+          loadSrc = objectUrlToRevoke;
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+
+    const metrics = await new Promise<LoadedImageMetrics | null>((resolve) => {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      const timeout = setTimeout(() => resolve(null), 6000);
+      img.onload = () => {
+        clearTimeout(timeout);
+        try {
+          const w = img.naturalWidth || img.width || 0;
+          const h = img.naturalHeight || img.height || 0;
+          if (w <= 0 || h <= 0) {
+            resolve(null);
+            return;
+          }
+          const maxDim = 900;
+          const scale = Math.min(1, maxDim / Math.max(w, h));
+          const canvas = document.createElement('canvas');
+          canvas.width = Math.max(1, Math.round(w * scale));
+          canvas.height = Math.max(1, Math.round(h * scale));
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(null);
+            return;
+          }
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+          const pngDataUrl = canvas.toDataURL('image/png');
+          resolve({
+            dataUrl: pngDataUrl,
+            format: 'PNG',
+            width: canvas.width,
+            height: canvas.height
+          });
+        } catch {
+          // If canvas export fails for any reason on a data URI, still return dataUrl directly
+          if (src.startsWith('data:image/')) {
+            resolve({
+              dataUrl: src,
+              format: src.toLowerCase().startsWith('data:image/png') ? 'PNG' : 'JPEG',
+              width: img.naturalWidth || 1,
+              height: img.naturalHeight || 1
+            });
+          } else {
+            resolve(null);
+          }
+        }
+      };
+      img.onerror = () => {
+        clearTimeout(timeout);
+        resolve(null);
+      };
+      img.src = loadSrc;
     });
-    if (!dataUrl.startsWith('data:image/')) return null;
-    return {
-      dataUrl,
-      format: dataUrl.toLowerCase().startsWith('data:image/png') || blob.type.includes('png') ? 'PNG' : 'JPEG'
-    };
+
+    return metrics;
   } catch {
     return null;
+  } finally {
+    if (objectUrlToRevoke) {
+      URL.revokeObjectURL(objectUrlToRevoke);
+    }
   }
 }
 
-export async function buildCertificatePdfDoc(cert: Partial<Certificate> & {
-  id: string;
-  studentName: string;
-  courseTitle: string;
-  certificateNumber: string;
-  issueDate: string;
-}): Promise<jsPDF> {
+export async function loadImageAsDataUrl(src?: string): Promise<LoadedImageMetrics | null> {
+  const candidates = getCandidateImageUrls(src);
+  for (const candidate of candidates) {
+    const loaded = await normalizeBlobOrUrlToPngDataUrl(candidate);
+    if (loaded) return loaded;
+  }
+  return null;
+}
+
+export async function loadFirstValidImage(sources: Array<string | undefined | null>): Promise<LoadedImageMetrics | null> {
+  const uniqueSources = Array.from(
+    new Set(sources.map((s) => String(s || '').trim()).filter(Boolean))
+  );
+  for (const src of uniqueSources) {
+    const loaded = await loadImageAsDataUrl(src);
+    if (loaded) return loaded;
+  }
+  return null;
+}
+
+function drawImageAspectFit(
+  doc: jsPDF,
+  img: LoadedImageMetrics,
+  boxX: number,
+  boxY: number,
+  boxW: number,
+  boxH: number
+): { x: number; y: number; w: number; h: number } {
+  const aspect = img.width > 0 && img.height > 0 ? img.width / img.height : 1;
+  let drawW = boxW;
+  let drawH = boxW / aspect;
+  if (drawH > boxH) {
+    drawH = boxH;
+    drawW = boxH * aspect;
+  }
+  const drawX = boxX + (boxW - drawW) / 2;
+  const drawY = boxY + (boxH - drawH) / 2;
+  doc.addImage(img.dataUrl, img.format, drawX, drawY, drawW, drawH);
+  return { x: drawX, y: drawY, w: drawW, h: drawH };
+}
+
+async function buildQrDataUrl(verifyUrl: string): Promise<LoadedImageMetrics | null> {
+  try {
+    const qrDataUrl = await QRCode.toDataURL(verifyUrl, {
+      width: 240,
+      margin: 1,
+      errorCorrectionLevel: 'M'
+    });
+    if (qrDataUrl && qrDataUrl.startsWith('data:image/')) {
+      return {
+        dataUrl: qrDataUrl,
+        format: 'PNG',
+        width: 240,
+        height: 240
+      };
+    }
+  } catch {
+    // Fallback to remote QR endpoint
+  }
+  return loadImageAsDataUrl(
+    `https://api.qrserver.com/v1/create-qr-code/?size=180x180&data=${encodeURIComponent(verifyUrl)}`
+  );
+}
+
+export interface CertificatePdfFallbackAssets {
+  studentPassportPhoto?: string;
+  studentSignature?: string;
+  schoolLogo?: string;
+}
+
+export async function buildCertificatePdfDoc(
+  cert: Partial<Certificate> & {
+    id: string;
+    studentName: string;
+    courseTitle: string;
+    certificateNumber: string;
+    issueDate: string;
+  },
+  fallbackAssets?: CertificatePdfFallbackAssets
+): Promise<jsPDF> {
   const origin =
     typeof window !== 'undefined' && window.location?.origin
       ? window.location.origin
       : 'https://sth.tonygists.name.ng';
-  const qrImageUrl = `https://api.qrserver.com/v1/create-qr-code/?size=150x150&data=${encodeURIComponent(`${origin}/?verifyCert=${cert.id}`)}`;
+  const verifyUrl = `${origin}/?verifyCert=${encodeURIComponent(cert.id)}`;
 
   const [loadedPassport, loadedSignature, loadedLogo, loadedQr] = await Promise.all([
-    loadImageAsDataUrl(cert.studentPassportPhoto),
-    loadImageAsDataUrl(cert.studentSignature),
-    loadImageAsDataUrl(logoUrl),
-    loadImageAsDataUrl(qrImageUrl)
+    loadFirstValidImage([cert.studentPassportPhoto, fallbackAssets?.studentPassportPhoto]),
+    loadFirstValidImage([cert.studentSignature, fallbackAssets?.studentSignature]),
+    loadFirstValidImage([cert.schoolLogo, fallbackAssets?.schoolLogo, logoUrl]),
+    buildQrDataUrl(verifyUrl)
   ]);
 
   const doc = new jsPDF({
@@ -84,10 +249,10 @@ export async function buildCertificatePdfDoc(cert: Partial<Certificate> & {
   doc.line(281, 194, 273, 194);
   doc.line(281, 194, 281, 186);
 
-  // Academy logo placement
+  // Academy logo placement (aspect-ratio preserved)
   if (loadedLogo) {
     try {
-      doc.addImage(loadedLogo.dataUrl, loadedLogo.format, 143.5, 18, 10, 10);
+      drawImageAspectFit(doc, loadedLogo, 142.5, 17, 12, 12);
     } catch {}
   } else if (logoUrl) {
     try {
@@ -169,12 +334,15 @@ export async function buildCertificatePdfDoc(cert: Partial<Certificate> & {
   doc.setFont('Helvetica', 'normal'); doc.setFontSize(7); doc.setTextColor(100, 116, 139);
   doc.text('ISSUE TIMESTAMP', 208.5, 126, { align: 'center' });
   doc.setFont('Helvetica', 'bold'); doc.setFontSize(10); doc.setTextColor(15, 23, 42);
-  doc.text(new Date(cert.issueDate || Date.now()).toLocaleDateString(), 208.5, 136, { align: 'center' });
+  const parsedIssue = cert.issueDate ? new Date(cert.issueDate) : new Date();
+  doc.text(Number.isNaN(parsedIssue.getTime()) ? new Date().toLocaleDateString() : parsedIssue.toLocaleDateString(), 208.5, 136, { align: 'center' });
 
-  // 9. Student Passport Photo Placement
+  // 9. Student Passport Photo Placement (aspect-ratio preserved inside frame)
   if (loadedPassport) {
     try {
-      doc.addImage(loadedPassport.dataUrl, loadedPassport.format, 240, 20, 28, 28);
+      doc.setFillColor(255, 255, 255);
+      doc.rect(240, 20, 28, 28, 'F');
+      drawImageAspectFit(doc, loadedPassport, 240.8, 20.8, 26.4, 26.4);
       doc.setDrawColor(180, 83, 9);
       doc.setLineWidth(0.75);
       doc.rect(240, 20, 28, 28);
@@ -188,7 +356,9 @@ export async function buildCertificatePdfDoc(cert: Partial<Certificate> & {
   // 9b. QR Code verification
   if (loadedQr) {
     try {
-      doc.addImage(loadedQr.dataUrl, loadedQr.format, 22, 20, 28, 28);
+      doc.setFillColor(255, 255, 255);
+      doc.rect(22, 20, 28, 28, 'F');
+      drawImageAspectFit(doc, loadedQr, 23, 21, 26, 26);
       doc.setDrawColor(180, 83, 9);
       doc.setLineWidth(0.75);
       doc.rect(22, 20, 28, 28);
@@ -205,18 +375,17 @@ export async function buildCertificatePdfDoc(cert: Partial<Certificate> & {
   doc.setFont('Courier', 'bold'); doc.setFontSize(9); doc.setTextColor(30, 41, 59);
   doc.text(cert.certificateNumber || cert.id, 22, 178);
 
-  // 11. Student Signature
+  // 11. Student Signature (aspect-ratio preserved)
   doc.setFont('Helvetica', 'bold'); doc.setFontSize(7); doc.setTextColor(148, 163, 184);
   doc.text('CANDIDATE STUDENT', 110, 172, { align: 'center' });
   if (loadedSignature) {
     try {
-      doc.addImage(loadedSignature.dataUrl, loadedSignature.format, 95, 154, 30, 11);
+      drawImageAspectFit(doc, loadedSignature, 93, 153, 34, 13);
     } catch {}
-  } else {
-    doc.setDrawColor(226, 232, 240);
-    doc.setLineWidth(0.5);
-    doc.line(95, 165, 125, 165);
   }
+  doc.setDrawColor(226, 232, 240);
+  doc.setLineWidth(0.5);
+  doc.line(93, 167, 127, 167);
 
   // 12. Gold Badge Seal
   doc.setFillColor(245, 158, 11);
@@ -241,13 +410,16 @@ export async function buildCertificatePdfDoc(cert: Partial<Certificate> & {
   return doc;
 }
 
-export async function generateCertificatePdfBase64(cert: Partial<Certificate> & {
-  id: string;
-  studentName: string;
-  courseTitle: string;
-  certificateNumber: string;
-  issueDate: string;
-}): Promise<string> {
-  const doc = await buildCertificatePdfDoc(cert);
+export async function generateCertificatePdfBase64(
+  cert: Partial<Certificate> & {
+    id: string;
+    studentName: string;
+    courseTitle: string;
+    certificateNumber: string;
+    issueDate: string;
+  },
+  fallbackAssets?: CertificatePdfFallbackAssets
+): Promise<string> {
+  const doc = await buildCertificatePdfDoc(cert, fallbackAssets);
   return doc.output('datauristring');
 }

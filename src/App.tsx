@@ -47,10 +47,17 @@ export default function App() {
       return;
     }
 
+    const POST_LOGIN_REDIRECT_KEY = 'sth_post_login_redirect';
+
     if (!currentUser) {
-      // If user is not authenticated and trying to access a protected portal (staff, admin, student),
-      // redirect immediately to the public authentication page
+      // Save intended protected portal path + query string before redirecting to login
       if (route.portal === 'admin' || route.portal === 'staff' || route.portal === 'student') {
+        try {
+          const intended = `${window.location.pathname}${window.location.search || ''}`;
+          sessionStorage.setItem(POST_LOGIN_REDIRECT_KEY, intended);
+        } catch {
+          // Ignore storage restriction
+        }
         navigateTo('/', { replace: true });
       }
       return;
@@ -58,17 +65,41 @@ export default function App() {
 
     const effectiveRole = isSuperAdminEmail(currentUser.email) ? 'admin' : currentUser.role;
 
+    const consumeSavedRedirect = (expectedPortal: 'admin' | 'staff' | 'student'): string | null => {
+      try {
+        const saved = sessionStorage.getItem(POST_LOGIN_REDIRECT_KEY);
+        if (!saved) return null;
+        const parsedSaved = parseRoute(saved);
+        if (parsedSaved.portal === expectedPortal) {
+          sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY);
+          return saved;
+        }
+      } catch {
+        // Ignore
+      }
+      return null;
+    };
+
     if (effectiveRole === 'admin') {
       if (route.portal !== 'admin') {
-        navigateTo('/admin/dashboard', { replace: true });
+        const savedTarget = consumeSavedRedirect('admin') || '/admin/dashboard';
+        navigateTo(savedTarget, { replace: true });
+      } else {
+        try { sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY); } catch {}
       }
     } else if (effectiveRole === 'staff') {
       if (route.portal !== 'staff') {
-        navigateTo('/staff/dashboard', { replace: true });
+        const savedTarget = consumeSavedRedirect('staff') || '/staff/dashboard';
+        navigateTo(savedTarget, { replace: true });
+      } else {
+        try { sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY); } catch {}
       }
     } else if (effectiveRole === 'student') {
       if (route.portal !== 'student') {
-        navigateTo('/student/dashboard', { replace: true });
+        const savedTarget = consumeSavedRedirect('student') || '/student/dashboard';
+        navigateTo(savedTarget, { replace: true });
+      } else {
+        try { sessionStorage.removeItem(POST_LOGIN_REDIRECT_KEY); } catch {}
       }
     }
   }, [currentUser, currentPath, loading]);

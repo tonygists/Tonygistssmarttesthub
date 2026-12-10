@@ -1314,9 +1314,13 @@ app.post('/api/auth/notify-email', async (req, res) => {
               </ul>
             </div>
 
-            <p>Please log in to your Super Admin account (<strong>tonygists@gmail.com</strong>), open the <strong>Super Admin Area</strong> tab, and use the <strong>Forms Management</strong> panel under <strong>Certificate Request Form</strong> to approve, reject, or assign certificate numbers.</p>
+            <p>Please open the <strong>Certificate Desk</strong> (<strong>Forms Management &rarr; Certificate Request Form</strong>) to approve, reject, or assign official certificate numbers.</p>
             
-            <a href="${process.env.APP_URL || '#'}" style="display: inline-block; background-color: #0f172a; border: 1px solid #f59e0b; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: bold; margin-top: 10px; font-size: 13px; text-align: center;">🛡️ Open Forms Control Panel</a>
+            <a href="${(() => {
+              const rawOrigin = String(process.env.APP_URL || 'https://sth.tonygists.name.ng').trim().replace(/\/+$/, '');
+              const origin = !rawOrigin || rawOrigin.includes('.run.app') ? 'https://sth.tonygists.name.ng' : rawOrigin;
+              return `${origin}/admin/certificates?form=certificate_requests`;
+            })()}" style="display: inline-block; background-color: #0f172a; border: 1px solid #f59e0b; color: #ffffff; text-decoration: none; padding: 12px 24px; border-radius: 6px; font-weight: bold; margin-top: 10px; font-size: 13px; text-align: center;">🏆 Open Certificate Desk</a>
             
             <hr style="border: 0; border-top: 1px solid #e2e8f0; margin: 25px 0;" />
             <p style="font-size: 11px; color: #64748b;">This notification is dispatched to the registered super administrator of the CBT academy workspace platform.</p>
@@ -1759,8 +1763,9 @@ app.post('/api/auth/notify-email', async (req, res) => {
       textBody = `Hello ${name || 'User'},\nThis is a security report confirming that your Tony Gists SmartTest Hub account associated with <${email}> was successfully accessed.\nEvent: Candidate Dashboard Authentication\nTimestamp: ${timestamp}\nSystem Identity: ${regNumber || 'N/A'} [${role === 'admin' ? 'ADMIN' : (role === 'staff' ? 'STAFF' : 'STUDENT')}]\nStatus: SUCCESS / AUTHORIZED`;
     }
 
-    // Replace all occurrences of the old URL with the user's custom URL as requested
-    const targetUrl = 'https://sth.tonygists.name.ng/';
+    // Replace all occurrences of legacy run.app URLs with canonical domain without corrupting subpath links
+    const targetOrigin = 'https://sth.tonygists.name.ng';
+    const targetUrl = `${targetOrigin}/`;
     const oldUrls = [
       'https://tonygists-cbt-174435769649.us-west1.run.app/',
       'https://tonygists-cbt-174435769649.us-west1.run.app',
@@ -1769,26 +1774,26 @@ app.post('/api/auth/notify-email', async (req, res) => {
     ];
 
     for (const old of oldUrls) {
+      const replacement = old.endsWith('/') ? targetUrl : targetOrigin;
       if (htmlContent) {
-        htmlContent = htmlContent.split(old).join(targetUrl);
+        htmlContent = htmlContent.split(old).join(replacement);
       }
       if (textBody) {
-        textBody = textBody.split(old).join(targetUrl);
+        textBody = textBody.split(old).join(replacement);
       }
     }
 
     // Also replace process.env.APP_URL if it contains any run.app address
-    const currentEnvAppUrl = process.env.APP_URL || '';
-    if (currentEnvAppUrl.includes('.run.app') || currentEnvAppUrl.includes('tonygists')) {
+    const currentEnvAppUrl = (process.env.APP_URL || '').trim();
+    if (currentEnvAppUrl.includes('.run.app')) {
+      const withoutSlash = currentEnvAppUrl.replace(/\/+$/, '');
       if (htmlContent) {
-        htmlContent = htmlContent.split(currentEnvAppUrl).join(targetUrl);
-        const withoutSlash = currentEnvAppUrl.endsWith('/') ? currentEnvAppUrl.slice(0, -1) : currentEnvAppUrl;
-        htmlContent = htmlContent.split(withoutSlash).join(targetUrl);
+        htmlContent = htmlContent.split(`${withoutSlash}/`).join(targetUrl);
+        htmlContent = htmlContent.split(withoutSlash).join(targetOrigin);
       }
       if (textBody) {
-        textBody = textBody.split(currentEnvAppUrl).join(targetUrl);
-        const withoutSlash = currentEnvAppUrl.endsWith('/') ? currentEnvAppUrl.slice(0, -1) : currentEnvAppUrl;
-        textBody = textBody.split(withoutSlash).join(targetUrl);
+        textBody = textBody.split(`${withoutSlash}/`).join(targetUrl);
+        textBody = textBody.split(withoutSlash).join(targetOrigin);
       }
     }
 
@@ -2989,10 +2994,22 @@ function getCollectionRootServer(pathStr: string): string {
   return clean ? clean.split('/')[0] : '';
 }
 
-function matchesAuthOwnerMemory(doc: any, authCtx?: { uid?: string; email?: string } | null): boolean {
+function matchesAuthOwnerMemory(
+  doc: any,
+  authCtx?: { uid?: string; email?: string; selfIdentifiers?: string[]; studentId?: string; staffId?: string } | null
+): boolean {
   if (!doc || typeof doc !== 'object' || !authCtx) return false;
   const email = String(authCtx.email || '').toLowerCase().trim();
-  const uid = String(authCtx.uid || '').trim();
+  const selfIds = new Set<string>(
+    [
+      authCtx.uid,
+      authCtx.studentId,
+      authCtx.staffId,
+      ...(Array.isArray(authCtx.selfIdentifiers) ? authCtx.selfIdentifiers : [])
+    ]
+      .map((s) => String(s || '').trim())
+      .filter(Boolean)
+  );
   const emailFields = [
     doc.email,
     doc.studentEmail,
@@ -3005,9 +3022,9 @@ function matchesAuthOwnerMemory(doc: any, authCtx?: { uid?: string; email?: stri
   for (const v of emailFields) {
     if (email && typeof v === 'string' && v.toLowerCase().trim() === email) return true;
   }
-  const idFields = [doc.id, doc.uid, doc.firebaseUid, doc.userId, doc.staffUid];
+  const idFields = [doc.id, doc.uid, doc.firebaseUid, doc.userId, doc.staffUid, doc.studentId, doc.regNumber];
   for (const v of idFields) {
-    if (uid && typeof v === 'string' && v.trim() === uid) return true;
+    if (typeof v === 'string' && selfIds.has(v.trim())) return true;
   }
   return false;
 }
@@ -4302,7 +4319,19 @@ function validateNonAdminDbWriteServer(
     if (incomingEmail && incomingEmail !== authCtx.email) {
       return { status: 403, error: 'Forbidden: attendance email must match authenticated user.' };
     }
-    if (incomingUid && incomingUid !== authCtx.uid && incomingUid !== authCtx.studentId && incomingUid !== authCtx.staffId) {
+    const allowedIds = new Set<string>(
+      [
+        authCtx.uid,
+        authCtx.canonicalUid,
+        authCtx.studentDocId,
+        authCtx.studentId,
+        authCtx.staffId,
+        ...(Array.isArray(authCtx.selfIdentifiers) ? authCtx.selfIdentifiers : [])
+      ]
+        .map((v) => String(v || '').trim())
+        .filter(Boolean)
+    );
+    if (incomingUid && !allowedIds.has(incomingUid)) {
       return { status: 403, error: 'Forbidden: attendance user identifier mismatch.' };
     }
     if (!matchesAuthOwnerMemory(data, authCtx) && !existing) {
@@ -4405,11 +4434,53 @@ function validateNonAdminDbWriteServer(
 
   if (OWNER_SCOPED_COLLECTIONS_SERVER.has(colRoot)) {
     if (!authCtx) return { status: 401, error: 'Authentication required.' };
-    if (existing && !matchesAuthOwnerMemory(existing, authCtx) && normalized !== `active_sessions/${authCtx.uid}`) {
+    const sessionDocId = normalized.startsWith('active_sessions/') ? normalized.slice('active_sessions/'.length) : '';
+    const isOwnSessionDoc = Boolean(
+      sessionDocId &&
+      (sessionDocId === authCtx.uid || (Array.isArray(authCtx.selfIdentifiers) && authCtx.selfIdentifiers.includes(sessionDocId)))
+    );
+    if (existing && !matchesAuthOwnerMemory(existing, authCtx) && !isOwnSessionDoc) {
       return { status: 403, error: `Forbidden: cannot modify another user's ${colRoot} record.` };
     }
-    if (!existing && !matchesAuthOwnerMemory(data, authCtx) && normalized !== `active_sessions/${authCtx.uid}`) {
+    if (!existing && !matchesAuthOwnerMemory(data, authCtx) && !isOwnSessionDoc) {
       return { status: 403, error: `Forbidden: ${colRoot} record must belong to the authenticated user.` };
+    }
+
+    if (colRoot === 'exam_results' || colRoot === 'results') {
+      if (existing && (existing.submittedAt || existing.terminated || existing.status === 'terminated')) {
+        return { status: 409, error: 'Examination result is already finalized and cannot be overwritten.' };
+      }
+      const targetExamId = String(data?.examId || '').trim();
+      if (!existing && targetExamId) {
+        for (const [k, v] of dbDocs.entries()) {
+          if (
+            k.startsWith('exam_results/') &&
+            v &&
+            String(v.examId || '').trim() === targetExamId &&
+            matchesAuthOwnerMemory(v, authCtx) &&
+            (v.submittedAt || v.terminated || v.status === 'terminated')
+          ) {
+            return { status: 409, error: 'Examination result is already finalized and cannot be overwritten.' };
+          }
+        }
+      }
+    }
+
+    if (colRoot === 'active_sessions') {
+      const sessionExamId = String(data?.examId || '').trim();
+      if (sessionExamId) {
+        for (const [k, v] of dbDocs.entries()) {
+          if (
+            k.startsWith('exam_results/') &&
+            v &&
+            String(v.examId || '').trim() === sessionExamId &&
+            matchesAuthOwnerMemory(v, authCtx) &&
+            (v.submittedAt || v.terminated || v.status === 'terminated')
+          ) {
+            return { status: 409, error: 'Examination session is already finalized/terminated.' };
+          }
+        }
+      }
     }
   }
 
@@ -4587,7 +4658,12 @@ app.post('/api/db/collection', async (req, res) => {
 function isNonAdminDeleteForbiddenServer(colRoot: string, normalized: string, existing: any, authCtx: any): boolean {
   if (authCtx?.isAdmin) return false;
   if (normalized.startsWith('students/') || normalized.startsWith('active_sessions/')) {
-    return !existing || (!matchesAuthOwnerMemory(existing, authCtx) && normalized !== `active_sessions/${authCtx.uid}`);
+    const sessionDocId = normalized.startsWith('active_sessions/') ? normalized.slice('active_sessions/'.length) : '';
+    const isOwnSessionDoc = Boolean(
+      sessionDocId &&
+      (sessionDocId === authCtx?.uid || (Array.isArray(authCtx?.selfIdentifiers) && authCtx.selfIdentifiers.includes(sessionDocId)))
+    );
+    return !existing || (!matchesAuthOwnerMemory(existing, authCtx) && !isOwnSessionDoc);
   }
   if (
     ADMIN_ONLY_WRITE_COLLECTIONS_SERVER.has(colRoot) ||

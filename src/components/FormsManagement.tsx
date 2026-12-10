@@ -214,15 +214,52 @@ export default function FormsManagement({ adminUser }: FormsManagementProps) {
     }
   ];
 
+  const getInitialFormFromUrl = () => {
+    try {
+      const formParam = new URLSearchParams(window.location.search).get('form');
+      if (formParam) {
+        const matched = FORM_DEFINITIONS.find((f) => f.id === formParam);
+        if (matched) return { subTab: 'forms' as const, formDef: matched };
+      }
+      if (window.location.pathname.includes('/admin/certificates')) {
+        const certReqForm = FORM_DEFINITIONS.find((f) => f.id === 'certificate_requests');
+        if (certReqForm) return { subTab: 'forms' as const, formDef: certReqForm };
+      }
+    } catch {
+      // Ignore URL parse error
+    }
+    return { subTab: 'dashboard' as const, formDef: FORM_DEFINITIONS[1] };
+  };
+  const initialFormSelection = getInitialFormFromUrl();
+
   // Core Management States
-  const [activeSubTab, setActiveSubTab] = useState<'dashboard' | 'forms' | 'logs' | 'recycle'>('dashboard');
-  const [selectedFormDef, setSelectedFormDef] = useState<FormDefinition>(FORM_DEFINITIONS[1]); // Default to CBT form
+  const [activeSubTab, setActiveSubTab] = useState<'dashboard' | 'forms' | 'logs' | 'recycle'>(initialFormSelection.subTab);
+  const [selectedFormDef, setSelectedFormDef] = useState<FormDefinition>(initialFormSelection.formDef);
   const [formData, setFormData] = useState<{ [formId: string]: any[] }>({});
   const [recycleBin, setRecycleBin] = useState<any[]>([]);
   const [auditLogs, setAuditLogs] = useState<any[]>([]);
   const [systemNotifications, setSystemNotifications] = useState<any[]>([]);
   const [audioNotificationsEnabled, setAudioNotificationsEnabled] = useState(true);
   const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    const handlePop = () => {
+      try {
+        const formParam = new URLSearchParams(window.location.search).get('form');
+        if (formParam) {
+          const matched = FORM_DEFINITIONS.find((f) => f.id === formParam);
+          if (matched) {
+            setSelectedFormDef(matched);
+            setActiveSubTab('forms');
+          }
+        }
+      } catch {
+        // Ignore
+      }
+    };
+    window.addEventListener('popstate', handlePop);
+    return () => window.removeEventListener('popstate', handlePop);
+  }, []);
 
   // Table Sorting, Searching, and Pagination States
   const [searchTerm, setSearchTerm] = useState('');

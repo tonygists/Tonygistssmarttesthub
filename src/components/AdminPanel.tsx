@@ -1354,8 +1354,12 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
 
     setIsIssuingCert(true);
     try {
+      const targetEmail = String(certSelectedStudent.email || '').toLowerCase().trim();
+      const targetUid = String(certSelectedStudent.uid || '').trim();
       const matchingProfile = studentRecords.find(
-        r => r.email.toLowerCase().trim() === certSelectedStudent.email.toLowerCase().trim()
+        (r) =>
+          (targetEmail && String(r.email || '').toLowerCase().trim() === targetEmail) ||
+          (targetUid && (r.id === targetUid || (r as any).uid === targetUid || r.studentId === targetUid))
       );
 
       const certId = `cert_${Date.now()}`;
@@ -9807,22 +9811,36 @@ Answer: A`}
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-neutral-50">
-                        {results.map((r) => (
-                          <tr key={r.id}>
-                            <td className="py-2.5 px-4 font-semibold text-neutral-950">{r.studentName}</td>
-                            <td className="py-2.5 px-4 text-neutral-600">{r.examTitle}</td>
-                            <td className="py-2.5 px-4 text-neutral-500">{r.score}/{r.maxScore} questions</td>
-                            <td className="py-2.5 px-4 font-mono font-medium text-neutral-800">{r.percentage.toFixed(1)}%</td>
-                            <td className="py-2.5 px-4">
-                              <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold ${
-                                r.passed ? 'bg-emerald-50 text-emerald-800' : 'bg-red-50 text-red-800'
-                              }`}>
-                                {r.passed ? <CheckCircle className="h-3.5 w-3.5" /> : <XCircle className="h-3.5 w-3.5" />}
-                                {r.passed ? 'PASSED' : 'FAILED'}
-                              </span>
-                            </td>
-                          </tr>
-                        ))}
+                        {results.map((r) => {
+                          const isTerminated = Boolean(r.terminated || r.status === 'terminated');
+                          const safePct = Number.isFinite(Number(r.percentage)) ? Number(r.percentage) : 0;
+                          return (
+                            <tr key={r.id}>
+                              <td className="py-2.5 px-4 font-semibold text-neutral-950">{r.studentName}</td>
+                              <td className="py-2.5 px-4 text-neutral-600">{r.examTitle}</td>
+                              <td className="py-2.5 px-4 text-neutral-500">{r.score}/{r.maxScore} questions</td>
+                              <td className="py-2.5 px-4 font-mono font-medium text-neutral-800">{safePct.toFixed(1)}%</td>
+                              <td className="py-2.5 px-4">
+                                <div className="flex flex-wrap items-center gap-1.5">
+                                  <span className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full text-xs font-semibold ${
+                                    r.passed ? 'bg-emerald-50 text-emerald-800' : 'bg-red-50 text-red-800'
+                                  }`}>
+                                    {r.passed ? <CheckCircle className="h-3.5 w-3.5" /> : <XCircle className="h-3.5 w-3.5" />}
+                                    {r.passed ? 'PASSED' : 'FAILED'}
+                                  </span>
+                                  {isTerminated && (
+                                    <span
+                                      title={r.terminationReason || 'Terminated due to lockdown violations'}
+                                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-rose-100 text-rose-800 border border-rose-200 uppercase"
+                                    >
+                                      TERMINATED{r.securityViolationsCount ? ` (${r.securityViolationsCount} breaches)` : ''}
+                                    </span>
+                                  )}
+                                </div>
+                              </td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

@@ -177,6 +177,11 @@ export interface ExamResult {
   studentRegNumber?: string;
   resultDisplayMode?: 'immediate' | 'hidden' | 'scheduled';
   resultReleaseTime?: string;
+  status?: 'completed' | 'terminated';
+  terminated?: boolean;
+  terminationReason?: string;
+  securityViolationsCount?: number;
+  terminatedAt?: string;
 }
 
 export type AttendanceVerificationStatus = 

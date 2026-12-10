@@ -51,6 +51,9 @@ function getSessionSecret(): string {
 
 export interface AuthenticatedContext {
   uid: string;
+  canonicalUid?: string;
+  studentDocId?: string;
+  selfIdentifiers: string[];
   email: string;
   role: string;
   permissions?: string[];
@@ -285,24 +288,38 @@ export async function verifyRequestAuth(
   }
 
   // Resolve canonical user, student, and staff records from DB
-  let dbUser: any = dbDocs.get(`users/${uid}`) || null;
-  if (!dbUser) {
-    const emailUsers: any[] = [];
-    for (const [k, v] of dbDocs.entries()) {
-      if (k.startsWith('users/') && v?.email && String(v.email).toLowerCase().trim() === email) {
-        emailUsers.push(v);
-      }
-    }
-    dbUser = emailUsers.find((u) => u.firebaseUid === uid || u.uid === uid) || emailUsers[0] || null;
-  }
-
-  let dbStudent: any = null;
+  const matchedUsers: any[] = [];
+  const directUser = dbDocs.get(`users/${uid}`);
+  if (directUser) matchedUsers.push(directUser);
   for (const [k, v] of dbDocs.entries()) {
-    if (k.startsWith('students/') && v?.email && String(v.email).toLowerCase().trim() === email) {
-      dbStudent = v;
-      break;
+    if (k.startsWith('users/') && v?.email && String(v.email).toLowerCase().trim() === email) {
+      if (!matchedUsers.includes(v)) matchedUsers.push(v);
     }
   }
+  const dbUser: any =
+    directUser ||
+    matchedUsers.find((u) => u.firebaseUid === uid || u.uid === uid) ||
+    matchedUsers[0] ||
+    null;
+
+  const matchedStudents: any[] = [];
+  const directStudent = dbDocs.get(`students/${uid}`);
+  if (directStudent) matchedStudents.push(directStudent);
+  for (const [k, v] of dbDocs.entries()) {
+    if (
+      k.startsWith('students/') &&
+      v &&
+      ((v.email && String(v.email).toLowerCase().trim() === email) ||
+        v.uid === uid ||
+        v.id === uid)
+    ) {
+      if (!matchedStudents.includes(v)) matchedStudents.push(v);
+    }
+  }
+  const dbStudent: any =
+    matchedStudents.find((s) => s.uid === uid || s.id === uid) ||
+    matchedStudents[0] ||
+    null;
 
   const staffCandidates: any[] = [];
   for (const [k, v] of dbDocs.entries()) {
@@ -310,11 +327,14 @@ export async function verifyRequestAuth(
       staffCandidates.push(v);
     }
   }
+  const directStaff = dbDocs.get(`staff/${uid}`);
+  if (directStaff && !staffCandidates.includes(directStaff)) {
+    staffCandidates.push(directStaff);
+  }
   const dbStaff =
     staffCandidates.find((s) => s.staffId && s.staffId !== 'TG/STF/2026/000001') ||
     staffCandidates.find((s) => s.uid === uid || s.id === uid) ||
     staffCandidates[0] ||
-    dbDocs.get(`staff/${uid}`) ||
     null;
 
   // Reject terminated / declined / pending users (except explicit super admin)
@@ -336,8 +356,36 @@ export async function verifyRequestAuth(
         ? String(dbUser.staffId)
         : dbStaff?.staffId || dbUser?.staffId || undefined;
 
+  const selfIdSet = new Set<string>();
+  const addId = (val: unknown) => {
+    const cleaned = String(val || '').trim();
+    if (cleaned) selfIdSet.add(cleaned);
+  };
+  addId(uid);
+  for (const u of matchedUsers) {
+    addId(u?.id);
+    addId(u?.uid);
+    addId(u?.firebaseUid);
+    addId(u?.regNumber);
+  }
+  for (const s of matchedStudents) {
+    addId(s?.id);
+    addId(s?.uid);
+    addId(s?.studentId);
+    addId(s?.regNumber);
+  }
+  for (const st of staffCandidates) {
+    addId(st?.id);
+    addId(st?.uid);
+    addId(st?.staffId);
+  }
+  addId(resolvedStaffId);
+
   return {
     uid,
+    canonicalUid: dbUser?.id || dbUser?.uid || uid,
+    studentDocId: dbStudent?.id ? String(dbStudent.id) : undefined,
+    selfIdentifiers: Array.from(selfIdSet),
     email,
     role,
     permissions: Array.isArray(dbUser?.permissions) ? dbUser.permissions : undefined,

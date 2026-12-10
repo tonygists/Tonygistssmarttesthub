@@ -43,7 +43,8 @@ export default function StudentSchoolFeesPanel({ studentEmail, studentName }: St
       const data = await res.json();
       if (data.success) {
         setFeesData(data);
-        setPayAmount(data.outstandingBalance || 0);
+        const safeBal = Number(data.outstandingBalance);
+        setPayAmount(Number.isFinite(safeBal) ? Math.max(0, safeBal) : 0);
       } else {
         setError(data.error || 'Failed to load school fees records.');
       }
@@ -144,7 +145,27 @@ export default function StudentSchoolFeesPanel({ studentEmail, studentName }: St
     );
   }
 
-  const { feeStructure, totalFeeAmount, amountPaid, outstandingBalance, paymentStatus, transactions } = feesData;
+  const feeStructure = feesData?.feeStructure || {};
+  const totalFeeAmount = Number.isFinite(Number(feesData?.totalFeeAmount)) ? Number(feesData.totalFeeAmount) : 0;
+  const amountPaid = Number.isFinite(Number(feesData?.amountPaid)) ? Number(feesData.amountPaid) : 0;
+  const outstandingBalance = Number.isFinite(Number(feesData?.outstandingBalance)) ? Number(feesData.outstandingBalance) : 0;
+  const paymentStatus = String(feesData?.paymentStatus || 'Pending');
+  const transactions = Array.isArray(feesData?.transactions) ? feesData.transactions : [];
+
+  const formatNaira = (val: any, fractionDigits = 2) => {
+    const n = Number(val);
+    const safe = Number.isFinite(n) ? n : 0;
+    return safe.toLocaleString('en-NG', {
+      minimumFractionDigits: fractionDigits,
+      maximumFractionDigits: fractionDigits
+    });
+  };
+
+  const formatDateSafe = (val: any) => {
+    if (!val) return '—';
+    const d = new Date(val);
+    return Number.isNaN(d.getTime()) ? '—' : d.toLocaleDateString();
+  };
 
   const getStatusBadge = (status: string) => {
     switch (status?.toLowerCase()) {
@@ -197,10 +218,10 @@ export default function StudentSchoolFeesPanel({ studentEmail, studentName }: St
           </div>
           <div className="mt-3">
             <div className="text-2xl font-black text-slate-900">
-              ₦{Number(totalFeeAmount).toLocaleString('en-NG', { minimumFractionDigits: 2 })}
+              ₦{formatNaira(totalFeeAmount)}
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5 font-mono">
-              {feeStructure?.academicSession} &bull; {feeStructure?.term}
+              {feeStructure?.academicSession || '2025/2026'} &bull; {feeStructure?.term || 'First Term'}
             </div>
           </div>
         </div>
@@ -213,7 +234,7 @@ export default function StudentSchoolFeesPanel({ studentEmail, studentName }: St
           </div>
           <div className="mt-3">
             <div className="text-2xl font-black text-emerald-600">
-              ₦{Number(amountPaid).toLocaleString('en-NG', { minimumFractionDigits: 2 })}
+              ₦{formatNaira(amountPaid)}
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5">
               Verified successful payments
@@ -229,10 +250,10 @@ export default function StudentSchoolFeesPanel({ studentEmail, studentName }: St
           </div>
           <div className="mt-3">
             <div className="text-2xl font-black text-rose-600">
-              ₦{Number(outstandingBalance).toLocaleString('en-NG', { minimumFractionDigits: 2 })}
+              ₦{formatNaira(outstandingBalance)}
             </div>
             <div className="text-[10px] text-slate-500 mt-0.5 font-mono">
-              Due: {new Date(feeStructure?.dueDate || Date.now()).toLocaleDateString()}
+              Due: {formatDateSafe(feeStructure?.dueDate || Date.now())}
             </div>
           </div>
         </div>
@@ -247,21 +268,27 @@ export default function StudentSchoolFeesPanel({ studentEmail, studentName }: St
               <FileText className="w-4 h-4 text-indigo-600" />
               <span>Fee Category Schedule ({feeStructure?.classLevel || 'Assigned Class'})</span>
             </h3>
-            <span className="text-[11px] font-mono text-slate-500">{feeStructure?.academicSession}</span>
+            <span className="text-[11px] font-mono text-slate-500">{feeStructure?.academicSession || '2025/2026'}</span>
           </div>
 
           <div className="space-y-3">
-            {(feeStructure?.categories || []).map((cat: any, idx: number) => (
-              <div key={idx} className="p-3.5 bg-slate-50/80 border border-slate-200/60 rounded-xl flex items-center justify-between">
-                <div>
-                  <span className="text-xs font-bold text-slate-800 block">{cat.name}</span>
-                  <span className="text-[10px] text-slate-500">{cat.mandatory ? 'Mandatory Charge' : 'Optional Levy'}</span>
-                </div>
-                <div className="text-right font-mono font-black text-slate-900 text-sm">
-                  ₦{Number(cat.amount).toLocaleString('en-NG', { minimumFractionDigits: 2 })}
-                </div>
+            {(Array.isArray(feeStructure?.categories) ? feeStructure.categories : []).length === 0 ? (
+              <div className="p-4 bg-slate-50 border border-slate-200/60 rounded-xl text-xs text-slate-500 text-center">
+                No fee categories have been configured for this term yet.
               </div>
-            ))}
+            ) : (
+              (Array.isArray(feeStructure?.categories) ? feeStructure.categories : []).map((cat: any, idx: number) => (
+                <div key={idx} className="p-3.5 bg-slate-50/80 border border-slate-200/60 rounded-xl flex items-center justify-between">
+                  <div>
+                    <span className="text-xs font-bold text-slate-800 block">{cat?.name || cat?.category || 'Fee Item'}</span>
+                    <span className="text-[10px] text-slate-500">{cat?.mandatory === false ? 'Optional Levy' : 'Mandatory Charge'}</span>
+                  </div>
+                  <div className="text-right font-mono font-black text-slate-900 text-sm">
+                    ₦{formatNaira(cat?.amount)}
+                  </div>
+                </div>
+              ))
+            )}
           </div>
 
           {feeStructure?.allowInstallments && (
@@ -303,7 +330,7 @@ export default function StudentSchoolFeesPanel({ studentEmail, studentName }: St
                         paymentType === 'full' ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm' : 'bg-slate-50 text-slate-700 border-slate-200'
                       }`}
                     >
-                      Full Balance (₦{outstandingBalance.toLocaleString()})
+                      Full Balance (₦{formatNaira(outstandingBalance, 0)})
                     </button>
                     <button
                       type="button"
@@ -326,14 +353,17 @@ export default function StudentSchoolFeesPanel({ studentEmail, studentName }: St
                     <span className="absolute left-3 top-2.5 text-slate-400 font-bold text-sm">₦</span>
                     <input
                       type="number"
-                      value={payAmount}
-                      onChange={(e) => setPayAmount(Number(e.target.value))}
+                      value={Number.isFinite(payAmount) ? payAmount : 0}
+                      onChange={(e) => {
+                        const v = Number(e.target.value);
+                        setPayAmount(Number.isFinite(v) ? v : 0);
+                      }}
                       max={outstandingBalance}
                       min={1000}
                       className="w-full pl-8 pr-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-black text-slate-900 font-mono focus:outline-none focus:ring-2 focus:ring-indigo-500"
                     />
                   </div>
-                  <span className="text-[10px] text-slate-400 mt-1 block">Maximum payable: ₦{outstandingBalance.toLocaleString()}</span>
+                  <span className="text-[10px] text-slate-400 mt-1 block">Maximum payable: ₦{formatNaira(outstandingBalance, 0)}</span>
                 </div>
 
                 {actionMsg && (
@@ -345,11 +375,11 @@ export default function StudentSchoolFeesPanel({ studentEmail, studentName }: St
 
                 <button
                   onClick={handleInitializePaystack}
-                  disabled={paying || payAmount <= 0}
+                  disabled={paying || !Number.isFinite(payAmount) || payAmount <= 0}
                   className="w-full py-3.5 bg-gradient-to-r from-amber-500 to-orange-600 hover:from-amber-600 hover:to-orange-700 text-slate-950 font-black text-xs uppercase tracking-wider rounded-xl shadow-md transition flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                 >
                   <CreditCard className="w-4 h-4" />
-                  <span>{paying ? 'Connecting to Paystack...' : `Pay ₦${payAmount.toLocaleString()} via Paystack`}</span>
+                  <span>{paying ? 'Connecting to Paystack...' : `Pay ₦${formatNaira(payAmount, 0)} via Paystack`}</span>
                 </button>
               </div>
             )}
@@ -391,14 +421,14 @@ export default function StudentSchoolFeesPanel({ studentEmail, studentName }: St
                   </td>
                 </tr>
               ) : (
-                transactions.map((tx: any) => (
-                  <tr key={tx.id || tx.reference} className="hover:bg-slate-50/80 transition">
-                    <td className="py-3 px-4 font-mono font-bold text-slate-800">{tx.reference}</td>
-                    <td className="py-3 px-4 font-mono text-indigo-600 font-bold">{tx.receiptNumber || '—'}</td>
-                    <td className="py-3 px-4 font-mono font-black text-slate-900">₦{Number(tx.amountPaid || tx.amount || 0).toLocaleString()}</td>
-                    <td className="py-3 px-4 capitalize">{tx.paymentMethod || 'Paystack'}</td>
-                    <td className="py-3 px-4">{getStatusBadge(tx.status)}</td>
-                    <td className="py-3 px-4 text-slate-500">{new Date(tx.createdAt || Date.now()).toLocaleDateString()}</td>
+                transactions.map((tx: any, idx: number) => (
+                  <tr key={tx?.id || tx?.reference || idx} className="hover:bg-slate-50/80 transition">
+                    <td className="py-3 px-4 font-mono font-bold text-slate-800">{tx?.reference || tx?.id || '—'}</td>
+                    <td className="py-3 px-4 font-mono text-indigo-600 font-bold">{tx?.receiptNumber || '—'}</td>
+                    <td className="py-3 px-4 font-mono font-black text-slate-900">₦{formatNaira(tx?.amountPaid ?? tx?.amount ?? 0, 0)}</td>
+                    <td className="py-3 px-4 capitalize">{tx?.paymentMethod || 'Paystack'}</td>
+                    <td className="py-3 px-4">{getStatusBadge(tx?.status)}</td>
+                    <td className="py-3 px-4 text-slate-500">{formatDateSafe(tx?.createdAt || tx?.paidAt || Date.now())}</td>
                     <td className="py-3 px-4 text-right">
                       {tx.status === 'successful' || tx.status === 'paid' || tx.paystackVerified ? (
                         <div className="flex items-center justify-end gap-1.5">
