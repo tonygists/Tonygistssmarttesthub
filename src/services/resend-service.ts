@@ -234,7 +234,7 @@ export async function sendEmail(options: EmailDispatchOptions): Promise<EmailDis
     }
     const rawEnvFrom = (process.env.SMTP_FROM || '').trim();
     const safeEnvFrom = rawEnvFrom.toLowerCase().includes('system-gatekeeper@tonygists.com') ? '' : rawEnvFrom;
-    const from = options.from || safeEnvFrom || (process.env.SMTP_USER ? `Tonygists Forms <${process.env.SMTP_USER}>` : '');
+    const from = options.from || safeEnvFrom || (process.env.SMTP_USER ? `Tony Gists SmartTest Hub <${process.env.SMTP_USER}>` : '');
     if (!from) {
       return {
         success: false,

@@ -261,7 +261,7 @@ export async function sendLoginAlertEmail(params: LoginAlertParams): Promise<Log
     )
     .join('');
 
-  const textContent = `Sign-In Notification - Tonygists Forms (Tony Gists SmartTest Hub)\n\n` +
+  const textContent = `Sign-In Notification - Tony Gists SmartTest Hub (Tony Gists SmartTest Hub)\n\n` +
     `Hello ${userName},\n\n` +
     `Your account (${normalizedEmail}) was signed in.\n\n` +
     `Login Event Details:\n` +
@@ -288,11 +288,11 @@ export async function sendLoginAlertEmail(params: LoginAlertParams): Promise<Log
   const smtpUser = (process.env.SMTP_USER || process.env.SMTP_EMAIL || '').trim();
   const rawFrom = (process.env.SMTP_FROM || '').trim();
   const safeFrom = rawFrom.toLowerCase().includes('system-gatekeeper@tonygists.com') ? '' : rawFrom;
-  let finalFrom = safeFrom || `Tonygists Forms <${smtpUser}>`;
+  let finalFrom = safeFrom || `Tony Gists SmartTest Hub <${smtpUser}>`;
 
   // Google/Gmail SMTP requires sender to match authenticated user
   if (smtpUser && (smtpUser.toLowerCase().includes('gmail') || host.toLowerCase().includes('gmail'))) {
-    finalFrom = `Tonygists Forms <${smtpUser}>`;
+    finalFrom = `Tony Gists SmartTest Hub <${smtpUser}>`;
   }
 
   // 5. Send Real Email
@@ -301,7 +301,7 @@ export async function sendLoginAlertEmail(params: LoginAlertParams): Promise<Log
     const info = await transporter.sendMail({
       from: finalFrom,
       to: normalizedEmail,
-      subject: 'Sign-In Confirmation | Tonygists Forms',
+      subject: 'Sign-In Confirmation | Tony Gists SmartTest Hub',
       html: htmlContent,
       text: textContent
     });

@@ -342,10 +342,10 @@ function getNodeSmtpConfig() {
     ''
   ).trim();
 
-  const from = safeFromRaw || (user ? `Tonygists Forms <${user}>` : '');
+  const from = safeFromRaw || (user ? `Tony Gists SmartTest Hub <${user}>` : '');
   const isGmail = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
   const pass = isGmail ? rawPass.replace(/\s+/g, '') : rawPass;
-  const finalFrom = isGmail && user ? `Tonygists Forms <${user}>` : from;
+  const finalFrom = isGmail && user ? `Tony Gists SmartTest Hub <${user}>` : from;
 
   return { host, port, user, pass, from: finalFrom };
 }
@@ -1135,7 +1135,7 @@ app.post('/api/auth/login-alert', async (req, res) => {
     if (!result.duplicatePrevented) {
       recordNodeEmailLog({
         recipient: authCtx.email,
-        subject: 'Sign-In Confirmation | Tonygists Forms',
+        subject: 'Sign-In Confirmation | Tony Gists SmartTest Hub',
         category: 'login_alert',
         status: result.success ? 'Sent to SMTP' : 'Failed',
         messageId: result.messageId,
@@ -1474,13 +1474,13 @@ app.post('/api/auth/notify-email', async (req, res) => {
       const verifyCertLink = certificateId
         ? `https://sth.tonygists.name.ng/?verifyCert=${encodeURIComponent(certificateId)}`
         : `https://sth.tonygists.name.ng/?verify=${encodeURIComponent(certificateNumber || '')}`;
-      subject = `Official Certificate Awarded: ${courseTitle || 'CBT Assessment'} - Tonygists Forms`;
+      subject = `Official Certificate Awarded: ${courseTitle || 'CBT Assessment'} - Tony Gists SmartTest Hub`;
       htmlContent = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 2px solid #d4af37; border-radius: 12px; overflow: hidden; box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1);">
           <div style="background-color: #0f172a; padding: 32px 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #d4af37;">
             <div style="font-size: 40px; margin-bottom: 12px;">🏆</div>
             <h1 style="margin: 0; font-size: 26px; font-weight: bold; letter-spacing: -0.025em; color: #f59e0b;">Certificate of Achievement</h1>
-            <p style="margin: 6px 0 0 0; font-size: 14px; color: #94a3b8; text-transform: uppercase;">Tonygists Forms • Tony Gists SmartTest Hub</p>
+            <p style="margin: 6px 0 0 0; font-size: 14px; color: #94a3b8; text-transform: uppercase;">Tony Gists SmartTest Hub • Tony Gists SmartTest Hub</p>
           </div>
           <div style="padding: 32px 24px; color: #1e293b; background-color: #ffffff; line-height: 1.8; text-align: center;">
             <p style="font-size: 14px; text-transform: uppercase; color: #64748b; margin-top: 0;">This official credential is proudly presented to</p>
@@ -1576,12 +1576,12 @@ app.post('/api/auth/notify-email', async (req, res) => {
     } else if (type === 'pin_assigned') {
       const expiryLabel = expiresAt ? new Date(expiresAt).toLocaleDateString() : 'No fixed expiration';
       const usageLabel = usageLimit ? `${usageLimit} use(s)` : 'Standard usage';
-      subject = `🔑 Access PIN Issued: ${pinCode || 'Pending'} | Tonygists Forms`;
+      subject = `🔑 Access PIN Issued: ${pinCode || 'Pending'} | Tony Gists SmartTest Hub`;
       htmlContent = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #d97706; border-radius: 8px; overflow: hidden; box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.1);">
           <div style="background-color: #f59e0b; padding: 24px; text-align: center; color: #ffffff;">
             <h1 style="margin: 0; font-size: 24px; font-weight: bold; letter-spacing: -0.025em;">🔑 Examination Access PIN</h1>
-            <p style="margin: 4px 0 0 0; font-size: 14px; opacity: 0.9;">Tonygists Forms • Tony Gists SmartTest Hub</p>
+            <p style="margin: 4px 0 0 0; font-size: 14px; opacity: 0.9;">Tony Gists SmartTest Hub • Tony Gists SmartTest Hub</p>
           </div>
           <div style="padding: 24px; color: #1e293b; background-color: #ffffff; line-height: 1.6;">
             <p>Dear <strong>${name || 'Candidate'}</strong>,</p>
@@ -1603,19 +1603,19 @@ app.post('/api/auth/notify-email', async (req, res) => {
             <p style="font-size: 12px; color: #64748b;">Need help? Reach us at <a href="mailto:tonygists@gmail.com" style="color: #3b82f6;">tonygists@gmail.com</a>.</p>
           </div>
           <div style="background-color: #f1f5f9; padding: 16px; text-align: center; font-size: 11px; color: #64748b; border-top: 1px solid #e2e8f0;">
-            Tonygists Forms • Tony Gists SmartTest Hub
+            Tony Gists SmartTest Hub • Tony Gists SmartTest Hub
           </div>
         </div>
       `;
     } else if (type === 'exam_completed') {
       const examName = courseTitle || examinationTitle || 'Examination';
       const isPassed = passed === true || passed === 'true';
-      subject = `Examination Submission Confirmed: ${examName} | Tonygists Forms`;
+      subject = `Examination Submission Confirmed: ${examName} | Tony Gists SmartTest Hub`;
       htmlContent = `
         <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 8px; overflow: hidden;">
           <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff;">
             <h1 style="margin: 0; font-size: 21px;">Examination Submitted</h1>
-            <p style="margin: 4px 0 0; font-size: 13px; color: #cbd5e1;">Tonygists Forms • Tony Gists SmartTest Hub</p>
+            <p style="margin: 4px 0 0; font-size: 13px; color: #cbd5e1;">Tony Gists SmartTest Hub • Tony Gists SmartTest Hub</p>
           </div>
           <div style="padding: 24px; color: #1e293b; background: #ffffff; line-height: 1.6;">
             <p>Dear <strong>${name || 'Candidate'}</strong>,</p>
@@ -2096,7 +2096,7 @@ app.post('/api/admin/smtp-test', async (req, res) => {
       });
       recordNodeEmailLog({
         recipient: testEmail,
-        subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+        subject: '🧪 SMTP Delivery Verification | Tony Gists SmartTest Hub',
         category: 'test',
         status: 'Failed',
         error: errMsg
@@ -2120,7 +2120,7 @@ app.post('/api/admin/smtp-test', async (req, res) => {
     const testHtml = `
       <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #10b981; border-radius: 10px; overflow: hidden;">
         <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #10b981;">
-          <h1 style="margin: 0; font-size: 20px;">Tonygists Forms • SMTP Diagnostics</h1>
+          <h1 style="margin: 0; font-size: 20px;">Tony Gists SmartTest Hub • SMTP Diagnostics</h1>
           <p style="margin: 6px 0 0; font-size: 13px; color: #a7f3d0;">Live Gmail SMTP STARTTLS Verification Passed</p>
         </div>
         <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
@@ -2135,12 +2135,12 @@ app.post('/api/admin/smtp-test', async (req, res) => {
         </div>
       </div>
     `;
-    const testText = `DELIVERY SUCCESSFUL: Tonygists Forms SMTP Test.\nHost: ${cfg.host}:${cfg.port}\nSender: ${cfg.user}\nTimestamp: ${timestamp}`;
+    const testText = `DELIVERY SUCCESSFUL: Tony Gists SmartTest Hub SMTP Test.\nHost: ${cfg.host}:${cfg.port}\nSender: ${cfg.user}\nTimestamp: ${timestamp}`;
 
     const info = await tester.sendMail({
       from: cfg.from,
       to: testEmail,
-      subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+      subject: '🧪 SMTP Delivery Verification | Tony Gists SmartTest Hub',
       text: testText,
       html: testHtml
     });
@@ -2150,7 +2150,7 @@ app.post('/api/admin/smtp-test', async (req, res) => {
     });
     recordNodeEmailLog({
       recipient: testEmail,
-      subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+      subject: '🧪 SMTP Delivery Verification | Tony Gists SmartTest Hub',
       category: 'test',
       status: 'Sent to SMTP',
       messageId: info.messageId,
@@ -2171,7 +2171,7 @@ app.post('/api/admin/smtp-test', async (req, res) => {
     });
     recordNodeEmailLog({
       recipient: String(req.body?.testEmail || ''),
-      subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+      subject: '🧪 SMTP Delivery Verification | Tony Gists SmartTest Hub',
       category: 'test',
       status: 'Failed',
       error: classified.message

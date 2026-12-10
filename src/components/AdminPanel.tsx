@@ -618,7 +618,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         SMTP_HOST: smtpCfgHost.trim() || 'smtp.gmail.com',
         SMTP_PORT: smtpCfgPort.trim() || '587',
         SMTP_USER: cleanUser,
-        SMTP_FROM: smtpCfgFrom.trim() || `Tonygists Forms <${cleanUser}>`
+        SMTP_FROM: smtpCfgFrom.trim() || `Tony Gists SmartTest Hub <${cleanUser}>`
       };
       if (smtpCfgPass.trim() && !smtpCfgPass.includes('••••')) {
         payload.SMTP_PASS = smtpCfgPass.trim();
@@ -12803,7 +12803,7 @@ Answer: A`}
                                 type="text"
                                 value={smtpCfgFrom}
                                 onChange={(e) => setSmtpCfgFrom(e.target.value)}
-                                placeholder="Tonygists Forms <tonygists2@gmail.com>"
+                                placeholder="Tony Gists SmartTest Hub <tonygists2@gmail.com>"
                                 className="w-full px-2.5 py-1.5 text-[11px] font-mono bg-white border border-slate-200 rounded-lg"
                               />
                             </div>

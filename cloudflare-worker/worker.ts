@@ -1578,7 +1578,7 @@ export default {
         const isGmailHost = host.toLowerCase().includes('gmail') || user.toLowerCase().includes('gmail.com');
         const pass = isGmailHost ? rawPass.replace(/\s+/g, '') : rawPass;
         const resendApiKey = (env.RESEND_API_KEY || stored.RESEND_API_KEY || '').trim();
-        const from = rawFrom || (user ? `Tonygists Forms <${user}>` : '');
+        const from = rawFrom || (user ? `Tony Gists SmartTest Hub <${user}>` : '');
         return { host, port, user, pass, from, resendApiKey };
       };
 
@@ -1603,7 +1603,7 @@ export default {
           try {
             const fromHeader = mail.from && !mail.from.toLowerCase().includes('system-gatekeeper@tonygists.com')
               ? mail.from
-              : (smtpCfg.user ? `Tonygists Forms <${smtpCfg.user}>` : '');
+              : (smtpCfg.user ? `Tony Gists SmartTest Hub <${smtpCfg.user}>` : '');
             if (!fromHeader) {
               return {
                 success: false,
@@ -1859,7 +1859,7 @@ export default {
         const testHtml = `
           <div style="font-family: Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #10b981; border-radius: 10px; overflow: hidden;">
             <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #10b981;">
-              <h1 style="margin: 0; font-size: 20px; font-weight: bold;">Tonygists Forms • SMTP Diagnostics</h1>
+              <h1 style="margin: 0; font-size: 20px; font-weight: bold;">Tony Gists SmartTest Hub • SMTP Diagnostics</h1>
               <p style="margin: 6px 0 0 0; font-size: 13px; color: #a7f3d0;">Live Gmail SMTP STARTTLS Verification Passed</p>
             </div>
             <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
@@ -1875,12 +1875,12 @@ export default {
             </div>
           </div>
         `;
-        const testText = `DELIVERY SUCCESSFUL: Tonygists Forms SMTP Test.\nHost: ${smtpCfg.host}:${smtpCfg.port}\nSender: ${smtpCfg.user}\nTimestamp: ${new Date().toUTCString()}`;
+        const testText = `DELIVERY SUCCESSFUL: Tony Gists SmartTest Hub SMTP Test.\nHost: ${smtpCfg.host}:${smtpCfg.port}\nSender: ${smtpCfg.user}\nTimestamp: ${new Date().toUTCString()}`;
 
         const sendResult = await dispatchEmailWithFallback(smtpCfg, {
-          from: smtpCfg.from || `Tonygists Forms <${smtpCfg.user}>`,
+          from: smtpCfg.from || `Tony Gists SmartTest Hub <${smtpCfg.user}>`,
           to: testEmail,
-          subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+          subject: '🧪 SMTP Delivery Verification | Tony Gists SmartTest Hub',
           text: testText,
           html: testHtml
         });
@@ -1892,7 +1892,7 @@ export default {
             });
             await recordEmailLogD1(env.DB, {
               recipient: testEmail,
-              subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+              subject: '🧪 SMTP Delivery Verification | Tony Gists SmartTest Hub',
               category: 'test',
               status: 'Sent to SMTP',
               messageId: sendResult.messageId,
@@ -1904,7 +1904,7 @@ export default {
             });
             await recordEmailLogD1(env.DB, {
               recipient: testEmail,
-              subject: '🧪 SMTP Delivery Verification | Tonygists Forms',
+              subject: '🧪 SMTP Delivery Verification | Tony Gists SmartTest Hub',
               category: 'test',
               status: 'Failed',
               error: sendResult.error,
@@ -2000,7 +2000,7 @@ export default {
         }
 
         const sendRes = await dispatchEmailWithFallback(smtpCfg, {
-          from: smtpCfg.from || `Tonygists Forms <${smtpCfg.user}>`,
+          from: smtpCfg.from || `Tony Gists SmartTest Hub <${smtpCfg.user}>`,
           to: record.recipient,
           subject: record.subject,
           text: parsedPayload.text || record.subject,
@@ -2167,30 +2167,30 @@ export default {
 
         const supportFooterHtml = `
           <div style="background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 16px 24px; text-align: center; font-size: 12px; color: #64748b;">
-            <p style="margin: 0 0 6px 0;"><strong>Tonygists Forms • Tony Gists SmartTest Hub</strong></p>
+            <p style="margin: 0 0 6px 0;"><strong>Tony Gists SmartTest Hub • Tony Gists SmartTest Hub</strong></p>
             <p style="margin: 0;">Need help? Contact Support at <a href="mailto:tonygists@gmail.com" style="color: #2563eb; text-decoration: none; font-weight: bold;">tonygists@gmail.com</a> | Portal: <a href="${appUrl}" style="color: #2563eb; text-decoration: none;">${appUrl}</a></p>
           </div>
         `;
 
         const notifId = 'notif_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
-        let notifTitle = 'Tonygists Forms Notification';
+        let notifTitle = 'Tony Gists SmartTest Hub Notification';
         let notifMsg = `You have received a notification regarding ${courseTitle || regNumber || 'your academic account'}.`;
-        let emailSubject = `Notification | Tonygists Forms`;
+        let emailSubject = `Notification | Tony Gists SmartTest Hub`;
         let emailHtml = '';
 
         if (type === 'pending_signup') {
           notifTitle = 'Registration Received - Approval Pending';
-          notifMsg = `Your registration for Tonygists Forms (Tony Gists SmartTest Hub) has been received and is pending administrator approval.`;
-          emailSubject = `Registration Received - Approval Pending | Tonygists Forms`;
+          notifMsg = `Your registration for Tony Gists SmartTest Hub (Tony Gists SmartTest Hub) has been received and is pending administrator approval.`;
+          emailSubject = `Registration Received - Approval Pending | Tony Gists SmartTest Hub`;
           emailHtml = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
               <div style="background-color: #d97706; padding: 24px; text-align: center; color: #ffffff;">
                 <h1 style="margin: 0; font-size: 21px; font-weight: bold;">Registration Awaiting Approval</h1>
-                <p style="margin: 4px 0 0 0; font-size: 13px;">Tonygists Forms • Tony Gists SmartTest Hub</p>
+                <p style="margin: 4px 0 0 0; font-size: 13px;">Tony Gists SmartTest Hub • Tony Gists SmartTest Hub</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
                 <p>Dear <strong>${safeName}</strong>,</p>
-                <p>Your registration request has been received on <strong>Tonygists Forms</strong> and is currently <strong>PENDING</strong> administrator review.</p>
+                <p>Your registration request has been received on <strong>Tony Gists SmartTest Hub</strong> and is currently <strong>PENDING</strong> administrator review.</p>
                 <div style="background-color: #fffbeb; border-left: 4px solid #f59e0b; padding: 16px; margin: 18px 0; border-radius: 6px;">
                   <p style="margin: 4px 0;"><strong>Full Name:</strong> ${safeName}</p>
                   <p style="margin: 4px 0;"><strong>Email Address:</strong> ${safeEmail}</p>
@@ -2207,16 +2207,16 @@ export default {
         } else if (type === 'admin_new_signup') {
           notifTitle = `New User Sign-Up: ${name}`;
           notifMsg = `${name} (${candidateEmail || email}) registered and is awaiting approval.`;
-          emailSubject = `Action Required: New Candidate Sign-Up Awaiting Approval | Tonygists Forms`;
+          emailSubject = `Action Required: New Candidate Sign-Up Awaiting Approval | Tony Gists SmartTest Hub`;
           emailHtml = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
               <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff;">
                 <h1 style="margin: 0; font-size: 21px; font-weight: bold;">New User Sign-Up Alert</h1>
-                <p style="margin: 4px 0 0 0; font-size: 13px; color: #cbd5e1;">Tonygists Forms Control Panel</p>
+                <p style="margin: 4px 0 0 0; font-size: 13px; color: #cbd5e1;">Tony Gists SmartTest Hub Control Panel</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
                 <p>Hello <strong>Super Admin Tonygists</strong>,</p>
-                <p>A new user has registered on <strong>Tonygists Forms</strong> and is currently <strong>PENDING APPROVAL</strong>.</p>
+                <p>A new user has registered on <strong>Tony Gists SmartTest Hub</strong> and is currently <strong>PENDING APPROVAL</strong>.</p>
                 <div style="background-color: #f1f5f9; border-left: 4px solid #475569; padding: 16px; margin: 18px 0; border-radius: 6px;">
                   <p style="margin: 4px 0;"><strong>Full Name:</strong> ${safeName}</p>
                   <p style="margin: 4px 0;"><strong>Email Address:</strong> ${safeCandidateEmail}</p>
@@ -2233,12 +2233,12 @@ export default {
         } else if (type === 'admin_certificate_request') {
           notifTitle = `Certificate Request: ${name}`;
           notifMsg = `${name} (${candidateEmail || email}) requested a certificate for ${courseTitle || 'CBT Assessment'}.`;
-          emailSubject = `Action Required: Certificate Request - ${courseTitle || 'Academic Certificate'} | Tonygists Forms`;
+          emailSubject = `Action Required: Certificate Request - ${courseTitle || 'Academic Certificate'} | Tony Gists SmartTest Hub`;
           emailHtml = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
               <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #f59e0b;">
                 <h1 style="margin: 0; font-size: 21px; color: #f59e0b;">🏆 Certificate Request Alert</h1>
-                <p style="margin: 4px 0 0 0; font-size: 13px; color: #cbd5e1;">Tonygists Forms Control Panel</p>
+                <p style="margin: 4px 0 0 0; font-size: 13px; color: #cbd5e1;">Tony Gists SmartTest Hub Control Panel</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
                 <p>Hello <strong>Super Admin Tonygists</strong>,</p>
@@ -2264,12 +2264,12 @@ export default {
             : `${appUrl}/?verify=${encodeURIComponent(certificateNumber || '')}`;
           notifTitle = `Certificate Awarded: ${courseTitle || 'Academic Certificate'}`;
           notifMsg = `Congratulations ${name}! Your official certificate (${certificateNumber || notifId}) for ${courseTitle || 'CBT Evaluation'} has been issued.`;
-          emailSubject = `🏆 Official Certificate Issued: ${courseTitle || 'Achievement'} | Tonygists Forms`;
+          emailSubject = `🏆 Official Certificate Issued: ${courseTitle || 'Achievement'} | Tony Gists SmartTest Hub`;
           emailHtml = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 2px solid #d4af37; border-radius: 12px; overflow: hidden; background: #ffffff;">
               <div style="background-color: #0f172a; padding: 26px; text-align: center; color: #ffffff; border-bottom: 4px solid #f59e0b;">
                 <h1 style="color: #f59e0b; margin: 0; font-size: 22px;">🏆 Official Certificate of Achievement</h1>
-                <p style="margin: 6px 0 0; color: #cbd5e1; font-size: 13px;">Tonygists Forms • Tony Gists SmartTest Hub</p>
+                <p style="margin: 6px 0 0; color: #cbd5e1; font-size: 13px;">Tony Gists SmartTest Hub • Tony Gists SmartTest Hub</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.65;">
                 <p>Dear <strong>${safeName}</strong>,</p>
@@ -2296,12 +2296,12 @@ export default {
           const transcriptUrl = `${appUrl}/?portal=student&view=transcript`;
           notifTitle = `Graded Transcript Released: ${courseTitle || 'Examination'}`;
           notifMsg = `Dear ${name}, your official graded academic transcript (Ref: ${resultId || notifId}) for ${courseTitle || 'Examination'} has been issued.`;
-          emailSubject = `📄 Official Academic Transcript Issued: ${courseTitle || 'Examination'} | Tonygists Forms`;
+          emailSubject = `📄 Official Academic Transcript Issued: ${courseTitle || 'Examination'} | Tony Gists SmartTest Hub`;
           emailHtml = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
               <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #10b981;">
                 <h1 style="margin: 0; font-size: 21px;">📄 Official Academic Transcript</h1>
-                <p style="margin: 6px 0 0; color: #cbd5e1; font-size: 13px;">Tonygists Forms • Tony Gists SmartTest Hub</p>
+                <p style="margin: 6px 0 0; color: #cbd5e1; font-size: 13px;">Tony Gists SmartTest Hub • Tony Gists SmartTest Hub</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.65;">
                 <p>Dear <strong>${safeName}</strong>,</p>
@@ -2325,22 +2325,22 @@ export default {
           `;
         } else if (type === 'signup' || type === 'approved') {
           const isApproved = type === 'approved';
-          notifTitle = isApproved ? 'Account Approved & Activated' : 'Welcome to Tonygists Forms';
+          notifTitle = isApproved ? 'Account Approved & Activated' : 'Welcome to Tony Gists SmartTest Hub';
           notifMsg = isApproved
-            ? `Your registration profile on Tonygists Forms has been approved and activated.`
-            : `Welcome to Tonygists Forms! Your registration has been completed.`;
+            ? `Your registration profile on Tony Gists SmartTest Hub has been approved and activated.`
+            : `Welcome to Tony Gists SmartTest Hub! Your registration has been completed.`;
           emailSubject = isApproved
-            ? `Account Approved - Access Granted | Tonygists Forms`
-            : `Welcome to Tonygists Forms - Registration Completed!`;
+            ? `Account Approved - Access Granted | Tony Gists SmartTest Hub`
+            : `Welcome to Tony Gists SmartTest Hub - Registration Completed!`;
           emailHtml = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
               <div style="background-color: ${isApproved ? '#10b981' : '#1e3a8a'}; padding: 24px; text-align: center; color: #ffffff;">
-                <h1 style="margin: 0; font-size: 21px;">${isApproved ? 'Account Approved & Activated' : 'Welcome to Tonygists Forms'}</h1>
+                <h1 style="margin: 0; font-size: 21px;">${isApproved ? 'Account Approved & Activated' : 'Welcome to Tony Gists SmartTest Hub'}</h1>
                 <p style="margin: 4px 0 0; font-size: 13px;">Tony Gists SmartTest Hub</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
                 <p>Dear <strong>${safeName}</strong>,</p>
-                <p>${isApproved ? 'Congratulations! Your profile on Tonygists Forms has been APPROVED and activated.' : 'Congratulations! Your academic profile has been successfully registered on Tonygists Forms.'}</p>
+                <p>${isApproved ? 'Congratulations! Your profile on Tony Gists SmartTest Hub has been APPROVED and activated.' : 'Congratulations! Your academic profile has been successfully registered on Tony Gists SmartTest Hub.'}</p>
                 <div style="background-color: #f8fafc; border-left: 4px solid ${isApproved ? '#10b981' : '#3b82f6'}; padding: 14px; margin: 16px 0; border-radius: 6px;">
                   <p style="margin: 4px 0;"><strong>Email:</strong> ${safeEmail}</p>
                   <p style="margin: 4px 0;"><strong>Registration ID:</strong> <code>${safeReg}</code></p>
@@ -2353,17 +2353,17 @@ export default {
           `;
         } else if (type === 'declined') {
           notifTitle = 'Registration Status Update - Declined';
-          notifMsg = `Your registration request on Tonygists Forms was declined.`;
-          emailSubject = `Registration Status Update - Declined | Tonygists Forms`;
+          notifMsg = `Your registration request on Tony Gists SmartTest Hub was declined.`;
+          emailSubject = `Registration Status Update - Declined | Tony Gists SmartTest Hub`;
           emailHtml = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
               <div style="background-color: #e11d48; padding: 24px; text-align: center; color: #ffffff;">
                 <h1 style="margin: 0; font-size: 21px;">Registration Request Declined</h1>
-                <p style="margin: 4px 0 0; font-size: 13px;">Tonygists Forms</p>
+                <p style="margin: 4px 0 0; font-size: 13px;">Tony Gists SmartTest Hub</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
                 <p>Dear <strong>${safeName}</strong>,</p>
-                <p>We regret to inform you that your registration request on <strong>Tonygists Forms</strong> was <strong>DECLINED</strong> at this time.</p>
+                <p>We regret to inform you that your registration request on <strong>Tony Gists SmartTest Hub</strong> was <strong>DECLINED</strong> at this time.</p>
                 <div style="background-color: #fff1f2; border-left: 4px solid #f43f5e; padding: 14px; margin: 16px 0; border-radius: 6px;">
                   <p style="margin: 4px 0;"><strong>Full Name:</strong> ${safeName}</p>
                   <p style="margin: 4px 0;"><strong>Email:</strong> ${safeEmail}</p>
@@ -2377,12 +2377,12 @@ export default {
           const enrollNum = escapeHtml(body.enrollmentNumber || 'Pending');
           notifTitle = `Exam Enrollment Confirmed: ${examinationTitle || 'Examination'}`;
           notifMsg = `Your exam enrollment (${body.enrollmentNumber || ''}) for ${examinationTitle} has been recorded.`;
-          emailSubject = `Exam Enrollment Confirmed - Ref: ${body.enrollmentNumber || 'Pending'} | Tonygists Forms`;
+          emailSubject = `Exam Enrollment Confirmed - Ref: ${body.enrollmentNumber || 'Pending'} | Tony Gists SmartTest Hub`;
           emailHtml = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #1e3a8a; border-radius: 10px; overflow: hidden; background: #ffffff;">
               <div style="background-color: #1e3a8a; padding: 24px; text-align: center; color: #ffffff;">
                 <h1 style="margin: 0; font-size: 21px;">Exam Enrollment Confirmed</h1>
-                <p style="margin: 4px 0 0; font-size: 13px;">Tonygists Forms</p>
+                <p style="margin: 4px 0 0; font-size: 13px;">Tony Gists SmartTest Hub</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
                 <p>Dear <strong>${safeName}</strong>,</p>
@@ -2405,16 +2405,16 @@ export default {
           const expiryDisplay = expiresAt ? new Date(expiresAt).toLocaleDateString('en-US', { dateStyle: 'medium' }) : 'No Expiry Configured';
           notifTitle = 'Access PIN Authorized';
           notifMsg = `Your CBT Access PIN (${pinCode}) is now active. Usage Limit: ${usageText}. Expiry: ${expiryDisplay}. Sign in at ${env.APP_URL || 'https://sth.tonygists.name.ng'} and enter your PIN to unlock your examination.`;
-          emailSubject = `🔑 Your Authorized Access PIN: ${pinCode || 'Active'} | Tonygists Forms`;
+          emailSubject = `🔑 Your Authorized Access PIN: ${pinCode || 'Active'} | Tony Gists SmartTest Hub`;
           emailHtml = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #f59e0b; border-radius: 12px; overflow: hidden; background: #ffffff;">
               <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #f59e0b;">
                 <h1 style="margin: 0; font-size: 21px; color: #fbbf24;">🔑 Access PIN Authorized</h1>
-                <p style="margin: 6px 0 0; font-size: 13px; color: #cbd5e1;">Tonygists Forms • Tony Gists SmartTest Hub</p>
+                <p style="margin: 6px 0 0; font-size: 13px; color: #cbd5e1;">Tony Gists SmartTest Hub • Tony Gists SmartTest Hub</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.65;">
                 <p>Dear <strong>${safeName}</strong>,</p>
-                <p>An official examination Access PIN has been generated and authorized for your account on <strong>Tonygists Forms</strong>:</p>
+                <p>An official examination Access PIN has been generated and authorized for your account on <strong>Tony Gists SmartTest Hub</strong>:</p>
                 <div style="background-color: #fffbeb; border: 2px dashed #f59e0b; border-radius: 10px; padding: 18px; text-align: center; margin: 18px 0;">
                   <p style="margin: 0 0 6px 0; font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: #92400e; font-weight: bold;">Your Authorized Access PIN</p>
                   <code style="font-size: 24px; font-weight: 900; letter-spacing: 2px; color: #b45309;">${safePin}</code>
@@ -2443,13 +2443,13 @@ export default {
             ? `${name} (${candidateEmail || email}) completed "${courseTitle}" with score ${scorePercent}%.`
             : `Your submission for "${courseTitle}" has been recorded (${scorePercent}%).`;
           emailSubject = isAdminAlert
-            ? `Exam Submission Alert: ${name} - ${courseTitle} | Tonygists Forms`
-            : `Exam Submission Receipt: ${courseTitle} | Tonygists Forms`;
+            ? `Exam Submission Alert: ${name} - ${courseTitle} | Tony Gists SmartTest Hub`
+            : `Exam Submission Receipt: ${courseTitle} | Tony Gists SmartTest Hub`;
           emailHtml = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
               <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff;">
                 <h1 style="margin: 0; font-size: 20px;">${isAdminAlert ? '📊 Candidate Exam Completed' : '✅ Examination Submitted Successfully'}</h1>
-                <p style="margin: 4px 0 0; font-size: 13px; color: #cbd5e1;">Tonygists Forms • Tony Gists SmartTest Hub</p>
+                <p style="margin: 4px 0 0; font-size: 13px; color: #cbd5e1;">Tony Gists SmartTest Hub • Tony Gists SmartTest Hub</p>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
                 <p>Dear <strong>${isAdminAlert ? 'Administrator' : safeName}</strong>,</p>
@@ -2468,7 +2468,7 @@ export default {
           emailHtml = `
             <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
               <div style="background-color: #0f172a; padding: 20px; text-align: center; color: #ffffff;">
-                <h1 style="margin: 0; font-size: 20px;">Tonygists Forms</h1>
+                <h1 style="margin: 0; font-size: 20px;">Tony Gists SmartTest Hub</h1>
               </div>
               <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
                 <p>Dear <strong>${safeName}</strong>,</p>
@@ -2519,7 +2519,7 @@ export default {
 
         if (isMailerConfigured && emailHtml) {
           const sendRes = await dispatchEmailWithFallback(smtpCfg, {
-            from: smtpCfg.from || `Tonygists Forms <${smtpCfg.user}>`,
+            from: smtpCfg.from || `Tony Gists SmartTest Hub <${smtpCfg.user}>`,
             to: email,
             subject: emailSubject,
             text: notifMsg,
@@ -2641,12 +2641,12 @@ export default {
         const loginHtml = `
           <div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif; max-width: 600px; margin: 0 auto; border: 1px solid #e2e8f0; border-radius: 10px; overflow: hidden; background: #ffffff;">
             <div style="background-color: #0f172a; padding: 24px; text-align: center; color: #ffffff; border-bottom: 4px solid #3b82f6;">
-              <h1 style="margin: 0; font-size: 20px;">Tonygists Forms • Sign-In Confirmation</h1>
+              <h1 style="margin: 0; font-size: 20px;">Tony Gists SmartTest Hub • Sign-In Confirmation</h1>
               <p style="margin: 6px 0 0; font-size: 13px; color: #94a3b8;">Tony Gists SmartTest Hub Security Checkpoint</p>
             </div>
             <div style="padding: 24px; color: #1e293b; line-height: 1.6;">
               <p>Hello <strong>${escapeHtml(name)}</strong>,</p>
-              <p>Your <strong>Tonygists Forms</strong> account (<strong>${escapeHtml(email)}</strong>) was successfully signed in.</p>
+              <p>Your <strong>Tony Gists SmartTest Hub</strong> account (<strong>${escapeHtml(email)}</strong>) was successfully signed in.</p>
               <div style="background-color: #f8fafc; border: 1px solid #e2e8f0; border-left: 4px solid #10b981; border-radius: 8px; padding: 16px; margin: 18px 0;">
                 <p style="margin: 4px 0;"><strong>Account Holder:</strong> ${escapeHtml(name)}</p>
                 <p style="margin: 4px 0;"><strong>Account Role:</strong> ${escapeHtml(role)}</p>
@@ -2659,11 +2659,11 @@ export default {
               <p style="font-size: 12px; color: #64748b;">If you did not authorize this sign-in, please contact <a href="mailto:tonygists@gmail.com">tonygists@gmail.com</a> immediately.</p>
             </div>
             <div style="background-color: #f8fafc; border-top: 1px solid #e2e8f0; padding: 14px 24px; text-align: center; font-size: 12px; color: #64748b;">
-              Tonygists Forms • <a href="${appUrl}" style="color: #2563eb;">${appUrl}</a> • Support: <a href="mailto:tonygists@gmail.com">tonygists@gmail.com</a>
+              Tony Gists SmartTest Hub • <a href="${appUrl}" style="color: #2563eb;">${appUrl}</a> • Support: <a href="mailto:tonygists@gmail.com">tonygists@gmail.com</a>
             </div>
           </div>
         `;
-        const loginText = `Tonygists Forms Sign-In Confirmation\nHello ${name},\n\nYour account (${email}) was accessed on ${loginTime}.\nDevice: ${device}\nRole: ${role}\nIf this was not you, contact tonygists@gmail.com immediately.`;
+        const loginText = `Tony Gists SmartTest Hub Sign-In Confirmation\nHello ${name},\n\nYour account (${email}) was accessed on ${loginTime}.\nDevice: ${device}\nRole: ${role}\nIf this was not you, contact tonygists@gmail.com immediately.`;
 
         const smtpCfg = await getEffectiveSmtpConfig();
         const isMailerConfigured = Boolean((smtpCfg.user && smtpCfg.user.includes('@') && smtpCfg.pass) || (smtpCfg.resendApiKey && smtpCfg.user));
@@ -2673,9 +2673,9 @@ export default {
 
         if (isMailerConfigured) {
           const sendRes = await dispatchEmailWithFallback(smtpCfg, {
-            from: smtpCfg.from || `Tonygists Forms <${smtpCfg.user}>`,
+            from: smtpCfg.from || `Tony Gists SmartTest Hub <${smtpCfg.user}>`,
             to: email,
-            subject: '🔐 New Sign-In Confirmation | Tonygists Forms',
+            subject: '🔐 New Sign-In Confirmation | Tony Gists SmartTest Hub',
             text: loginText,
             html: loginHtml
           });
@@ -2689,7 +2689,7 @@ export default {
         if (env.DB) {
           await recordEmailLogD1(env.DB, {
             recipient: email,
-            subject: '🔐 New Sign-In Confirmation | Tonygists Forms',
+            subject: '🔐 New Sign-In Confirmation | Tony Gists SmartTest Hub',
             category: 'login_alert',
             status: smtpSent ? 'Sent to SMTP' : 'Failed',
             messageId: messageId || undefined,
@@ -2767,7 +2767,7 @@ export default {
         const inquiryText = `Customer Name: ${name}\nEmail: ${email}\nMessage:\n${message}`;
         if ((smtpCfg.user && smtpCfg.user.includes('@') && smtpCfg.pass) || (smtpCfg.resendApiKey && smtpCfg.user)) {
           const sendRes = await dispatchEmailWithFallback(smtpCfg, {
-            from: smtpCfg.from || `Tonygists Forms <${smtpCfg.user}>`,
+            from: smtpCfg.from || `Tony Gists SmartTest Hub <${smtpCfg.user}>`,
             to: 'tonygists@gmail.com',
             subject: `New Live Chat Inquiry - ${name} (${email})`,
             text: inquiryText,
