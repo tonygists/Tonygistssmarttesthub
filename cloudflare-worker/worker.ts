@@ -99,6 +99,17 @@ import type {
   StudentAttendanceRecord,
   StudentAttendanceSession
 } from '../src/types';
+import {
+  CANONICAL_SEO_URLS,
+  buildBingSiteAuthXml,
+  buildLlmsTxt,
+  buildRobotsTxt,
+  buildSitemapXml,
+  injectSeoIntoHtml,
+  normalizeGoogleVerificationFile,
+  shouldHandleHtmlNavigation
+} from '../src/utils/seoServerHelpers';
+import { CANONICAL_SITE_ORIGIN } from '../src/utils/seo';
 
 async function getCoreTableCountsD1(db: D1Database, includeExtended = false): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
@@ -198,6 +209,9 @@ export interface Env {
   APP_PASSWORD?: string;
   SMTP_FROM?: string;
   RESEND_API_KEY?: string;
+  GOOGLE_SITE_VERIFICATION?: string;
+  BING_SITE_VERIFICATION?: string;
+  INDEXNOW_KEY?: string;
 }
 
 const SUPER_ADMIN_EMAIL = 'tonygists@gmail.com';
@@ -278,6 +292,7 @@ function jsonResponse(request: Request, data: any, status = 200, extraHeaders: R
     headers: {
       ...getCorsHeaders(request),
       'Content-Type': 'application/json',
+      'X-Robots-Tag': 'noindex, nofollow, noarchive',
       ...extraHeaders
     }
   });
@@ -1345,7 +1360,8 @@ export default {
         !env.DB &&
         url.pathname.startsWith('/api/') &&
         url.pathname !== '/api/health' &&
-        url.pathname !== '/api/cloudflare/credentials'
+        url.pathname !== '/api/cloudflare/credentials' &&
+        url.pathname !== '/api/seo/meta'
       ) {
         return jsonResponse(
           request,
@@ -1357,6 +1373,221 @@ export default {
             misnamedR2Bindings
           },
           503
+        );
+      }
+
+      const resolveWorkerSeoConfig = async () => {
+        let stored: Record<string, any> = {};
+        if (env.DB) {
+          try {
+            const row = await env.DB.prepare("SELECT data_json FROM generic_documents WHERE path = 'system_settings/credentials' LIMIT 1").first<any>();
+            if (row?.data_json) {
+              const parsed = JSON.parse(row.data_json);
+              if (parsed && typeof parsed === 'object') stored = parsed;
+            }
+          } catch {
+            // Optional table if not yet initialized
+          }
+        }
+        return {
+          googleVerificationToken: String(
+            env.GOOGLE_SITE_VERIFICATION || stored.GOOGLE_SITE_VERIFICATION || ''
+          ).trim(),
+          bingVerificationToken: String(
+            env.BING_SITE_VERIFICATION || stored.BING_SITE_VERIFICATION || ''
+          ).trim(),
+          indexNowKey: String(
+            env.INDEXNOW_KEY || stored.INDEXNOW_KEY || ''
+          ).trim()
+        };
+      };
+
+      // -------------------------------------------------------------
+      // ROUTE: Search Engine & AI Discovery Endpoints
+      // -------------------------------------------------------------
+      if (request.method === 'GET' && url.pathname === '/sitemap.xml') {
+        return new Response(buildSitemapXml(), {
+          status: 200,
+          headers: {
+            'Content-Type': 'application/xml; charset=utf-8',
+            'Cache-Control': 'public, max-age=3600'
+          }
+        });
+      }
+
+      if (request.method === 'GET' && url.pathname === '/robots.txt') {
+        return new Response(buildRobotsTxt(), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'public, max-age=3600'
+          }
+        });
+      }
+
+      if (request.method === 'GET' && url.pathname === '/llms.txt') {
+        return new Response(buildLlmsTxt(), {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'public, max-age=3600'
+          }
+        });
+      }
+
+      if (request.method === 'GET' && url.pathname === '/BingSiteAuth.xml') {
+        const cfg = await resolveWorkerSeoConfig();
+        if (!cfg.bingVerificationToken) {
+          return new Response('Bing verification token not configured.', { status: 404 });
+        }
+        return new Response(buildBingSiteAuthXml(cfg.bingVerificationToken), {
+          status: 200,
+          headers: { 'Content-Type': 'application/xml; charset=utf-8' }
+        });
+      }
+
+      if (request.method === 'GET' && /^\/google[a-zA-Z0-9_-]+\.html$/i.test(url.pathname)) {
+        const cfg = await resolveWorkerSeoConfig();
+        const matchedFile = normalizeGoogleVerificationFile(cfg.googleVerificationToken);
+        const requestedName = url.pathname.replace(/^\/+/, '');
+        if (matchedFile && matchedFile.filename.toLowerCase() === requestedName.toLowerCase()) {
+          return new Response(matchedFile.content, {
+            status: 200,
+            headers: { 'Content-Type': 'text/html; charset=utf-8' }
+          });
+        }
+      }
+
+      if (request.method === 'GET' && /^\/[a-zA-Z0-9-]{8,128}\.txt$/.test(url.pathname)) {
+        const cfg = await resolveWorkerSeoConfig();
+        const requestedKey = url.pathname.replace(/^\/+/, '').replace(/\.txt$/i, '');
+        if (cfg.indexNowKey && requestedKey === cfg.indexNowKey) {
+          return new Response(cfg.indexNowKey, {
+            status: 200,
+            headers: { 'Content-Type': 'text/plain; charset=utf-8' }
+          });
+        }
+      }
+
+      if (request.method === 'GET' && url.pathname === '/api/seo/meta') {
+        const cfg = await resolveWorkerSeoConfig();
+        const googleFile = normalizeGoogleVerificationFile(cfg.googleVerificationToken);
+        return jsonResponse(request, {
+          canonicalOrigin: CANONICAL_SITE_ORIGIN,
+          googleVerificationToken: googleFile ? '' : cfg.googleVerificationToken,
+          bingVerificationToken: cfg.bingVerificationToken,
+          indexNowConfigured: Boolean(cfg.indexNowKey)
+        });
+      }
+
+      if (request.method === 'GET' && url.pathname === '/api/seo/readiness') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
+        const cfg = await resolveWorkerSeoConfig();
+        return jsonResponse(request, {
+          success: true,
+          canonicalOrigin: CANONICAL_SITE_ORIGIN,
+          sitemapUrl: `${CANONICAL_SITE_ORIGIN}/sitemap.xml`,
+          robotsUrl: `${CANONICAL_SITE_ORIGIN}/robots.txt`,
+          llmsUrl: `${CANONICAL_SITE_ORIGIN}/llms.txt`,
+          publicUrls: CANONICAL_SEO_URLS,
+          verification: {
+            googleConfigured: Boolean(cfg.googleVerificationToken),
+            bingConfigured: Boolean(cfg.bingVerificationToken),
+            indexNowConfigured: Boolean(cfg.indexNowKey)
+          },
+          manualStepsRemaining: [
+            'Add domain property sth.tonygists.name.ng in Google Search Console and verify DNS TXT or meta token.',
+            'Submit https://sth.tonygists.name.ng/sitemap.xml in Google Search Console and Microsoft Bing Webmaster Tools.',
+            'Trigger IndexNow URL submission after publishing public page updates.'
+          ]
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/seo/config') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
+        const body: any = await request.json().catch(() => ({}));
+        await env.DB.prepare(
+          `CREATE TABLE IF NOT EXISTS generic_documents (path TEXT PRIMARY KEY, collection_name TEXT NOT NULL, doc_id TEXT NOT NULL, data_json TEXT NOT NULL, updated_at TEXT NOT NULL)`
+        ).run().catch(() => {});
+        const row = await env.DB.prepare("SELECT data_json FROM generic_documents WHERE path = 'system_settings/credentials' LIMIT 1").first<any>().catch(() => null);
+        const existing = row?.data_json ? JSON.parse(row.data_json) : {};
+        const updated = { ...existing, id: 'credentials' };
+        if (typeof body.googleVerificationToken === 'string') {
+          updated.GOOGLE_SITE_VERIFICATION = body.googleVerificationToken.trim();
+        }
+        if (typeof body.bingVerificationToken === 'string') {
+          updated.BING_SITE_VERIFICATION = body.bingVerificationToken.trim();
+        }
+        if (typeof body.indexNowKey === 'string') {
+          updated.INDEXNOW_KEY = body.indexNowKey.trim();
+        }
+        const nowIso = new Date().toISOString();
+        await env.DB.prepare(
+          `INSERT INTO generic_documents (path, collection_name, doc_id, data_json, updated_at)
+           VALUES ('system_settings/credentials', 'system_settings', 'credentials', ?, ?)
+           ON CONFLICT(path) DO UPDATE SET data_json = excluded.data_json, updated_at = excluded.updated_at`
+        ).bind(JSON.stringify(updated), nowIso).run();
+        return jsonResponse(request, {
+          success: true,
+          message: 'SEO verification tokens updated in Cloudflare D1.',
+          verification: {
+            googleConfigured: Boolean(env.GOOGLE_SITE_VERIFICATION || updated.GOOGLE_SITE_VERIFICATION),
+            bingConfigured: Boolean(env.BING_SITE_VERIFICATION || updated.BING_SITE_VERIFICATION),
+            indexNowConfigured: Boolean(env.INDEXNOW_KEY || updated.INDEXNOW_KEY)
+          }
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/seo/indexnow') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx?.isAdmin) {
+          return jsonResponse(request, { success: false, error: 'Administrator authentication required.' }, 403);
+        }
+        const cfg = await resolveWorkerSeoConfig();
+        if (!cfg.indexNowKey) {
+          return jsonResponse(
+            request,
+            {
+              success: false,
+              error: 'INDEXNOW_KEY is not configured. Add INDEXNOW_KEY in Cloudflare Worker environment or /api/seo/config first.'
+            },
+            400
+          );
+        }
+        const body: any = await request.json().catch(() => ({}));
+        const requestedUrls = Array.isArray(body?.urlList) && body.urlList.length > 0
+          ? body.urlList
+              .map((u: unknown) => String(u || '').trim())
+              .filter((u: string) => u.startsWith(CANONICAL_SITE_ORIGIN))
+          : CANONICAL_SEO_URLS;
+
+        const upstream = await fetch('https://api.indexnow.org/indexnow', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json; charset=utf-8' },
+          body: JSON.stringify({
+            host: 'sth.tonygists.name.ng',
+            key: cfg.indexNowKey,
+            keyLocation: `${CANONICAL_SITE_ORIGIN}/${cfg.indexNowKey}.txt`,
+            urlList: requestedUrls
+          })
+        });
+        const responseText = await upstream.text().catch(() => '');
+        return jsonResponse(
+          request,
+          {
+            success: upstream.ok,
+            upstreamStatus: upstream.status,
+            submittedCount: requestedUrls.length,
+            urlList: requestedUrls,
+            responseText: responseText.slice(0, 500)
+          },
+          upstream.ok ? 200 : 502
         );
       }
 
@@ -6232,9 +6463,35 @@ export default {
       }
 
       // -------------------------------------------------------------
-      // ROUTE: STATIC SPA ASSETS FALLBACK
+      // ROUTE: STATIC SPA ASSETS FALLBACK (SEO-AWARE + HTTP 404)
       // -------------------------------------------------------------
       if (env.ASSETS && !url.pathname.startsWith('/api/')) {
+        if (shouldHandleHtmlNavigation(request.method, url.pathname, request.headers.get('Accept') || undefined)) {
+          const indexUrl = new URL('/index.html', url.origin);
+          const assetReq = new Request(indexUrl.toString(), { method: 'GET', headers: request.headers });
+          const assetResp = await env.ASSETS.fetch(assetReq);
+          const contentType = assetResp.headers.get('Content-Type') || '';
+          if (assetResp.ok && contentType.includes('text/html')) {
+            const rawHtml = await assetResp.text();
+            const seoCfg = await resolveWorkerSeoConfig();
+            const googleFile = normalizeGoogleVerificationFile(seoCfg.googleVerificationToken);
+            const { html, seo } = injectSeoIntoHtml(rawHtml, {
+              pathname: url.pathname,
+              search: url.search.replace(/^\?/, ''),
+              googleVerificationToken: googleFile ? '' : seoCfg.googleVerificationToken,
+              bingVerificationToken: seoCfg.bingVerificationToken
+            });
+            const headers = new Headers(assetResp.headers);
+            headers.set('Content-Type', 'text/html; charset=utf-8');
+            headers.set('X-Robots-Tag', seo.robotsHeader);
+            headers.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+            return new Response(html, {
+              status: seo.status,
+              headers
+            });
+          }
+          return assetResp;
+        }
         return env.ASSETS.fetch(request);
       }
 

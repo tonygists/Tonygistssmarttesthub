@@ -14,6 +14,7 @@ import logoUrl from '../assets/images/tonygists_logo_1781254317413.jpg';
 import { CBTUser, getSchoolPrefix, getClassCode, isSuperAdminEmail, getCanonicalRoleForKnownEmail, enforceCanonicalUserRole } from '../types';
 import { saveStaffMember, syncStaffProfileOnLogin, getCanonicalUser, canAccessStaff } from '../utils/staffUtils';
 import { HomepageCountdownBanner } from './HomepageCountdownBanner';
+import { PublicSeoOverviewSections } from './PublicSeoSections';
 
 interface SignupLoginProps {
   onAuthSuccess: (user: CBTUser) => void;
@@ -794,7 +795,10 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
           <div className="relative overflow-hidden rounded-2xl border-4 border-slate-800 shadow-2xl bg-slate-950 transition-all hover:border-amber-500/50 group">
             <img 
               src={heroBannerUrl} 
-              alt="Tony Gists SmartTest Hub Banner" 
+              alt="TonyGists Smart Test Hub — Online CBT Examination, Practical Assessment and Student Testing Platform" 
+              width={1200}
+              height={675}
+              fetchPriority="high"
               referrerPolicy="no-referrer"
               className="w-full h-auto object-cover transform transition duration-500 group-hover:scale-102"
             />
@@ -802,10 +806,10 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
 
           <div className="space-y-4">
             <h1 className="text-3xl font-extrabold text-white tracking-tight leading-tight lg:text-4xl">
-              TonyGists Smart Test Hub | <span className="text-amber-400 font-serif">Online Exams</span>, CBT & Student Assessment Platform
+              TonyGists Smart Test Hub – Online CBT, Examinations and Practical Assessments.
             </h1>
             <p className="text-slate-300 text-sm leading-relaxed max-w-2xl">
-              TonyGists Smart Test Hub (STH) is a digital examination and assessment platform designed to help schools, students and organizations create, manage and take online examinations, CBT tests, assessments, staff training tests and promotion examinations. It serves as a unified digital examination platform and school examination portal for secure examination management, hosting online school tests, school-based assessments, staff training assessments, and student and staff examination records.
+              TonyGists Smart Test Hub (STH) is an online examination platform, digital examination system, and CBT practice test portal designed for schools, universities, training institutions, staff teams, and students. Conduct timed objective MCQ examinations, online practical examinations, CBT mock examinations, staff training assessments, and verifiable certificate testing in one unified workspace.
             </p>
             
             {/* SEO-Optimized Structured Feature Capabilities */}
@@ -813,29 +817,29 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
               <div className="flex items-start gap-2 bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
                 <CheckCircle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
                 <div>
-                  <h4 className="text-xs font-bold text-white">School Examinations & Assessments</h4>
-                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Unified school CBT platform for online school tests and automated student and staff examination records.</p>
+                  <h2 className="text-xs font-bold text-white">Online CBT &amp; School Examinations</h2>
+                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Unified school CBT examination portal for timed online tests, CBT mock examinations, and automated student records.</p>
                 </div>
               </div>
               <div className="flex items-start gap-2 bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
                 <CheckCircle className="h-5 w-5 text-emerald-400 shrink-0 mt-0.5" />
                 <div>
-                  <h4 className="text-xs font-bold text-white">CBT Tests & Online Exams</h4>
-                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Robust online examination platform and student exam portal for real-time online learning assessment.</p>
+                  <h2 className="text-xs font-bold text-white">Practical &amp; Skills Assessments</h2>
+                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Practical assessment platform for computer practical tests, laboratory practical assessments, and technical skills evaluation.</p>
                 </div>
               </div>
               <div className="flex items-start gap-2 bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
                 <CheckCircle className="h-5 w-5 text-blue-400 shrink-0 mt-0.5" />
                 <div>
-                  <h4 className="text-xs font-bold text-white">Staff Training Assessments</h4>
-                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Secure, automated system designed specifically for staff training assessments and staff promotion examinations.</p>
+                  <h2 className="text-xs font-bold text-white">Staff Training &amp; Promotion Exams</h2>
+                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Structured digital testing platform for staff training assessments, workplace quizzes, and promotion examinations.</p>
                 </div>
               </div>
               <div className="flex items-start gap-2 bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
                 <CheckCircle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
                 <div>
-                  <h4 className="text-xs font-bold text-white">Secure Examination Management</h4>
-                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Biometric-ready verification, geofenced tracking, and digital certificates on Nigeria's premier school exam portal.</p>
+                  <h2 className="text-xs font-bold text-white">Proctored Security &amp; Certificates</h2>
+                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Lockdown exam proctoring, digital transcripts, and QR-verified certificates on Nigeria&apos;s online assessment platform.</p>
                 </div>
               </div>
             </div>
@@ -1242,11 +1246,20 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
 
       </main>
 
+      <PublicSeoOverviewSections />
+
       {/* Footer (keeps layout sleek & professional) */}
       <footer className="border-t border-slate-800 bg-slate-950 py-6 px-6">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="text-center sm:text-left text-xs text-slate-500 w-full text-center">
-            © {new Date().getFullYear()} Tony Gists SmartTest Hub. All Rights Reserved. Nigeria's Secure CBT Stage.
+          <div className="text-center sm:text-left text-xs text-slate-400">
+            © {new Date().getFullYear()} TonyGists Smart Test Hub (STH). All Rights Reserved.
+          </div>
+          <div className="flex flex-wrap items-center justify-center gap-4 text-xs text-slate-400">
+            <a href="/cbt-practice" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/cbt-practice'); window.dispatchEvent(new Event('popstate')); }} className="hover:text-amber-400">CBT Practice</a>
+            <a href="/practical-exams" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/practical-exams'); window.dispatchEvent(new Event('popstate')); }} className="hover:text-amber-400">Practical Exams</a>
+            <a href="/nigerian-exams" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/nigerian-exams'); window.dispatchEvent(new Event('popstate')); }} className="hover:text-amber-400">Nigerian Exams</a>
+            <a href="/faq" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/faq'); window.dispatchEvent(new Event('popstate')); }} className="hover:text-amber-400">FAQ</a>
+            <a href="/sitemap.xml" className="hover:text-amber-400">Sitemap</a>
           </div>
         </div>
       </footer>

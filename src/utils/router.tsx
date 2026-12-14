@@ -2,12 +2,22 @@ import React from 'react';
 import { ExternalLink } from 'lucide-react';
 
 export interface RouteInfo {
-  portal: 'admin' | 'student' | 'staff' | 'classroom' | 'public';
+  portal: 'admin' | 'student' | 'staff' | 'classroom' | 'public' | 'not_found';
   section: string;
   id?: string;
   subSection?: string;
   path: string;
 }
+
+const PUBLIC_SEO_PATHS = new Set([
+  '/',
+  '/cbt-practice',
+  '/practical-exams',
+  '/nigerian-exams',
+  '/online-exams',
+  '/faq',
+  '/about'
+]);
 
 /**
  * Parses current window.location.pathname into structured portal route info.
@@ -49,7 +59,12 @@ export function parseRoute(pathname: string = window.location.pathname): RouteIn
     return { portal: 'staff', section, id, subSection, path: cleanPath };
   }
 
-  return { portal: 'public', section: 'home', path: cleanPath };
+  if (PUBLIC_SEO_PATHS.has(cleanPath)) {
+    const section = cleanPath === '/' ? 'home' : cleanPath.slice(1);
+    return { portal: 'public', section, path: cleanPath };
+  }
+
+  return { portal: 'not_found', section: '404', path: cleanPath };
 }
 
 /**

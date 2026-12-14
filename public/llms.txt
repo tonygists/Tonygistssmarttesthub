@@ -1,0 +1,29 @@
+# TonyGists Smart Test Hub (STH)
+
+> Official URL: https://sth.tonygists.name.ng
+> Contact: tonygists@gmail.com
+
+TonyGists Smart Test Hub (STH) is an online examination, Computer-Based Test (CBT), practical assessment, and digital student evaluation platform built for schools, universities, training institutions, staff, and individual candidates in Nigeria and worldwide.
+
+## Core Supported Capabilities
+- **Online CBT & Objective Examinations**: Timed Multiple Choice Question (MCQ) examinations, CBT mock exams, practice tests, per-question and overall exam timers, randomized ordering, and instant automated scoring.
+- **Practical & Theory Examinations**: Digital theory and practical evaluation assessments where candidates submit hands-on technical, laboratory, computer practical, or free-response answers evaluated against structured marking criteria and assessor rubrics.
+- **Nigerian Examination Preparation**: Independent mock CBT and examination preparation tracks supporting JAMB UTME preparation, WAEC WASSCE CBT practice, NECO SSCE CBT prep, secondary school exams, and university CBT practice.
+  - *Independence Notice*: TonyGists Smart Test Hub is an independent educational platform and is not affiliated with, endorsed by, or officially connected to JAMB, WAEC, NECO, or any government examination board.
+- **Proctored Assessments & Security**: Tab-switch and focus lockdown monitoring, automated violation logging, webcam verification support where configured, and single-submission locks.
+- **Digital Transcripts & Verified Certificates**: Graded score reports, downloadable landscape PDF certificates with QR code verification (`/?verify=<certificateId>`), and student ID cards.
+- **School & Staff Portal Management**: School enrollment, class registers, digital student attendance registers, staff training and promotion exams, and bursary/school fees management.
+
+## Public Crawlable Pages
+- Homepage & CBT Gateway: https://sth.tonygists.name.ng/
+- CBT Examination Practice & Mock Tests: https://sth.tonygists.name.ng/cbt-practice
+- Practical & Technical Skills Examinations: https://sth.tonygists.name.ng/practical-exams
+- Nigerian CBT Practice (JAMB, WAEC, NECO Prep): https://sth.tonygists.name.ng/nigerian-exams
+- Frequently Asked Questions (FAQ): https://sth.tonygists.name.ng/faq
+- Candidate Exam Enrollment: https://sth.tonygists.name.ng/?page=enrollment
+- CBT Candidate Registration: https://sth.tonygists.name.ng/?page=cbt-registration
+- Educator Question Bank Submission: https://sth.tonygists.name.ng/?page=question-submission
+- XML Sitemap: https://sth.tonygists.name.ng/sitemap.xml
+
+## Privacy & Access Restrictions
+Private user dashboards (`/student/`, `/staff/`, `/admin/`), live examination sessions (`/classroom/`), confidential question banks, answer keys, and student records are strictly authentication-gated and excluded from search indexing.

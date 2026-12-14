@@ -1,11 +1,19 @@
 User-agent: *
 Allow: /
-Allow: /sitemap.xml
+Allow: /cbt-practice
+Allow: /practical-exams
+Allow: /nigerian-exams
+Allow: /online-exams
+Allow: /faq
+Allow: /about
 Allow: /?page=enrollment
 Allow: /?page=cbt-registration
 Allow: /?page=question-submission
+Allow: /llms.txt
+Allow: /sitemap.xml
+Allow: /logo.jpg
+Allow: /og-image.jpg
 
-# Disallow private user-specific and dashboard areas
 Disallow: /admin/
 Disallow: /student/
 Disallow: /staff/
@@ -13,5 +21,130 @@ Disallow: /classroom/
 Disallow: /api/
 Disallow: /health
 Disallow: /api/health
+Disallow: /*?portal=
+Disallow: /*?view=transcript
+Disallow: /*?resultId=
 
+# Major Search Engines
+User-agent: Googlebot
+Allow: /
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: Bingbot
+Allow: /
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: msnbot
+Allow: /
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: DuckDuckBot
+Allow: /
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: Slurp
+Allow: /
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: YandexBot
+Allow: /
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: Applebot
+Allow: /
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+# AI Search & Assistant Discovery Crawlers (Public Pages Only)
+User-agent: OAI-SearchBot
+Allow: /
+Allow: /llms.txt
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: ChatGPT-User
+Allow: /
+Allow: /llms.txt
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: GPTBot
+Allow: /
+Allow: /llms.txt
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: Google-Extended
+Allow: /
+Allow: /llms.txt
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: PerplexityBot
+Allow: /
+Allow: /llms.txt
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: ClaudeBot
+Allow: /
+Allow: /llms.txt
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+User-agent: anthropic-ai
+Allow: /
+Allow: /llms.txt
+Disallow: /admin/
+Disallow: /student/
+Disallow: /staff/
+Disallow: /classroom/
+Disallow: /api/
+
+Host: https://sth.tonygists.name.ng
 Sitemap: https://sth.tonygists.name.ng/sitemap.xml

@@ -17,6 +17,8 @@ import { parseRoute, navigateTo } from './utils/router';
 import { getCanonicalUser, canAccessStaff } from './utils/staffUtils';
 import { getAuthHeaders } from './services/firestore-adapter';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { PublicTopicLandingPage, NotFoundPage } from './components/PublicSeoSections';
+import { applySeoMetadata, getPublicSeoForLocation, syncSeoVerificationMetaTags } from './utils/seo';
 
 export default function App() {
   const [currentUser, setCurrentUser] = useState<CBTUser | null>(null);
@@ -34,6 +36,24 @@ export default function App() {
 
     window.addEventListener('popstate', handleUrlChange);
     return () => window.removeEventListener('popstate', handleUrlChange);
+  }, []);
+
+  // Synchronize document title, canonical URL, OpenGraph, and robots directives per route
+  useEffect(() => {
+    const meta = getPublicSeoForLocation(currentPath, window.location.search);
+    applySeoMetadata(meta);
+  }, [currentPath, currentUser]);
+
+  // Load optional search engine verification meta tokens configured on backend
+  useEffect(() => {
+    fetch('/api/seo/meta')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data) {
+          syncSeoVerificationMetaTags(data.googleSiteVerification, data.bingSiteVerification);
+        }
+      })
+      .catch(() => {});
   }, []);
 
   // Enforce role-based and unauthenticated route access protection whenever user or path changes
@@ -676,6 +696,21 @@ export default function App() {
         </div>
       </div>
     );
+  }
+
+  if (!currentUser && currentRoute.portal === 'public') {
+    if (
+      currentRoute.section === 'cbt-practice' ||
+      currentRoute.section === 'practical-exams' ||
+      currentRoute.section === 'nigerian-exams' ||
+      currentRoute.section === 'faq'
+    ) {
+      return <PublicTopicLandingPage section={currentRoute.section} />;
+    }
+  }
+
+  if (!currentUser && currentRoute.portal === 'not_found') {
+    return <NotFoundPage requestedPath={currentPath} />;
   }
 
   return (
