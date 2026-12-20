@@ -1,6 +1,6 @@
-# CBT Platform Security Specification (Tonygists CBT)
+# Tonygists Smart Test Hub (STH) — Security Specification
 
-This document outlines the security architecture, invariants, and threat-modeling specifications for the Computer Based Testing (CBT) platform.
+This document outlines the security architecture, data invariants, and access-control specifications for the Tonygists Smart Test Hub (STH) educational technology and assessment platform.
 
 ## 1. Data Invariants
 

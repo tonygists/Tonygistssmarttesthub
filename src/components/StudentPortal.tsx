@@ -1802,7 +1802,7 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
       doc.setFontSize(12);
       const topTitle = studentProfile.schoolName 
         ? `${studentProfile.schoolName.toUpperCase()} - STUDENT IDENTIFICATION`
-        : 'TONYGISTS CBT PORTAL ACADEMY - STUDENT IDENTIFICATION';
+        : 'TONYGISTS SMART TEST HUB - STUDENT IDENTIFICATION';
       doc.text(topTitle, 105, 22, { align: 'center' });
 
       // Light background field
@@ -2585,13 +2585,13 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
 
           <img 
             src={logoUrl} 
-            alt="TONY GISTS SmartTest Hub Logo" 
+            alt="Tonygists Smart Test Hub Logo" 
             className="h-10 w-10 object-contain"
             referrerPolicy="no-referrer"
           />
           <div>
             <h1 className="text-sm font-black text-slate-900 tracking-tight leading-none">
-              TONY GISTS <span className="text-amber-500 font-extrabold">SmartTest</span> Hub
+              TONYGISTS <span className="text-amber-500 font-extrabold">Smart Test Hub</span>
             </h1>
             <span className="text-[8px] text-slate-400 font-bold tracking-wider block uppercase leading-none mt-1">Student Portal Desk</span>
           </div>
@@ -4980,7 +4980,7 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
               />
               <div>
                 <h3 className="font-extrabold text-white text-base font-sans tracking-tight">CBT Gatekeeper Security Verification</h3>
-                <span className="text-[10px] text-amber-500 font-mono tracking-wider uppercase block">TONYGISTS SMARTTEST HUB • PROCTOR MODULE</span>
+                <span className="text-[10px] text-amber-500 font-mono tracking-wider uppercase block">TONYGISTS SMART TEST HUB • PROCTOR MODULE</span>
               </div>
             </div>
 
@@ -5366,7 +5366,7 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
                         referrerPolicy="no-referrer"
                       />
                       <div>
-                        <div className="text-[8px] font-black text-white tracking-widest leading-none uppercase">TONYGISTS SMARTTEST</div>
+                        <div className="text-[8px] font-black text-white tracking-widest leading-none uppercase">TONYGISTS SMART TEST HUB</div>
                         <span className="text-[6px] font-bold text-emerald-400 leading-none block font-mono">
                           {studentProfile.schoolName ? `🏫 ${studentProfile.schoolName.toUpperCase()}` : 'CBT PORTAL ACADEMY'}
                         </span>

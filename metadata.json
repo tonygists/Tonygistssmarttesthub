@@ -1,6 +1,6 @@
 {
   "name": "TonyGists Smart Test Hub",
-  "description": "TonyGists Smart Test Hub (STH) is an online examination, CBT and assessment platform for schools, students and staff. Create, manage and take secure online tests, examinations and assessments.",
+  "description": "Tonygists Smart Test Hub (STH) is an integrated educational technology platform for CBT examinations, student and staff management, digital attendance, school administration and academic reporting. Owned by Tonygists Media and Tech Hub.",
   "requestFramePermissions": [
     "camera",
     "microphone",

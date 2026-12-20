@@ -690,9 +690,9 @@ export default function App() {
     return (
       <div id="app-loading-screen" className="min-h-screen bg-neutral-100 flex items-center justify-center font-sans">
         <div className="text-center space-y-3">
-          <RefreshCw className="h-10 w-10 text-neutral-900 animate-spin mx-auto" />
-          <h2 className="text-sm font-semibold text-neutral-800">Tonygists CBT Centre</h2>
-          <p className="text-xs text-neutral-400 font-mono">Initializing academic workspace security...</p>
+          <RefreshCw className="h-10 w-10 text-violet-900 animate-spin mx-auto" />
+          <h2 className="text-sm font-semibold text-violet-950">Tonygists Smart Test Hub</h2>
+          <p className="text-xs text-neutral-500 font-mono">Initializing academic workspace security...</p>
         </div>
       </div>
     );
@@ -700,10 +700,14 @@ export default function App() {
 
   if (!currentUser && currentRoute.portal === 'public') {
     if (
+      currentRoute.section === 'about' ||
       currentRoute.section === 'cbt-practice' ||
       currentRoute.section === 'practical-exams' ||
       currentRoute.section === 'nigerian-exams' ||
-      currentRoute.section === 'faq'
+      currentRoute.section === 'faq' ||
+      currentRoute.section === 'contact' ||
+      currentRoute.section === 'privacy-policy' ||
+      currentRoute.section === 'terms'
     ) {
       return <PublicTopicLandingPage section={currentRoute.section} />;
     }

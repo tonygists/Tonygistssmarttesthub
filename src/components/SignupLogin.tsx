@@ -757,30 +757,30 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
     <div id="auth-root" className="min-h-screen bg-slate-900 text-slate-100 flex flex-col justify-between font-sans">
       
       {/* Top Professional Header Bar */}
-      <header className="border-b border-slate-800 bg-slate-950/80 backdrop-blur px-6 py-4">
+      <header className="border-b border-violet-900/80 bg-[#120529]/95 backdrop-blur px-6 py-4">
         <div className="max-w-7xl mx-auto flex items-center justify-between">
           <div className="flex items-center gap-3">
             <img 
               src={logoUrl} 
-              alt="TONY GISTS SmartTest Logo" 
-              className="h-14 w-14 object-contain"
+              alt="Tonygists Smart Test Hub Logo" 
+              className="h-14 w-14 object-contain rounded-lg border border-amber-400/30"
               referrerPolicy="no-referrer"
             />
             <div>
               <span className="text-lg font-black tracking-tight text-white block">
-                TONY GISTS <span className="text-amber-400">SmartTest</span> Hub
+                TONYGISTS <span className="text-amber-400">Smart Test Hub</span>
               </span>
-              <span className="text-[10px] text-slate-400 font-mono tracking-wider">
-                NIGERIA'S TRUSTED ONLINE TESTING & EXAMINATION PLATFORM
+              <span className="text-[10px] text-purple-200/80 tracking-wider block">
+                Smart Testing. Better Learning. Smarter School Management.
               </span>
             </div>
           </div>
-          <div className="hidden md:flex items-center gap-3 text-xs text-slate-400">
-            <span className="flex items-center gap-1"><Shield className="h-3.5 w-3.5 text-amber-500" /> SECURE</span>
-            <span className="text-slate-700">•</span>
-            <span className="flex items-center gap-1"><Activity className="h-3.5 w-3.5 text-emerald-500" /> REAL-TIME</span>
-            <span className="text-slate-700">•</span>
-            <span className="flex items-center gap-1"><Award className="h-3.5 w-3.5 text-blue-500" /> CERTIFIED</span>
+          <div className="hidden md:flex items-center gap-3 text-xs text-slate-300">
+            <span className="flex items-center gap-1"><Shield className="h-3.5 w-3.5 text-amber-400" /> SECURE</span>
+            <span className="text-violet-700">•</span>
+            <span className="flex items-center gap-1"><Activity className="h-3.5 w-3.5 text-amber-400" /> REAL-TIME</span>
+            <span className="text-violet-700">•</span>
+            <span className="flex items-center gap-1"><Award className="h-3.5 w-3.5 text-amber-400" /> STH</span>
           </div>
         </div>
       </header>
@@ -792,10 +792,10 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
         
         {/* Left Side: Gorgeous Hero Banner Image and Writeup */}
         <div className="lg:col-span-7 space-y-6">
-          <div className="relative overflow-hidden rounded-2xl border-4 border-slate-800 shadow-2xl bg-slate-950 transition-all hover:border-amber-500/50 group">
+          <div className="relative overflow-hidden rounded-2xl border-4 border-violet-900/70 shadow-2xl bg-slate-950 transition-all hover:border-amber-400/50 group">
             <img 
               src={heroBannerUrl} 
-              alt="TonyGists Smart Test Hub — Online CBT Examination, Practical Assessment and Student Testing Platform" 
+              alt="Tonygists Smart Test Hub — CBT, School Management and Academic Assessment Platform" 
               width={1200}
               height={675}
               fetchPriority="high"
@@ -806,40 +806,40 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
 
           <div className="space-y-4">
             <h1 className="text-3xl font-extrabold text-white tracking-tight leading-tight lg:text-4xl">
-              TonyGists Smart Test Hub – Online CBT, Examinations and Practical Assessments.
+              Tonygists Smart Test Hub — Smart Testing. Better Learning. Smarter School Management.
             </h1>
             <p className="text-slate-300 text-sm leading-relaxed max-w-2xl">
-              TonyGists Smart Test Hub (STH) is an online examination platform, digital examination system, and CBT practice test portal designed for schools, universities, training institutions, staff teams, and students. Conduct timed objective MCQ examinations, online practical examinations, CBT mock examinations, staff training assessments, and verifiable certificate testing in one unified workspace.
+              Tonygists Smart Test Hub (STH) is a comprehensive educational technology platform designed to modernise school examinations, computer-based testing, student administration, staff management, attendance tracking and academic assessment. Owned by Tonygists Media and Tech Hub.
             </p>
             
-            {/* SEO-Optimized Structured Feature Capabilities */}
+            {/* Core Platform Highlights */}
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
-              <div className="flex items-start gap-2 bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
+              <div className="flex items-start gap-2 bg-violet-950/40 p-3 rounded-lg border border-violet-800/70">
                 <CheckCircle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
                 <div>
-                  <h2 className="text-xs font-bold text-white">Online CBT &amp; School Examinations</h2>
-                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Unified school CBT examination portal for timed online tests, CBT mock examinations, and automated student records.</p>
+                  <h2 className="text-xs font-bold text-white">Computer-Based Testing (CBT)</h2>
+                  <p className="text-[11px] text-slate-300 mt-0.5">Timed online examinations, question management, automatic grading, school-based access, and result processing.</p>
                 </div>
               </div>
-              <div className="flex items-start gap-2 bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
-                <CheckCircle className="h-5 w-5 text-emerald-400 shrink-0 mt-0.5" />
-                <div>
-                  <h2 className="text-xs font-bold text-white">Practical &amp; Skills Assessments</h2>
-                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Practical assessment platform for computer practical tests, laboratory practical assessments, and technical skills evaluation.</p>
-                </div>
-              </div>
-              <div className="flex items-start gap-2 bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
-                <CheckCircle className="h-5 w-5 text-blue-400 shrink-0 mt-0.5" />
-                <div>
-                  <h2 className="text-xs font-bold text-white">Staff Training &amp; Promotion Exams</h2>
-                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Structured digital testing platform for staff training assessments, workplace quizzes, and promotion examinations.</p>
-                </div>
-              </div>
-              <div className="flex items-start gap-2 bg-slate-950/60 p-3 rounded-lg border border-slate-800/80">
+              <div className="flex items-start gap-2 bg-violet-950/40 p-3 rounded-lg border border-violet-800/70">
                 <CheckCircle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
                 <div>
-                  <h2 className="text-xs font-bold text-white">Proctored Security &amp; Certificates</h2>
-                  <p className="text-[11px] text-slate-400 font-mono mt-0.5">Lockdown exam proctoring, digital transcripts, and QR-verified certificates on Nigeria&apos;s online assessment platform.</p>
+                  <h2 className="text-xs font-bold text-white">Student &amp; School Management</h2>
+                  <p className="text-[11px] text-slate-300 mt-0.5">Student profiles, ID &amp; matriculation verification, class organisation, school administrator accounts, and institutional records.</p>
+                </div>
+              </div>
+              <div className="flex items-start gap-2 bg-violet-950/40 p-3 rounded-lg border border-violet-800/70">
+                <CheckCircle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <h2 className="text-xs font-bold text-white">Staff Management &amp; Assessments</h2>
+                  <p className="text-[11px] text-slate-300 mt-0.5">Staff profiles, Staff ID card generation, training assessments, promotion examinations, and performance monitoring.</p>
+                </div>
+              </div>
+              <div className="flex items-start gap-2 bg-violet-950/40 p-3 rounded-lg border border-violet-800/70">
+                <CheckCircle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+                <div>
+                  <h2 className="text-xs font-bold text-white">Digital Attendance &amp; Reporting</h2>
+                  <p className="text-[11px] text-slate-300 mt-0.5">Daily class attendance registers, termly percentage calculations, printable registers, and institutional analytics.</p>
                 </div>
               </div>
             </div>
@@ -1248,17 +1248,26 @@ export default function SignupLogin({ onAuthSuccess }: SignupLoginProps) {
 
       <PublicSeoOverviewSections />
 
-      {/* Footer (keeps layout sleek & professional) */}
-      <footer className="border-t border-slate-800 bg-slate-950 py-6 px-6">
+      {/* Footer */}
+      <footer className="border-t border-violet-900/80 bg-[#0d041d] py-7 px-6">
         <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="text-center sm:text-left text-xs text-slate-400">
-            © {new Date().getFullYear()} TonyGists Smart Test Hub (STH). All Rights Reserved.
+          <div className="text-center sm:text-left space-y-1">
+            <p className="text-xs font-semibold text-white">
+              © {new Date().getFullYear()} Tonygists Media and Tech Hub. All rights reserved.
+            </p>
+            <p className="text-[11px] text-slate-400">
+              Tonygists Smart Test Hub (STH) • Official Platform: https://sth.tonygists.name.ng
+            </p>
           </div>
-          <div className="flex flex-wrap items-center justify-center gap-4 text-xs text-slate-400">
-            <a href="/cbt-practice" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/cbt-practice'); window.dispatchEvent(new Event('popstate')); }} className="hover:text-amber-400">CBT Practice</a>
-            <a href="/practical-exams" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/practical-exams'); window.dispatchEvent(new Event('popstate')); }} className="hover:text-amber-400">Practical Exams</a>
-            <a href="/nigerian-exams" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/nigerian-exams'); window.dispatchEvent(new Event('popstate')); }} className="hover:text-amber-400">Nigerian Exams</a>
-            <a href="/faq" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/faq'); window.dispatchEvent(new Event('popstate')); }} className="hover:text-amber-400">FAQ</a>
+          <div className="flex flex-wrap items-center justify-center gap-4 text-xs text-slate-300">
+            <a href="/about" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/about'); window.dispatchEvent(new Event('popstate')); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-amber-400">About</a>
+            <a href="/cbt-practice" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/cbt-practice'); window.dispatchEvent(new Event('popstate')); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-amber-400">CBT Platform</a>
+            <a href="/practical-exams" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/practical-exams'); window.dispatchEvent(new Event('popstate')); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-amber-400">Practical Exams</a>
+            <a href="/nigerian-exams" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/nigerian-exams'); window.dispatchEvent(new Event('popstate')); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-amber-400">Nigeria CBT</a>
+            <a href="/faq" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/faq'); window.dispatchEvent(new Event('popstate')); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-amber-400">FAQ</a>
+            <a href="/contact" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/contact'); window.dispatchEvent(new Event('popstate')); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-amber-400">Contact</a>
+            <a href="/privacy-policy" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/privacy-policy'); window.dispatchEvent(new Event('popstate')); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-amber-400">Privacy Policy</a>
+            <a href="/terms" onClick={(e) => { e.preventDefault(); window.history.pushState({}, '', '/terms'); window.dispatchEvent(new Event('popstate')); window.scrollTo({ top: 0, behavior: 'smooth' }); }} className="hover:text-amber-400">Terms</a>
             <a href="/sitemap.xml" className="hover:text-amber-400">Sitemap</a>
           </div>
         </div>

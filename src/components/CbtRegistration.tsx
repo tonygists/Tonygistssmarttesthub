@@ -249,9 +249,9 @@ export default function CbtRegistration({ currentUser, onClose }: CbtRegistratio
 
   // Centers list
   const EXAM_CENTERS = [
-    { id: 'center_main', name: 'TonyGists SmartTest Center (Main Campus Hall A)' },
-    { id: 'center_b', name: 'TonyGists SmartTest Center (Hall B, Digital Library)' },
-    { id: 'center_north', name: 'TonyGists CBT Annex Center (North Campus Block C)' },
+    { id: 'center_main', name: 'Tonygists Smart Test Hub Center (Main Campus Hall A)' },
+    { id: 'center_b', name: 'Tonygists Smart Test Hub Center (Hall B, Digital Library)' },
+    { id: 'center_north', name: 'Tonygists Smart Test Hub Annex Center (North Campus Block C)' },
   ];
 
   return (
@@ -313,7 +313,7 @@ export default function CbtRegistration({ currentUser, onClose }: CbtRegistratio
                   />
                 )}
                 <div>
-                  <h1 className="text-lg font-black text-slate-900 uppercase tracking-tight">TonyGists SmartTest Hub</h1>
+                  <h1 className="text-lg font-black text-slate-900 uppercase tracking-tight">Tonygists Smart Test Hub</h1>
                   <p className="text-[10px] font-bold text-indigo-600 uppercase tracking-widest font-mono">Computer-Based Test (CBT) Registration Slip</p>
                   <p className="text-[9px] text-slate-400">Official Candidate Examination Confirmation Slip</p>
                 </div>

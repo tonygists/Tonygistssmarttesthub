@@ -2,12 +2,15 @@ import { getPublicSeoForLocation, CANONICAL_SITE_ORIGIN } from './seo';
 
 export const CANONICAL_SEO_URLS = [
   `${CANONICAL_SITE_ORIGIN}/`,
+  `${CANONICAL_SITE_ORIGIN}/about`,
   `${CANONICAL_SITE_ORIGIN}/cbt-practice`,
   `${CANONICAL_SITE_ORIGIN}/practical-exams`,
   `${CANONICAL_SITE_ORIGIN}/nigerian-exams`,
   `${CANONICAL_SITE_ORIGIN}/online-exams`,
   `${CANONICAL_SITE_ORIGIN}/faq`,
-  `${CANONICAL_SITE_ORIGIN}/about`,
+  `${CANONICAL_SITE_ORIGIN}/contact`,
+  `${CANONICAL_SITE_ORIGIN}/privacy-policy`,
+  `${CANONICAL_SITE_ORIGIN}/terms`,
   `${CANONICAL_SITE_ORIGIN}/?page=enrollment`,
   `${CANONICAL_SITE_ORIGIN}/?page=cbt-registration`,
   `${CANONICAL_SITE_ORIGIN}/?page=question-submission`
@@ -20,7 +23,10 @@ const PUBLIC_INDEXABLE_PATH_SET = new Set([
   '/nigerian-exams',
   '/online-exams',
   '/faq',
-  '/about'
+  '/about',
+  '/contact',
+  '/privacy-policy',
+  '/terms'
 ]);
 
 const PRIVATE_PATH_PREFIXES = ['/admin', '/student', '/staff', '/classroom'];
@@ -223,12 +229,18 @@ export function buildSitemapXml(lastmod?: string): string {
     <priority>1.0</priority>
     <image:image>
       <image:loc>${CANONICAL_SITE_ORIGIN}/og-image.jpg</image:loc>
-      <image:title>TonyGists Smart Test Hub — Online CBT, Examinations and Practical Assessment Platform</image:title>
+      <image:title>Tonygists Smart Test Hub — CBT, School Management and Assessment Platform</image:title>
     </image:image>
     <image:image>
       <image:loc>${CANONICAL_SITE_ORIGIN}/logo.jpg</image:loc>
-      <image:title>TonyGists Smart Test Hub Official Logo</image:title>
+      <image:title>Tonygists Smart Test Hub Official Logo</image:title>
     </image:image>
+  </url>
+  <url>
+    <loc>${CANONICAL_SITE_ORIGIN}/about</loc>
+    <lastmod>${dateStr}</lastmod>
+    <changefreq>monthly</changefreq>
+    <priority>0.9</priority>
   </url>
   <url>
     <loc>${CANONICAL_SITE_ORIGIN}/cbt-practice</loc>
@@ -249,22 +261,28 @@ export function buildSitemapXml(lastmod?: string): string {
     <priority>0.9</priority>
   </url>
   <url>
-    <loc>${CANONICAL_SITE_ORIGIN}/online-exams</loc>
-    <lastmod>${dateStr}</lastmod>
-    <changefreq>weekly</changefreq>
-    <priority>0.8</priority>
-  </url>
-  <url>
     <loc>${CANONICAL_SITE_ORIGIN}/faq</loc>
     <lastmod>${dateStr}</lastmod>
     <changefreq>weekly</changefreq>
     <priority>0.8</priority>
   </url>
   <url>
-    <loc>${CANONICAL_SITE_ORIGIN}/about</loc>
+    <loc>${CANONICAL_SITE_ORIGIN}/contact</loc>
     <lastmod>${dateStr}</lastmod>
     <changefreq>monthly</changefreq>
     <priority>0.7</priority>
+  </url>
+  <url>
+    <loc>${CANONICAL_SITE_ORIGIN}/privacy-policy</loc>
+    <lastmod>${dateStr}</lastmod>
+    <changefreq>yearly</changefreq>
+    <priority>0.5</priority>
+  </url>
+  <url>
+    <loc>${CANONICAL_SITE_ORIGIN}/terms</loc>
+    <lastmod>${dateStr}</lastmod>
+    <changefreq>yearly</changefreq>
+    <priority>0.5</priority>
   </url>
   <url>
     <loc>${CANONICAL_SITE_ORIGIN}/?page=enrollment</loc>
@@ -288,8 +306,8 @@ export function buildSitemapXml(lastmod?: string): string {
 }
 
 export function buildRobotsTxt(): string {
-  return `# TonyGists Smart Test Hub (STH) — Crawl & Indexing Policy
-# Canonical Host: ${CANONICAL_SITE_ORIGIN}
+  return `# Tonygists Smart Test Hub (STH) — Crawl & Indexing Policy
+# Canonical Production Host: ${CANONICAL_SITE_ORIGIN}
 
 User-agent: Googlebot
 Allow: /
@@ -336,12 +354,15 @@ Allow: /
 
 User-agent: *
 Allow: /
+Allow: /about
 Allow: /cbt-practice
 Allow: /practical-exams
 Allow: /nigerian-exams
 Allow: /online-exams
 Allow: /faq
-Allow: /about
+Allow: /contact
+Allow: /privacy-policy
+Allow: /terms
 Allow: /?page=enrollment
 Allow: /?page=cbt-registration
 Allow: /?page=question-submission
@@ -370,39 +391,54 @@ Sitemap: ${CANONICAL_SITE_ORIGIN}/sitemap.xml
 }
 
 export function buildLlmsTxt(): string {
-  return `# TonyGists Smart Test Hub (STH)
+  return `# Tonygists Smart Test Hub (STH)
 
-> Official website: ${CANONICAL_SITE_ORIGIN}/
+> Tagline: Smart Testing. Better Learning. Smarter School Management.
+> Official Production Platform: ${CANONICAL_SITE_ORIGIN}/
+> Demo Environment (Separate): https://demosth.tonygists.name.ng
+> Brand Owner: Tonygists Media and Tech Hub (https://www.tonygists.name.ng)
 > Contact: tonygists@gmail.com
 
-TonyGists Smart Test Hub (STH) is an online examination and digital assessment platform built for schools, educators, institutions, staff training teams, and students. It supports Computer-Based Testing (CBT) practice, timed online examinations, digital practical and theory assessments evaluated against structured marking rubrics, proctored sessions, digital transcripts, attendance registers, and QR-verifiable certificates.
+Tonygists Smart Test Hub (STH) is a comprehensive educational technology platform designed to modernise school examinations, computer-based testing, student administration, staff management, attendance tracking and academic assessment.
 
-## Core Verified Platform Capabilities
+## Core Modules
 
-- **Timed Computer-Based Testing (CBT):** Objective Multiple Choice Question (MCQ) examinations and timed mock assessments with countdown timers, auto-submission on expiry, and instant grading when enabled by the administrator.
-- **Online Practical & Theory Assessments:** Structured practical and free-response assessments evaluated against rubric criteria and administrator marking guides.
-- **Independent Nigerian Exam Preparation:** Independent practice tracks for secondary school and university CBT readiness, including JAMB UTME, WAEC WASSCE, and NECO SSCE practice assessments.
-- **Proctoring & Integrity Controls:** Tab-switch detection, lockdown breach thresholds, and one-time finalization rules to preserve examination integrity.
-- **Institutional Management:** Multi-portal architecture separating public landing/enrollment pages from authenticated Student, Staff, and Administrator workspaces, digital student attendance registers, and QR-verified academic transcripts and certificates.
+- **Computer-Based Testing (CBT):** Examination creation, question management, scheduling, timed examinations, automatic submission where configured, automatic grading, instructions, availability settings, school-based and authorised student access, examination history, result processing and performance analysis.
+- **Student Management:** Student registration, profiles, identification, Student ID and matriculation number verification, school categorisation, class management, student dashboard, academic records, examination eligibility, attendance tracking, performance tracking and reports.
+- **School Management:** School registration, profiles, school administrator accounts, school-level student management, school-based examination access, school categorisation, institutional records, school reports and school-level administration.
+- **Staff Management:** Staff registration, profiles, identification, Staff ID card generation, staff dashboard, access management, staff promotion examinations, learning and training assessments, school-level staff administration and performance monitoring.
+- **Digital Attendance Register:** Daily attendance recording, class attendance registers, present/absent/late/excused records, attendance summaries, attendance percentages, termly calculations following configured school calendars, student attendance history, printable registers and class attendance reports.
+- **Academic Administration and Reporting:** Administrative dashboard, student and staff administration, examination and result management, performance and attendance reports, school management, user management, role-based permissions and institutional analytics.
 
-## Important Independent Platform Disclaimer
+## User Environments
 
-TonyGists Smart Test Hub is an independent educational testing and CBT practice platform. It is NOT affiliated with, endorsed by, or officially partnered with JAMB, WAEC, NECO, or any government examination board.
+- **Super Administrator:** Overall platform administration, institutional oversight, system configuration and authorised administrative activities.
+- **School Administrator:** Management of school records, students, staff, examinations and permitted school activities.
+- **Teachers and Staff:** Access to authorised staff tools, class attendance registers, assessments and assigned responsibilities.
+- **Students:** Access to the student dashboard, authorised examinations, examination results and permitted student services.
+
+## Important Independent Platform Notice
+
+Tonygists Smart Test Hub is an independent educational technology platform owned by Tonygists Media and Tech Hub. It is NOT affiliated with, endorsed by, or officially partnered with JAMB, WAEC, NECO, or any government examination board.
 
 ## Public Indexable Pages
 
 - [Home & Portal Sign-In](${CANONICAL_SITE_ORIGIN}/)
-- [CBT Practice Tests & Timed Online Exams](${CANONICAL_SITE_ORIGIN}/cbt-practice)
-- [Online Practical Examinations & Skills Assessment](${CANONICAL_SITE_ORIGIN}/practical-exams)
-- [Nigerian Examination & CBT Prep Guide](${CANONICAL_SITE_ORIGIN}/nigerian-exams)
+- [About Tonygists Smart Test Hub](${CANONICAL_SITE_ORIGIN}/about)
+- [CBT Software & Online Examinations](${CANONICAL_SITE_ORIGIN}/cbt-practice)
+- [Practical Examinations & Assessment](${CANONICAL_SITE_ORIGIN}/practical-exams)
+- [CBT Software in Nigeria & Exam Prep](${CANONICAL_SITE_ORIGIN}/nigerian-exams)
 - [Frequently Asked Questions](${CANONICAL_SITE_ORIGIN}/faq)
+- [Contact Us](${CANONICAL_SITE_ORIGIN}/contact)
+- [Privacy Policy](${CANONICAL_SITE_ORIGIN}/privacy-policy)
+- [Terms and Conditions](${CANONICAL_SITE_ORIGIN}/terms)
 - [Candidate Enrollment Portal](${CANONICAL_SITE_ORIGIN}/?page=enrollment)
 - [CBT Candidate Registration](${CANONICAL_SITE_ORIGIN}/?page=cbt-registration)
 - [Question Bank Submission](${CANONICAL_SITE_ORIGIN}/?page=question-submission)
 
 ## Restricted / Non-Public Paths
 
-Authenticated dashboards and student/staff records under \`/admin/\`, \`/student/\`, \`/staff/\`, \`/classroom/\`, \`/api/\`, and transcript query views require valid user credentials and are blocked from search engine indexing.
+Authenticated dashboards and student/staff records under \`/admin/\`, \`/student/\`, \`/staff/\`, \`/classroom/\`, \`/api/\`, and transcript query views require valid user credentials and are excluded from search engine indexing.
 `;
 }
 

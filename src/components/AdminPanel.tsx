@@ -3924,7 +3924,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       doc.setFontSize(12);
       const topTitle = stud.schoolName 
         ? `${stud.schoolName.toUpperCase()} - STUDENT IDENTIFICATION`
-        : 'TONYGISTS CBT PORTAL ACADEMY - STUDENT IDENTIFICATION';
+        : 'TONYGISTS SMART TEST HUB - STUDENT IDENTIFICATION';
       doc.text(topTitle, 105, 22, { align: 'center' });
 
       // Light background field
@@ -4879,7 +4879,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
             />
             <div>
               <h1 className="text-xs font-black text-white tracking-tight leading-none">
-                TONY GISTS <span className="text-amber-400 font-extrabold">SmartTest</span> Hub
+                TONYGISTS <span className="text-amber-400 font-extrabold">Smart Test Hub</span>
               </h1>
               <span className="text-[8px] text-slate-500 font-bold tracking-wider block uppercase mt-1 leading-none">Admin Workspace</span>
             </div>
@@ -14680,7 +14680,7 @@ Answer: A`}
                               referrerPolicy="no-referrer"
                             />
                             <div>
-                              <div className="text-[8px] font-black text-white tracking-widest leading-none uppercase">TONYGISTS SMARTTEST</div>
+                              <div className="text-[8px] font-black text-white tracking-widest leading-none uppercase">TONYGISTS SMART TEST HUB</div>
                               <span className="text-[6px] font-bold text-emerald-400 leading-none block font-mono">
                                 {selectedStudentForIdCard.schoolName ? `🏫 ${selectedStudentForIdCard.schoolName.toUpperCase()}` : 'CBT PORTAL ACADEMY'}
                               </span>
@@ -14921,7 +14921,7 @@ Answer: A`}
             <span>{dbSyncWarning || backendHealthOk === false ? 'Awaiting API Recovery' : 'Sync: Live'}</span>
           </div>
           <div>
-            TonyGists CBT v2.4.0 • Built with Enterprise ExamMaker Logic
+            Tonygists Smart Test Hub (STH) • © Tonygists Media and Tech Hub
           </div>
         </footer>
 

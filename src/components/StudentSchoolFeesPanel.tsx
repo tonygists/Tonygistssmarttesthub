@@ -386,7 +386,7 @@ export default function StudentSchoolFeesPanel({ studentEmail, studentName }: St
           </div>
 
           <div className="text-[10px] text-slate-400 text-center pt-3 border-t border-slate-100">
-            Secured by Paystack &bull; Powered by Cloudflare R2
+            Secured by Paystack &bull; Tonygists Smart Test Hub
           </div>
         </div>
       </div>

@@ -160,7 +160,7 @@ export const StaffIdCard: React.FC<StaffIdCardProps> = ({
                 />
                 <div>
                   <div className="text-[9px] font-black text-amber-400 tracking-wider leading-none uppercase">
-                    TONYGISTS SMARTTEST HUB
+                    TONYGISTS SMART TEST HUB
                   </div>
                   <div className="text-[7px] font-bold text-slate-300 leading-tight truncate max-w-[190px] mt-0.5">
                     {orgNameDisplay.toUpperCase()}
@@ -266,7 +266,7 @@ export const StaffIdCard: React.FC<StaffIdCardProps> = ({
 
             {/* Bottom Footer Accent */}
             <div className="bg-slate-900 px-3 py-1 flex items-center justify-between text-[7px] text-slate-400 border-t border-slate-800">
-              <span className="font-mono">VERIFIED BY SMARTTEST HUB REGISTRY</span>
+              <span className="font-mono">VERIFIED BY TONYGISTS SMART TEST HUB REGISTRY</span>
               <span className="font-black text-amber-400">AUTHENTIC PASS</span>
             </div>
           </div>

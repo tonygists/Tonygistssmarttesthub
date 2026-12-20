@@ -16,7 +16,10 @@ const PUBLIC_SEO_PATHS = new Set([
   '/nigerian-exams',
   '/online-exams',
   '/faq',
-  '/about'
+  '/about',
+  '/contact',
+  '/privacy-policy',
+  '/terms'
 ]);
 
 /**

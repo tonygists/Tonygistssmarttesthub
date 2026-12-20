@@ -1,29 +1,49 @@
-# TonyGists Smart Test Hub (STH)
+# Tonygists Smart Test Hub (STH)
 
-> Official URL: https://sth.tonygists.name.ng
+> Tagline: Smart Testing. Better Learning. Smarter School Management.
+> Official Production Platform: https://sth.tonygists.name.ng
+> Demo Environment (Separate): https://demosth.tonygists.name.ng
+> Brand Owner: Tonygists Media and Tech Hub (https://www.tonygists.name.ng)
 > Contact: tonygists@gmail.com
 
-TonyGists Smart Test Hub (STH) is an online examination, Computer-Based Test (CBT), practical assessment, and digital student evaluation platform built for schools, universities, training institutions, staff, and individual candidates in Nigeria and worldwide.
+Tonygists Smart Test Hub (STH) is a comprehensive educational technology platform designed to modernise school examinations, computer-based testing, student administration, staff management, attendance tracking and academic assessment.
 
-## Core Supported Capabilities
-- **Online CBT & Objective Examinations**: Timed Multiple Choice Question (MCQ) examinations, CBT mock exams, practice tests, per-question and overall exam timers, randomized ordering, and instant automated scoring.
-- **Practical & Theory Examinations**: Digital theory and practical evaluation assessments where candidates submit hands-on technical, laboratory, computer practical, or free-response answers evaluated against structured marking criteria and assessor rubrics.
-- **Nigerian Examination Preparation**: Independent mock CBT and examination preparation tracks supporting JAMB UTME preparation, WAEC WASSCE CBT practice, NECO SSCE CBT prep, secondary school exams, and university CBT practice.
-  - *Independence Notice*: TonyGists Smart Test Hub is an independent educational platform and is not affiliated with, endorsed by, or officially connected to JAMB, WAEC, NECO, or any government examination board.
-- **Proctored Assessments & Security**: Tab-switch and focus lockdown monitoring, automated violation logging, webcam verification support where configured, and single-submission locks.
-- **Digital Transcripts & Verified Certificates**: Graded score reports, downloadable landscape PDF certificates with QR code verification (`/?verify=<certificateId>`), and student ID cards.
-- **School & Staff Portal Management**: School enrollment, class registers, digital student attendance registers, staff training and promotion exams, and bursary/school fees management.
+## Core Modules
 
-## Public Crawlable Pages
-- Homepage & CBT Gateway: https://sth.tonygists.name.ng/
-- CBT Examination Practice & Mock Tests: https://sth.tonygists.name.ng/cbt-practice
-- Practical & Technical Skills Examinations: https://sth.tonygists.name.ng/practical-exams
-- Nigerian CBT Practice (JAMB, WAEC, NECO Prep): https://sth.tonygists.name.ng/nigerian-exams
-- Frequently Asked Questions (FAQ): https://sth.tonygists.name.ng/faq
+- **Computer-Based Testing (CBT):** Examination creation, question management, scheduling, timed examinations, automatic submission where configured, automatic grading, instructions, availability settings, school-based and authorised student access, examination history, result processing and performance analysis.
+- **Student Management:** Student registration, profiles, identification, Student ID and matriculation number verification, school categorisation, class management, student dashboard, academic records, examination eligibility, attendance tracking, performance tracking and reports.
+- **School Management:** School registration, profiles, school administrator accounts, school-level student management, school-based examination access, school categorisation, institutional records, school reports and school-level administration.
+- **Staff Management:** Staff registration, profiles, identification, Staff ID card generation, staff dashboard, access management, staff promotion examinations, learning and training assessments, school-level staff administration and performance monitoring.
+- **Digital Attendance Register:** Daily attendance recording, class attendance registers, present/absent/late/excused records, attendance summaries, attendance percentages, termly calculations following configured school calendars, student attendance history, printable registers and class attendance reports.
+- **Academic Administration and Reporting:** Administrative dashboard, student and staff administration, examination and result management, performance and attendance reports, school management, user management, role-based permissions and institutional analytics.
+
+## User Environments
+
+- **Super Administrator:** Overall platform administration, institutional oversight, system configuration and authorised administrative activities.
+- **School Administrator:** Management of school records, students, staff, examinations and permitted school activities.
+- **Teachers and Staff:** Access to authorised staff tools, class attendance registers, assessments and assigned responsibilities.
+- **Students:** Access to the student dashboard, authorised examinations, examination results and permitted student services.
+
+## Independent Platform Notice
+
+Tonygists Smart Test Hub is an independent educational technology platform owned by Tonygists Media and Tech Hub. It is not affiliated with, endorsed by, or officially connected to JAMB, WAEC, NECO, or any government examination board.
+
+## Public Indexable Pages
+
+- Homepage & Portal Sign-In: https://sth.tonygists.name.ng/
+- About Tonygists Smart Test Hub: https://sth.tonygists.name.ng/about
+- CBT Software & Online Examinations: https://sth.tonygists.name.ng/cbt-practice
+- Practical Examinations & Assessment: https://sth.tonygists.name.ng/practical-exams
+- CBT Software in Nigeria & Exam Prep: https://sth.tonygists.name.ng/nigerian-exams
+- Frequently Asked Questions: https://sth.tonygists.name.ng/faq
+- Contact Us: https://sth.tonygists.name.ng/contact
+- Privacy Policy: https://sth.tonygists.name.ng/privacy-policy
+- Terms and Conditions: https://sth.tonygists.name.ng/terms
 - Candidate Exam Enrollment: https://sth.tonygists.name.ng/?page=enrollment
 - CBT Candidate Registration: https://sth.tonygists.name.ng/?page=cbt-registration
-- Educator Question Bank Submission: https://sth.tonygists.name.ng/?page=question-submission
+- Educator Question Submission: https://sth.tonygists.name.ng/?page=question-submission
 - XML Sitemap: https://sth.tonygists.name.ng/sitemap.xml
 
 ## Privacy & Access Restrictions
+
 Private user dashboards (`/student/`, `/staff/`, `/admin/`), live examination sessions (`/classroom/`), confidential question banks, answer keys, and student records are strictly authentication-gated and excluded from search indexing.

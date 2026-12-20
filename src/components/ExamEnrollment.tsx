@@ -52,7 +52,7 @@ export default function ExamEnrollment({ currentUser, onClose }: ExamEnrollmentP
   const [subjectCombination, setSubjectCombination] = useState('');
   const [examSession, setExamSession] = useState('Morning Session (8:00 AM - 11:00 AM)');
   const [examYear, setExamYear] = useState('2026');
-  const [examCenter, setExamCenter] = useState('TonyGists SmartTest Hub - Hall A (High-Performance CBT)');
+  const [examCenter, setExamCenter] = useState('Tonygists Smart Test Hub - Hall A (High-Performance CBT)');
   const [preferredDate, setPreferredDate] = useState('');
   const [preferredTime, setPreferredTime] = useState('');
 
@@ -395,7 +395,7 @@ export default function ExamEnrollment({ currentUser, onClose }: ExamEnrollmentP
                   />
                 )}
                 <div>
-                  <h1 className="text-lg font-black text-slate-900 uppercase tracking-tight">TonyGists SmartTest Hub</h1>
+                  <h1 className="text-lg font-black text-slate-900 uppercase tracking-tight">Tonygists Smart Test Hub</h1>
                   <p className="text-[10px] font-bold text-indigo-600 uppercase tracking-widest font-mono">Exam Enrollment Tracking Slip</p>
                   <p className="text-[9px] text-slate-400">Official Candidate Seat & Schedule Allocation Slip</p>
                 </div>
@@ -690,8 +690,8 @@ export default function ExamEnrollment({ currentUser, onClose }: ExamEnrollmentP
                       className="w-full text-xs border border-slate-200 rounded-xl p-2.5 bg-white focus:outline-none focus:ring-1 focus:ring-slate-900 transition cursor-pointer"
                       id="enroll-select-center"
                     >
-                      <option value="TonyGists SmartTest Hub - Hall A (High-Performance CBT)">TonyGists SmartTest Hub - Hall A (High-Performance CBT)</option>
-                      <option value="TonyGists SmartTest Hub - Hall B (Collaborative)">TonyGists SmartTest Hub - Hall B (Collaborative)</option>
+                      <option value="Tonygists Smart Test Hub - Hall A (High-Performance CBT)">Tonygists Smart Test Hub - Hall A (High-Performance CBT)</option>
+                      <option value="Tonygists Smart Test Hub - Hall B (Collaborative)">Tonygists Smart Test Hub - Hall B (Collaborative)</option>
                       <option value="TonyGists Satellite Testing Station - Annex C">TonyGists Satellite Testing Station - Annex C</option>
                       <option value="Online Remote Invigilated (Strict Proctoring)">Online Remote Invigilated (Strict Proctoring)</option>
                     </select>

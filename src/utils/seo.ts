@@ -1,9 +1,13 @@
 export type PublicSeoSection =
   | 'home'
+  | 'about'
   | 'cbt-practice'
   | 'practical-exams'
   | 'nigerian-exams'
   | 'faq'
+  | 'contact'
+  | 'privacy-policy'
+  | 'terms'
   | 'enrollment'
   | 'cbt-registration'
   | 'question-submission'
@@ -19,6 +23,10 @@ export interface SeoMetadataDescriptor {
 }
 
 export const CANONICAL_SITE_ORIGIN = 'https://sth.tonygists.name.ng';
+export const DEMO_SITE_ORIGIN = 'https://demosth.tonygists.name.ng';
+export const BRAND_OWNER_NAME = 'Tonygists Media and Tech Hub';
+export const BRAND_OWNER_WEBSITE = 'https://www.tonygists.name.ng';
+export const PRODUCT_TAGLINE = 'Smart Testing. Better Learning. Smarter School Management.';
 
 export const PUBLIC_SEO_ROUTES: Record<
   Exclude<PublicSeoSection, 'not-found' | 'verify-certificate'>,
@@ -31,59 +39,87 @@ export const PUBLIC_SEO_ROUTES: Record<
 > = {
   home: {
     path: '/',
-    title: 'TonyGists Smart Test Hub | Online CBT, Exams & Practical Tests',
+    title: 'Tonygists Smart Test Hub | CBT, School Management and Assessment Platform',
     description:
-      'TonyGists Smart Test Hub is an online examination and assessment platform for CBT practice, online tests, practical examinations, quizzes and digital student assessments.',
-    h1: 'TonyGists Smart Test Hub – Online CBT, Examinations and Practical Assessments.'
+      'Tonygists Smart Test Hub is an integrated educational technology platform for CBT examinations, student and staff management, digital attendance, school administration and academic reporting.',
+    h1: 'Tonygists Smart Test Hub — Smart Testing. Better Learning. Smarter School Management.'
+  },
+  about: {
+    path: '/about',
+    title: 'About Us | Tonygists Smart Test Hub (STH)',
+    description:
+      'Learn about Tonygists Smart Test Hub, developed under Tonygists Media and Tech Hub to modernise school examinations, CBT testing, student and staff management, and digital attendance.',
+    h1: 'About Tonygists Smart Test Hub'
   },
   'cbt-practice': {
     path: '/cbt-practice',
-    title: 'CBT Practice Test & Timed Online Exams | TonyGists Smart Test Hub',
+    title: 'CBT Software & Online Examination Platform | Tonygists Smart Test Hub',
     description:
-      'Take timed Computer-Based Tests (CBT), mock examinations, objective Multiple Choice Questions (MCQ), and online school tests with instant scoring on TonyGists Smart Test Hub.',
-    h1: 'Online CBT Practice Tests, Mock Examinations & Digital Testing Platform'
+      'Deliver timed computer-based tests (CBT), objective MCQ examinations, automated grading, school-based exam access, and result processing with Tonygists Smart Test Hub.',
+    h1: 'Computer-Based Testing (CBT) & Online Examination Platform'
   },
   'practical-exams': {
     path: '/practical-exams',
-    title: 'Online Practical Examination & Skills Assessment | TonyGists Smart Test Hub',
+    title: 'Practical Examinations & Academic Assessment | Tonygists Smart Test Hub',
     description:
-      'Conduct online practical examinations, computer practical tests, laboratory practical assessments, and technical skills evaluations with structured assessor scoring.',
-    h1: 'Online Practical Examinations, Technical Competency & Hands-On Skills Assessment'
+      'Conduct structured practical and theory assessments alongside objective CBT examinations with rubric-based evaluation on Tonygists Smart Test Hub.',
+    h1: 'Practical Examinations & Academic Assessment'
   },
   'nigerian-exams': {
     path: '/nigerian-exams',
-    title: 'CBT Practice Nigeria — JAMB, WAEC & NECO Prep | TonyGists Smart Test Hub',
+    title: 'CBT Software in Nigeria — School & Exam Prep | Tonygists Smart Test Hub',
     description:
-      'Independent Nigerian CBT practice portal for secondary school exams, university CBT preparation, JAMB UTME practice, WAEC WASSCE prep, and NECO SSCE practice.',
-    h1: 'Nigerian Online Examination & CBT Practice Portal'
+      'Independent Nigerian CBT software and school examination management portal supporting secondary schools, colleges, and JAMB, WAEC, and NECO practice preparation.',
+    h1: 'CBT Software in Nigeria — School & Examination Preparation'
   },
   faq: {
     path: '/faq',
-    title: 'Frequently Asked Questions | TonyGists Smart Test Hub',
+    title: 'Frequently Asked Questions | Tonygists Smart Test Hub',
     description:
-      'Learn how TonyGists Smart Test Hub works for online CBT tests, timed examinations, practical assessments, result transcripts, and certificate verification.',
-    h1: 'Frequently Asked Questions — TonyGists Smart Test Hub'
+      'Answers on Tonygists Smart Test Hub CBT examinations, student and staff management, digital attendance registers, reporting, and production versus demo environments.',
+    h1: 'Frequently Asked Questions — Tonygists Smart Test Hub'
+  },
+  contact: {
+    path: '/contact',
+    title: 'Contact Us | Tonygists Smart Test Hub',
+    description:
+      'Contact Tonygists Smart Test Hub and Tonygists Media and Tech Hub for institutional onboarding, school assessment inquiries, and official platform support.',
+    h1: 'Contact Tonygists Smart Test Hub'
+  },
+  'privacy-policy': {
+    path: '/privacy-policy',
+    title: 'Privacy Policy | Tonygists Smart Test Hub',
+    description:
+      'Read how Tonygists Smart Test Hub protects school, student, staff, attendance, and examination records on the official production platform.',
+    h1: 'Privacy Policy — Tonygists Smart Test Hub'
+  },
+  terms: {
+    path: '/terms',
+    title: 'Terms and Conditions | Tonygists Smart Test Hub',
+    description:
+      'Terms and Conditions governing institutional, staff, and student use of Tonygists Smart Test Hub, owned by Tonygists Media and Tech Hub.',
+    h1: 'Terms and Conditions — Tonygists Smart Test Hub'
   },
   enrollment: {
     path: '/?page=enrollment',
-    title: 'Online Examination Enrollment Portal | TonyGists Smart Test Hub',
+    title: 'Examination Enrollment Portal | Tonygists Smart Test Hub',
     description:
-      'Enroll for upcoming online CBT examinations, mock tests, and institutional assessments on TonyGists Smart Test Hub.',
+      'Enroll for scheduled CBT examinations, school assessments, and institutional testing sessions on Tonygists Smart Test Hub.',
     h1: 'Candidate Examination Enrollment Portal'
   },
   'cbt-registration': {
     path: '/?page=cbt-registration',
-    title: 'CBT Practice & Candidate Registration | TonyGists Smart Test Hub',
+    title: 'CBT Candidate Registration | Tonygists Smart Test Hub',
     description:
-      'Register for Computer-Based Testing (CBT) practice sessions, JAMB/WAEC/NECO mock tracks, and timed digital assessments on TonyGists Smart Test Hub.',
+      'Register for Computer-Based Testing (CBT) examinations and digital assessment sessions on Tonygists Smart Test Hub.',
     h1: 'CBT Candidate Registration Portal'
   },
   'question-submission': {
     path: '/?page=question-submission',
-    title: 'Submit CBT & Practical Test Questions | TonyGists Smart Test Hub',
+    title: 'Question Bank Submission | Tonygists Smart Test Hub',
     description:
-      'Contribute verified objective multiple-choice and theory/practical examination questions for CBT practice and academic assessment banks.',
-    h1: 'CBT & Practical Examination Question Submission'
+      'Submit objective multiple-choice and theory or practical examination questions for academic assessment banks on Tonygists Smart Test Hub.',
+    h1: 'Examination Question Submission'
   }
 };
 
@@ -155,8 +191,8 @@ export function getPublicSeoForLocation(pathname: string, search: string): SeoMe
     params.has('resultId')
   ) {
     return {
-      title: 'Portal Workspace | TonyGists Smart Test Hub',
-      description: 'Authenticated workspace on TonyGists Smart Test Hub.',
+      title: 'Portal Workspace | Tonygists Smart Test Hub',
+      description: 'Authenticated institutional workspace on Tonygists Smart Test Hub.',
       canonicalUrl: `${CANONICAL_SITE_ORIGIN}${cleanPath}`,
       robots: 'noindex, nofollow, noarchive'
     };
@@ -164,33 +200,15 @@ export function getPublicSeoForLocation(pathname: string, search: string): SeoMe
 
   if (verifyCert) {
     return {
-      title: 'Official Certificate Verification | TonyGists Smart Test Hub',
-      description: 'Verify the authenticity of an issued academic or training certificate on TonyGists Smart Test Hub.',
+      title: 'Official Certificate Verification | Tonygists Smart Test Hub',
+      description: 'Verify the authenticity of an issued academic or training certificate on Tonygists Smart Test Hub.',
       canonicalUrl: `${CANONICAL_SITE_ORIGIN}/?verify=${encodeURIComponent(verifyCert)}`,
       robots: 'noindex, nofollow'
     };
   }
 
-  if (pageParam === 'enrollment') {
-    const cfg = PUBLIC_SEO_ROUTES.enrollment;
-    return {
-      title: cfg.title,
-      description: cfg.description,
-      canonicalUrl: `${CANONICAL_SITE_ORIGIN}${cfg.path}`,
-      robots: 'index, follow, max-image-preview:large, max-snippet:-1'
-    };
-  }
-  if (pageParam === 'cbt-registration') {
-    const cfg = PUBLIC_SEO_ROUTES['cbt-registration'];
-    return {
-      title: cfg.title,
-      description: cfg.description,
-      canonicalUrl: `${CANONICAL_SITE_ORIGIN}${cfg.path}`,
-      robots: 'index, follow, max-image-preview:large, max-snippet:-1'
-    };
-  }
-  if (pageParam === 'question-submission') {
-    const cfg = PUBLIC_SEO_ROUTES['question-submission'];
+  if (pageParam === 'enrollment' || pageParam === 'cbt-registration' || pageParam === 'question-submission') {
+    const cfg = PUBLIC_SEO_ROUTES[pageParam];
     return {
       title: cfg.title,
       description: cfg.description,
@@ -199,45 +217,30 @@ export function getPublicSeoForLocation(pathname: string, search: string): SeoMe
     };
   }
 
-  if (cleanPath === '/' || cleanPath === '/online-exams' || cleanPath === '/about') {
+  if (cleanPath === '/' || cleanPath === '/online-exams') {
     const cfg = PUBLIC_SEO_ROUTES.home;
     return {
       title: cfg.title,
       description: cfg.description,
-      canonicalUrl:
-        cleanPath === '/' ? `${CANONICAL_SITE_ORIGIN}/` : `${CANONICAL_SITE_ORIGIN}/`,
+      canonicalUrl: `${CANONICAL_SITE_ORIGIN}/`,
       robots: 'index, follow, max-image-preview:large, max-snippet:-1'
     };
   }
-  if (cleanPath === '/cbt-practice') {
-    const cfg = PUBLIC_SEO_ROUTES['cbt-practice'];
-    return {
-      title: cfg.title,
-      description: cfg.description,
-      canonicalUrl: `${CANONICAL_SITE_ORIGIN}${cfg.path}`,
-      robots: 'index, follow, max-image-preview:large, max-snippet:-1'
-    };
-  }
-  if (cleanPath === '/practical-exams') {
-    const cfg = PUBLIC_SEO_ROUTES['practical-exams'];
-    return {
-      title: cfg.title,
-      description: cfg.description,
-      canonicalUrl: `${CANONICAL_SITE_ORIGIN}${cfg.path}`,
-      robots: 'index, follow, max-image-preview:large, max-snippet:-1'
-    };
-  }
-  if (cleanPath === '/nigerian-exams') {
-    const cfg = PUBLIC_SEO_ROUTES['nigerian-exams'];
-    return {
-      title: cfg.title,
-      description: cfg.description,
-      canonicalUrl: `${CANONICAL_SITE_ORIGIN}${cfg.path}`,
-      robots: 'index, follow, max-image-preview:large, max-snippet:-1'
-    };
-  }
-  if (cleanPath === '/faq') {
-    const cfg = PUBLIC_SEO_ROUTES.faq;
+
+  const routeMap: Record<string, keyof typeof PUBLIC_SEO_ROUTES> = {
+    '/about': 'about',
+    '/cbt-practice': 'cbt-practice',
+    '/practical-exams': 'practical-exams',
+    '/nigerian-exams': 'nigerian-exams',
+    '/faq': 'faq',
+    '/contact': 'contact',
+    '/privacy-policy': 'privacy-policy',
+    '/terms': 'terms'
+  };
+
+  const matchedKey = routeMap[cleanPath];
+  if (matchedKey) {
+    const cfg = PUBLIC_SEO_ROUTES[matchedKey];
     return {
       title: cfg.title,
       description: cfg.description,
@@ -247,8 +250,8 @@ export function getPublicSeoForLocation(pathname: string, search: string): SeoMe
   }
 
   return {
-    title: '404 Page Not Found | TonyGists Smart Test Hub',
-    description: 'The requested page could not be found on TonyGists Smart Test Hub.',
+    title: '404 Page Not Found | Tonygists Smart Test Hub',
+    description: 'The requested page could not be found on Tonygists Smart Test Hub.',
     canonicalUrl: `${CANONICAL_SITE_ORIGIN}${cleanPath}`,
     robots: 'noindex, follow'
   };

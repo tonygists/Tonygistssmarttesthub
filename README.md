@@ -1,65 +1,60 @@
-# Tony Gists Smart Test Hub (STH) - Cloudflare Production Infrastructure
+# Tonygists Smart Test Hub
 
-Tony Gists Smart Test Hub is fully architected for primary hosting on **Cloudflare Infrastructure**:
-- **Cloudflare Workers**: API Gateway, Atomic PIN Validation, Session & Authentication Handshake, and Edge Routing.
-- **Cloudflare D1**: Relational and structured SQL database storing users, PINs, certificates, classrooms, questions, exams, and attendance.
-- **Cloudflare R2**: Object storage for certificate PDFs, student passport photos, signatures, school logos, and exam attachments (with zero Google Cloud file egress).
-- **Cloudflare Durable Objects**: Real-time virtual classroom coordination, presence heartbeats, and WebRTC signaling relay.
-- **Cloudflare KV**: High-speed edge caching for certificate lookups and session state.
+**Smart Testing. Better Learning. Smarter School Management.**
 
----
+## About the Platform
 
-## 1. Cloudflare D1 Database Setup & Migrations
+Tonygists Smart Test Hub (STH) is an integrated educational technology and school assessment management solution designed to simplify examinations, student administration, staff management, attendance and academic reporting.
 
-### Create the D1 Database:
-```bash
-npx wrangler d1 create tonygists-sth-db
-```
-*Note down the returned `database_id` and ensure it is placed in `wrangler.toml`.*
+Developed under **Tonygists Media and Tech Hub**, the platform provides schools, educational institutions and organisations with reliable digital tools to manage examinations, monitor student performance, organise academic records, coordinate staff assessments and streamline core school administrative processes in one unified environment.
 
-### Apply Schema & Seed Historical Records:
-```bash
-# 1. Execute initial relational schema
-npx wrangler d1 execute tonygists-sth-db --file=migrations/0001_initial_d1_schema.sql
+## Core Modules
 
-# 2. Execute full historical data seed (3,461 historical records)
-npx wrangler d1 execute tonygists-sth-db --file=migrations/0002_seed_data.sql
-```
+- **Computer-Based Testing (CBT)**: Examination creation, question management, scheduling, timed online examinations, automatic submission where configured, automatic grading, examination instructions, availability settings, school-based and authorised student access, examination history, result processing and performance analysis.
+- **Student Management**: Student registration, profiles, identification, Student ID and matriculation number verification, school categorisation, class management, student dashboard, academic records, examination eligibility, attendance tracking, performance tracking and student reports.
+- **School Management**: School registration, profiles, school administrator accounts, school-level student management, school-based examination access, school categorisation, institutional records, school reports and school-level administration.
+- **Staff Management**: Staff registration, profiles, identification, Staff ID card generation, staff dashboard, access management, staff promotion examinations, learning and training assessments, school-level staff administration and performance monitoring.
+- **Digital Attendance Register**: Daily attendance recording, class attendance registers, present/absent/late/excused status records, attendance summaries, attendance percentages, termly calculations aligned with configured school calendars, student attendance history, printable registers and class attendance reports.
+- **Academic Administration and Reporting**: Administrative dashboard, student and staff administration, examination and result management, performance and attendance reports, school management, user management, role-based permissions and institutional analytics.
 
----
+## User Environments
 
-## 2. Cloudflare R2 Storage Bucket Setup
+- **Super Administrator**: Overall platform administration, institutional oversight, system configuration and authorised administrative operations.
+- **School Administrator**: Management of school records, students, staff, examinations and permitted school-level activities.
+- **Teachers and Staff**: Access to authorised staff tools, class attendance registers, assigned assessments, training and responsibilities.
+- **Students**: Access to the student dashboard, authorised examinations, examination results, transcripts, attendance records and permitted student services.
 
-```bash
-# Create R2 bucket
-npx wrangler r2 bucket create tonygists-sth-storage
-```
+## Who We Serve
 
----
+- Primary schools.
+- Secondary schools.
+- Colleges.
+- Educational institutions.
+- Teachers.
+- Students.
+- School administrators.
+- Organisations conducting assessments.
 
-## 3. Deploy Cloudflare Workers
+## Our Mission
 
-```bash
-# Deploy worker with D1, R2, KV, and Durable Objects bindings
-npx wrangler deploy
-```
+To empower educational institutions through accessible, reliable and innovative digital solutions.
 
----
+## Official Platform
 
-## 4. Local Development & Testing
+https://sth.tonygists.name.ng
 
-```bash
-# Run local dev server with full-stack Cloudflare D1 & R2 compatibility
-npm run dev
+## Demo Environment
 
-# Re-run zero-loss data migration to regenerate D1 seed
-npm run migrate:d1
-```
+https://demosth.tonygists.name.ng
 
----
+## Product Owner
 
-## 5. Security & Concurrency Guarantee
+Tonygists Media and Tech Hub.
 
-- **Access PIN Atomic Protection**: PIN redemptions use atomic updates (`UPDATE access_pins SET used_count = used_count + 1 WHERE pin_code = ? AND used_count < usage_limit`), strictly preventing over-redemption under concurrent traffic.
-- **Zero Google Egress**: File downloads and uploads route directly between the browser and Cloudflare R2 via presigned URLs or worker-mediated delivery.
-- **Zero Plaintext Passwords**: User credentials and sessions use secure hashing and session tokens.
+## Official Company Website
+
+https://www.tonygists.name.ng
+
+## Copyright
+
+© Tonygists Media and Tech Hub. All rights reserved.

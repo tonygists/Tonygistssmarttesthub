@@ -1,11 +1,17 @@
+# Tonygists Smart Test Hub (STH) — Crawl & Indexing Policy
+# Canonical Production Host: https://sth.tonygists.name.ng
+
 User-agent: *
 Allow: /
+Allow: /about
 Allow: /cbt-practice
 Allow: /practical-exams
 Allow: /nigerian-exams
 Allow: /online-exams
 Allow: /faq
-Allow: /about
+Allow: /contact
+Allow: /privacy-policy
+Allow: /terms
 Allow: /?page=enrollment
 Allow: /?page=cbt-registration
 Allow: /?page=question-submission

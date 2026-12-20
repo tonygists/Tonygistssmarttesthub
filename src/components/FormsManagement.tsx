@@ -763,7 +763,7 @@ export default function FormsManagement({ adminUser }: FormsManagementProps) {
       docPdf.setFont('Helvetica', 'bold');
       docPdf.setFontSize(14);
       docPdf.setTextColor(15, 23, 42); // slate-900
-      docPdf.text('TONYGISTS SMARTTEST HUB', 32, 17);
+      docPdf.text('TONYGISTS SMART TEST HUB', 32, 17);
 
       docPdf.setFont('Helvetica', 'normal');
       docPdf.setFontSize(8);
@@ -1779,7 +1779,7 @@ export default function FormsManagement({ adminUser }: FormsManagementProps) {
               )}
               <div>
                 <h1 className="text-xl font-black text-slate-900 tracking-tight uppercase">
-                  TonyGists SmartTest Hub
+                  Tonygists Smart Test Hub
                 </h1>
                 <p className="text-[10px] font-semibold text-slate-500 uppercase tracking-wider">
                   Nigeria's Secure CBT Stage & Academy Portal

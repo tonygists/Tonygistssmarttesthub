@@ -79,7 +79,7 @@ export default function LiveChatWidget({ currentUser }: LiveChatWidgetProps) {
       setMessages([
         {
           sender: 'ai',
-          text: `Hello ${currentUser.name}! Welcome to TonyGists SmartTest Support. Ask our assistant anything or message an admin in real-time.`,
+          text: `Hello ${currentUser.name}! Welcome to Tonygists Smart Test Hub Support. Ask our assistant anything or message an admin in real-time.`,
           time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
           senderName: 'Tonygists AI'
         }
