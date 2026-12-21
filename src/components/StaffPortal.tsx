@@ -33,6 +33,7 @@ import {
 } from '../firebase';
 import { authFetch } from '../services/firestore-adapter';
 import { StaffIdCard } from './StaffIdCard';
+import { DashboardGreetingCard } from './common/DashboardGreetingCard';
 import { compressAndFormatImage } from '../utils/imageCompressor';
 import { 
   BookOpen, 
@@ -1080,6 +1081,13 @@ export default function StaffPortal({ staffUser, onLogout }: StaffPortalProps) {
 
       {/* Main Body View */}
       <main className="flex-1 max-w-7xl w-full mx-auto p-4 sm:p-6 lg:p-8 space-y-6">
+        {/* Personalised Dynamic Greeting, Date, Live Clock & Timezone */}
+        <DashboardGreetingCard
+          id="staff-dashboard-greeting-card"
+          userName={staffProfile?.fullName || staffUser?.name}
+          fallbackName="Staff"
+        />
+
         {/* Welcome Banner */}
         <div className="bg-gradient-to-r from-slate-900 via-slate-800 to-indigo-950 text-white rounded-2xl p-6 shadow-md border border-slate-800 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
           <div className="space-y-1">

@@ -35,6 +35,7 @@ import { R2StorageMigrationPanel } from './admin/R2StorageMigrationPanel';
 import { CountdownManager } from './admin/CountdownManager';
 import AdminSchoolFeesPanel from './AdminSchoolFeesPanel';
 import { StudentAttendanceRegisterModule } from './attendance/StudentAttendanceRegisterModule';
+import { DashboardGreetingCard } from './common/DashboardGreetingCard';
 import { uploadToR2, deleteFromR2 } from '../services/r2-client';
 import * as XLSX from 'xlsx';
 
@@ -5222,10 +5223,12 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
             {/* 1. OVERVIEW DASHBOARD TAB */}
             {activeTab === 'overview' && (
               <div className="space-y-6" id="overview-viewport">
-                <div className="bg-white p-6 rounded-2xl border border-neutral-200/60 shadow-sm">
-                  <h1 className="text-2xl font-bold font-sans text-neutral-900">Welcome back, {adminUser.name}</h1>
-                  <p className="text-neutral-500 mt-1">Here is a quick snapshot of the computer-based testing metrics today.</p>
-                </div>
+                <DashboardGreetingCard
+                  id="admin-dashboard-greeting-card"
+                  userName={adminUser?.name}
+                  fallbackName="Admin"
+                  subtitle="Here is a quick snapshot of the computer-based testing metrics today."
+                />
 
                 {!loading && (exams.length === 0 || visibleStudents.length === 0 || dbSyncWarning || restoreMsg || restoreError) && (
                   <div className={`p-4 rounded-2xl border shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4 ${

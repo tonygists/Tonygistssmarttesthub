@@ -53,6 +53,7 @@ import {
 } from 'lucide-react';
 import { StudentClassroomList } from './classroom/StudentClassroomList';
 import { LiveClassroomRoom } from './classroom/LiveClassroomRoom';
+import { DashboardGreetingCard } from './common/DashboardGreetingCard';
 import StudentSchoolFeesPanel from './StudentSchoolFeesPanel';
 import OfficialFeeReceiptModal from './OfficialFeeReceiptModal';
 import { fetchWithFeesAuth, downloadOfficialReceiptPdf } from '../services/school-fees-client';
@@ -3014,6 +3015,13 @@ export default function StudentPortal({ studentUser, onLogout }: StudentPortalPr
 
             // 2. STANDARD STUDENT HOME SCREEN PORTAL
             <div className="space-y-6" id="student-portal-viewport">
+              {/* Personalised Dynamic Greeting, Date, Live Clock & Timezone */}
+              <DashboardGreetingCard
+                id="student-dashboard-greeting-card"
+                userName={studentProfile?.fullName || studentUser?.name}
+                fallbackName="Student"
+              />
+
               {/* Portal Info Banner */}
               <div className="flex flex-col md:flex-row justify-between items-start md:items-center bg-white p-5 rounded-lg border border-slate-200 shadow-sm gap-4">
                 <div>
