@@ -77,127 +77,9 @@ import type {
 import { ClassroomWhiteboard } from './ClassroomWhiteboard';
 import { ClassroomLiveNotes } from './ClassroomLiveNotes';
 import { ClassroomNoteViewerModal } from './ClassroomNoteViewerModal';
+import { ClassroomVideoGallery, RemoteVideoTile } from './ClassroomVideoGallery';
 import { jsPDF } from 'jspdf';
 
-const RemoteVideoTile: React.FC<{
-  stream?: MediaStream | null;
-  participant: ClassroomParticipant;
-  isHostTile?: boolean;
-}> = ({ stream, participant, isHostTile }) => {
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const [audioBlocked, setAudioBlocked] = useState<boolean>(false);
-
-  useEffect(() => {
-    if (videoRef.current && stream) {
-      videoRef.current.srcObject = stream;
-      videoRef.current.play().catch(() => {});
-    }
-  }, [stream, participant.isVideoOn]);
-
-  useEffect(() => {
-    if (audioRef.current && stream) {
-      audioRef.current.srcObject = stream;
-      const playPromise = audioRef.current.play();
-      if (playPromise !== undefined) {
-        playPromise
-          .then(() => setAudioBlocked(false))
-          .catch((err) => {
-            console.log('Autoplay blocked by browser policy:', err);
-            setAudioBlocked(true);
-          });
-      }
-    }
-  }, [stream]);
-
-  const handleUnmuteAudio = (e: React.MouseEvent) => {
-    e.stopPropagation();
-    if (audioRef.current) {
-      audioRef.current.play().then(() => setAudioBlocked(false)).catch(() => {});
-    }
-  };
-
-  const hasVideoTrack = Boolean(
-    stream && 
-    stream.getVideoTracks().length > 0 && 
-    stream.getVideoTracks().some(t => t.enabled && t.readyState === 'live')
-  );
-  const showLiveVideo = Boolean(participant.isVideoOn && stream && hasVideoTrack);
-
-  return (
-    <div className="relative w-full h-full flex items-center justify-center bg-slate-900 rounded-2xl overflow-hidden border border-slate-800 shadow-lg group">
-      {/* Remote Audio Track Player */}
-      <audio ref={audioRef} autoPlay playsInline />
-
-      {showLiveVideo ? (
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          className="w-full h-full object-cover"
-        />
-      ) : (
-        <div className="flex flex-col items-center justify-center space-y-2.5 p-4 text-center">
-          <div className="relative">
-            <div className={`w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-gradient-to-br ${isHostTile ? 'from-indigo-600 to-purple-700 border-indigo-400' : 'from-slate-700 to-slate-800 border-slate-600'} flex items-center justify-center text-white font-extrabold text-xl sm:text-2xl shadow-xl border-2`}>
-              {participant.userName?.charAt(0).toUpperCase() || 'U'}
-            </div>
-            {participant.isVideoOn && (
-              <span className="absolute bottom-0 right-0 w-4 h-4 rounded-full bg-emerald-500 border-2 border-slate-900" title="Camera Active" />
-            )}
-          </div>
-          <div>
-            <p className="text-xs sm:text-sm font-bold text-slate-200">{participant.userName}</p>
-            <span className="text-[10px] text-indigo-400 font-mono font-semibold">
-              {isHostTile ? 'Lead Instructor / Host' : (participant.schoolName || participant.regNumber || 'Participant')}
-            </span>
-          </div>
-          {participant.isVideoOn && !hasVideoTrack && (
-            <span className="text-[10px] text-slate-400 font-medium">
-              Waiting for live video stream
-            </span>
-          )}
-        </div>
-      )}
-
-      {/* Name Overlay */}
-      <div className="absolute bottom-3 left-3 bg-slate-950/85 backdrop-blur-md px-2.5 py-1 rounded-lg text-xs font-bold text-slate-100 border border-slate-800 flex items-center gap-1.5 shadow-md z-10">
-        {isHostTile && <Shield className="w-3.5 h-3.5 text-amber-400" />}
-        <span className="truncate max-w-[140px]">{participant.userName}</span>
-        {isHostTile && <span className="text-[10px] text-indigo-400 font-mono">(Host)</span>}
-      </div>
-
-      {/* Top Right Badges: Mic status and Unmute button */}
-      <div className="absolute top-3 right-3 flex items-center gap-1.5 z-10">
-        {audioBlocked && !participant.isAudioMuted && (
-          <button
-            type="button"
-            onClick={handleUnmuteAudio}
-            className="px-2 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[10px] font-bold flex items-center gap-1 shadow-md cursor-pointer animate-pulse"
-            title="Browser paused audio. Click to hear participant"
-          >
-            <Volume2 className="w-3 h-3" />
-            <span>Click to Hear</span>
-          </button>
-        )}
-
-        <div className={`px-2 py-1 rounded-lg text-white shadow-md backdrop-blur-md flex items-center gap-1 text-[10px] font-bold ${participant.isAudioMuted ? 'bg-rose-600/90' : 'bg-emerald-600/90'}`}>
-          {participant.isAudioMuted ? (
-            <>
-              <MicOff className="w-3 h-3" />
-              <span>Muted</span>
-            </>
-          ) : (
-            <>
-              <Mic className="w-3 h-3" />
-              <span>Mic On</span>
-            </>
-          )}
-        </div>
-      </div>
-    </div>
-  );
-};
 
 interface LiveClassroomRoomProps {
   classroomId: string;
@@ -223,7 +105,8 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const [classroom, setClassroom] = useState<LiveClassroom | null>(null);
   const [loading, setLoading] = useState(true);
   const [activeTab, setActiveTab] = useState<'chat' | 'participants' | 'qa' | 'polls' | 'materials' | 'settings' | null>('chat');
-  const [stageMode, setStageMode] = useState<'speaker' | 'grid' | 'whiteboard' | 'notes'>('speaker');
+  const [stageMode, setStageMode] = useState<'speaker' | 'grid' | 'whiteboard' | 'notes'>('grid');
+  const [pinnedParticipantId, setPinnedParticipantId] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   // Subcollections State
@@ -294,7 +177,60 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const realtimeClientRef = useRef<CloudflareRealtimeSessionClient | null>(null);
   const sfuSessionIdRef = useRef<string | null>(null);
   const publishedTracksRef = useRef<PublishedTrackDescriptor[]>([]);
-  const audioAnalysersRef = useRef<Map<string, { ctx: AudioContext; analyser: AnalyserNode }>>(new Map());
+  const sharedAudioCtxRef = useRef<AudioContext | null>(null);
+  const audioAnalysersRef = useRef<Map<string, { source: MediaStreamAudioSourceNode; analyser: AnalyserNode; streamId: string }>>(new Map());
+  const serverParticipantsRef = useRef<Map<string, ClassroomParticipant>>(new Map());
+  const firestoreParticipantsRef = useRef<Map<string, ClassroomParticipant>>(new Map());
+  const participantsRef = useRef<ClassroomParticipant[]>([]);
+  const isMutedRef = useRef(isMuted);
+  const isVideoOnRef = useRef(isVideoOn);
+  const isHandRaisedRef = useRef(isHandRaised);
+  const isScreenSharingRef = useRef(isScreenSharing);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const recordedChunksRef = useRef<Blob[]>([]);
+  const [isRecording, setIsRecording] = useState(false);
+
+  useEffect(() => { isMutedRef.current = isMuted; }, [isMuted]);
+  useEffect(() => { isVideoOnRef.current = isVideoOn; }, [isVideoOn]);
+  useEffect(() => { isHandRaisedRef.current = isHandRaised; }, [isHandRaised]);
+  useEffect(() => { isScreenSharingRef.current = isScreenSharing; }, [isScreenSharing]);
+  useEffect(() => { participantsRef.current = participants; }, [participants]);
+
+  // Merge server API and Firestore participants without ever letting Firestore wipe out SFU tracks
+  const mergeAndSetParticipants = React.useCallback(() => {
+    const combined = new Map<string, ClassroomParticipant>();
+
+    firestoreParticipantsRef.current.forEach((fp, id) => {
+      if (fp.status === 'left' || fp.status === 'kicked') return;
+      combined.set(id, { ...fp });
+    });
+
+    serverParticipantsRef.current.forEach((sp, id) => {
+      if (sp.status === 'left' || sp.status === 'kicked') {
+        combined.delete(id);
+        return;
+      }
+      const existing = combined.get(id);
+      if (existing) {
+        combined.set(id, {
+          ...existing,
+          ...sp,
+          // Preserve newest SFU session/track descriptors from either source
+          sfuSessionId: sp.sfuSessionId || existing.sfuSessionId,
+          publishedTracks:
+            Array.isArray(sp.publishedTracks) && sp.publishedTracks.length > 0
+              ? sp.publishedTracks
+              : existing.publishedTracks
+        });
+      } else {
+        combined.set(id, { ...sp });
+      }
+    });
+
+    const merged = Array.from(combined.values());
+    participantsRef.current = merged;
+    setParticipants(merged);
+  }, []);
 
   const isTeacher = 
     currentUser.role === 'staff' || 
@@ -431,18 +367,19 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     // 2b. Register with Server API (including Cloudflare Realtime SFU session & published tracks)
     const syncWithServerParticipants = async () => {
       try {
+        const livePayload = {
+          ...participantData,
+          isHandRaised: isHandRaisedRef.current,
+          isAudioMuted: isMutedRef.current,
+          isVideoOn: isVideoOnRef.current,
+          isScreenSharing: isScreenSharingRef.current,
+          sfuSessionId: sfuSessionIdRef.current || undefined,
+          publishedTracks: publishedTracksRef.current
+        };
         await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/participants`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ...participantData,
-            isHandRaised,
-            isAudioMuted: isMuted,
-            isVideoOn,
-            isScreenSharing,
-            sfuSessionId: sfuSessionIdRef.current || undefined,
-            publishedTracks: publishedTracksRef.current
-          })
+          body: JSON.stringify(livePayload)
         });
 
         // Fetch authoritative participant list from server
@@ -452,17 +389,17 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
         if (pRes.ok) {
           const pData = await pRes.json();
           if (pData?.success && Array.isArray(pData.participants)) {
-            setParticipants(prev => {
-              const map = new Map<string, ClassroomParticipant>();
-              prev.forEach(p => map.set(p.id, p));
-              pData.participants.forEach((sp: ClassroomParticipant) => {
-                map.set(sp.id, { ...map.get(sp.id), ...sp });
-              });
-              return Array.from(map.values());
+            const nextMap = new Map<string, ClassroomParticipant>();
+            pData.participants.forEach((sp: ClassroomParticipant) => {
+              if (sp?.id && sp.status !== 'left' && sp.status !== 'kicked') {
+                nextMap.set(sp.id, sp);
+              }
             });
+            serverParticipantsRef.current = nextMap;
+            mergeAndSetParticipants();
             // Subscribe to any newly advertised Cloudflare Realtime SFU remote tracks
             realtimeClientRef.current?.syncRemoteSubscriptions(
-              pData.participants as ClassroomParticipantRecord[]
+              participantsRef.current as ClassroomParticipantRecord[]
             ).catch(() => {});
           }
         }
@@ -598,17 +535,18 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   useEffect(() => {
     if (!classroomId) return;
 
-    // Participants Live Query
+    // Participants Live Query (merged with server SFU metadata so tracks are never wiped)
     const qParticipants = collection(db, 'classrooms', classroomId, 'participants');
     const unsubParticipants = onSnapshot(qParticipants, (snap) => {
-      const parts: ClassroomParticipant[] = [];
-      snap.forEach(doc => {
-        const p = { id: doc.id, ...doc.data() } as ClassroomParticipant;
+      const nextFs = new Map<string, ClassroomParticipant>();
+      snap.forEach((docSnap) => {
+        const p = { id: docSnap.id, ...docSnap.data() } as ClassroomParticipant;
         if (p.status !== 'left' && p.status !== 'kicked') {
-          parts.push(p);
+          nextFs.set(p.id, p);
         }
       });
-      setParticipants(parts);
+      firestoreParticipantsRef.current = nextFs;
+      mergeAndSetParticipants();
     }, (err) => {
       console.warn('Participant subscription warning:', err);
     });
@@ -702,8 +640,16 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       }
     };
 
-    // 1. Initial Host Entry
-    if (classroom?.staffName) {
+    // 1. Real-time participants only (include host entry if teacher has joined or when alone viewing room)
+    const hasTeacherOnline = participants.some(
+      (p) =>
+        p.status !== 'left' &&
+        p.status !== 'kicked' &&
+        (p.userRole === 'teacher' ||
+          (classroom?.staffId && p.userId === classroom.staffId) ||
+          (hostEmail && p.userEmail?.toLowerCase() === hostEmail))
+    );
+    if (!hasTeacherOnline && isTeacher && classroom?.staffName) {
       upsert({
         id: hostId,
         classroomId,
@@ -717,9 +663,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
         durationSeconds: 0,
         status: 'online',
         isHandRaised: false,
-        isAudioMuted: Boolean(classroom.isAudioMutedAll),
-        isVideoOn: true,
-        isScreenSharing: false
+        isAudioMuted: isMuted,
+        isVideoOn,
+        isScreenSharing
       });
     }
 
@@ -831,31 +777,43 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     }
   };
 
-  // Helper: Broadcast current published SFU tracks into presence immediately
+  // Helper: Broadcast current published SFU tracks into presence (Server API + Firestore) immediately
   const pushPresenceNow = async (overrides?: Partial<ClassroomParticipant> & { sfuSessionId?: string | null; publishedTracks?: PublishedTrackDescriptor[] }) => {
+    const payload: Record<string, any> = {
+      id: myParticipantId,
+      classroomId,
+      userId: currentUser.uid || myParticipantId,
+      userName: currentUser.fullName || currentUser.name || currentUser.email,
+      userEmail: currentUser.email,
+      userRole: isTeacher ? 'teacher' : (currentUser.role === 'admin' ? 'admin' : 'student'),
+      isAudioMuted: isMutedRef.current,
+      isVideoOn: isVideoOnRef.current,
+      isHandRaised: isHandRaisedRef.current,
+      isScreenSharing: isScreenSharingRef.current,
+      status: 'online',
+      sfuSessionId: sfuSessionIdRef.current || undefined,
+      publishedTracks: publishedTracksRef.current,
+      ...overrides
+    };
+
     try {
       await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/participants`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          id: myParticipantId,
-          classroomId,
-          userId: currentUser.uid || myParticipantId,
-          userName: currentUser.fullName || currentUser.name || currentUser.email,
-          userEmail: currentUser.email,
-          userRole: isTeacher ? 'teacher' : (currentUser.role === 'admin' ? 'admin' : 'student'),
-          isAudioMuted: isMuted,
-          isVideoOn,
-          isHandRaised,
-          isScreenSharing,
-          status: 'online',
-          sfuSessionId: sfuSessionIdRef.current || undefined,
-          publishedTracks: publishedTracksRef.current,
-          ...overrides
-        })
+        body: JSON.stringify(payload)
       });
     } catch {
       // silent
+    }
+
+    // Also mirror SFU session/track descriptors into Firestore so cross-device late joiners see every track immediately
+    if (classroomId && myParticipantId && (overrides?.sfuSessionId !== undefined || overrides?.publishedTracks !== undefined)) {
+      const cleanPatch: Record<string, any> = {
+        lastSeenAt: new Date().toISOString()
+      };
+      if (payload.sfuSessionId) cleanPatch.sfuSessionId = payload.sfuSessionId;
+      if (Array.isArray(payload.publishedTracks)) cleanPatch.publishedTracks = payload.publishedTracks;
+      updateDoc(doc(db, 'classrooms', classroomId, 'participants', myParticipantId), cleanPatch).catch(() => {});
     }
   };
 
@@ -980,8 +938,8 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
           console.warn('Cloudflare Realtime publish warning:', pubErr);
         });
       }
-      if (connected && mounted && participants.length > 0) {
-        await client.syncRemoteSubscriptions(participants as ClassroomParticipantRecord[]).catch(() => {});
+      if (connected && mounted && participantsRef.current.length > 0) {
+        await client.syncRemoteSubscriptions(participantsRef.current as ClassroomParticipantRecord[]).catch(() => {});
       }
     };
 
@@ -1001,15 +959,76 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
         screenStreamRef.current.getTracks().forEach((track) => track.stop());
         screenStreamRef.current = null;
       }
-      audioAnalysersRef.current.forEach(({ ctx }) => {
-        ctx.close().catch(() => {});
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {}
+      }
+      audioAnalysersRef.current.forEach(({ source, analyser }) => {
+        try { source.disconnect(); } catch {}
+        try { analyser.disconnect(); } catch {}
       });
       audioAnalysersRef.current.clear();
+      if (sharedAudioCtxRef.current) {
+        sharedAudioCtxRef.current.close().catch(() => {});
+        sharedAudioCtxRef.current = null;
+      }
     };
   }, [classroomId, myParticipantId]);
 
-  // Keep remote subscriptions synced whenever participant list updates
+  // Enforce Mute All on local mic track ONLY (never mutes remote audio playback)
   useEffect(() => {
+    if (classroom?.isAudioMutedAll && !isTeacher) {
+      setIsMuted(true);
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getAudioTracks().forEach((t) => {
+          t.enabled = false;
+        });
+      }
+    }
+  }, [classroom?.isAudioMutedAll, isTeacher]);
+
+  // Cleanly disconnect camera/mic and SFU when teacher ends the classroom
+  useEffect(() => {
+    if (classroom?.status === 'ended') {
+      realtimeClientRef.current?.close();
+      realtimeClientRef.current = null;
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getTracks().forEach((t) => t.stop());
+        mediaStreamRef.current = null;
+      }
+      if (screenStreamRef.current) {
+        screenStreamRef.current.getTracks().forEach((t) => t.stop());
+        screenStreamRef.current = null;
+      }
+      setRemoteStreams({});
+      setRemoteScreenStream(null);
+      setRemoteScreenOwnerId(null);
+    }
+  }, [classroom?.status]);
+
+  // Keep remote subscriptions synced AND prune departed participant streams immediately
+  useEffect(() => {
+    const activeIds = new Set(participants.map((p) => p.id));
+    setRemoteStreams((prev) => {
+      let changed = false;
+      const next: { [peerId: string]: MediaStream } = {};
+      for (const [peerId, stream] of Object.entries(prev) as [string, MediaStream][]) {
+        if (activeIds.has(peerId)) {
+          next[peerId] = stream;
+        } else {
+          changed = true;
+          const entry = audioAnalysersRef.current.get(peerId);
+          if (entry) {
+            try { entry.source.disconnect(); } catch {}
+            try { entry.analyser.disconnect(); } catch {}
+            audioAnalysersRef.current.delete(peerId);
+          }
+        }
+      }
+      return changed ? next : prev;
+    });
+
     if (!realtimeClientRef.current || realtimeStatus !== 'connected') return;
     realtimeClientRef.current
       .syncRemoteSubscriptions(participants as ClassroomParticipantRecord[])
@@ -1019,9 +1038,12 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   // Bind local & remote screen share video elements
   useEffect(() => {
     if (localVideoRef.current && mediaStreamRef.current) {
-      localVideoRef.current.srcObject = mediaStreamRef.current;
+      if (localVideoRef.current.srcObject !== mediaStreamRef.current) {
+        localVideoRef.current.srcObject = mediaStreamRef.current;
+      }
+      localVideoRef.current.play().catch(() => {});
     }
-  }, [isVideoOn, stageMode, isTeacher, hasLocalVideo]);
+  }, [isVideoOn, stageMode, isTeacher, hasLocalVideo, pinnedParticipantId, displayedParticipants.length]);
 
   useEffect(() => {
     if (remoteScreenVideoRef.current && remoteScreenStream) {
@@ -1030,7 +1052,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     }
   }, [remoteScreenStream, stageMode]);
 
-  // Active speaker indicator using Web Audio AnalyserNode
+  // Active speaker indicator using ONE shared Web Audio AudioContext (scales to 12+ users safely)
   useEffect(() => {
     const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
     if (!AudioCtx) return;
@@ -1041,15 +1063,26 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
       const checkStream = (id: string, stream: MediaStream | null | undefined) => {
         if (!stream || stream.getAudioTracks().filter((t) => t.enabled && t.readyState === 'live').length === 0) return;
-        let entry = audioAnalysersRef.current.get(id);
-        if (!entry) {
+        if (!sharedAudioCtxRef.current || sharedAudioCtxRef.current.state === 'closed') {
           try {
-            const ctx = new AudioCtx();
+            sharedAudioCtxRef.current = new AudioCtx();
+          } catch {
+            return;
+          }
+        }
+        const ctx = sharedAudioCtxRef.current;
+        let entry = audioAnalysersRef.current.get(id);
+        if (!entry || entry.streamId !== stream.id) {
+          if (entry) {
+            try { entry.source.disconnect(); } catch {}
+            try { entry.analyser.disconnect(); } catch {}
+          }
+          try {
             const source = ctx.createMediaStreamSource(stream);
             const analyser = ctx.createAnalyser();
             analyser.fftSize = 256;
             source.connect(analyser);
-            entry = { ctx, analyser };
+            entry = { source, analyser, streamId: stream.id };
             audioAnalysersRef.current.set(id, entry);
           } catch {
             return;
@@ -1064,7 +1097,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
         }
       };
 
-      if (!isMuted) checkStream(currentUser.uid || myParticipantId, mediaStreamRef.current);
+      if (!isMuted) checkStream(myParticipantId, mediaStreamRef.current);
       (Object.entries(remoteStreams) as [string, MediaStream][]).forEach(([peerId, stream]) =>
         checkStream(peerId, stream)
       );
@@ -1073,7 +1106,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     }, 350);
 
     return () => clearInterval(timer);
-  }, [remoteStreams, isMuted, currentUser.uid, myParticipantId]);
+  }, [remoteStreams, isMuted, myParticipantId]);
 
   // Device switching helpers (camera & microphone)
   const switchAudioDevice = async (deviceId: string) => {
@@ -1163,6 +1196,61 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       } catch (err) {
         console.warn('Screen share canceled or denied:', err);
       }
+    }
+  };
+
+  // Real local recording toggle (records screen share or camera + mic to downloadable WebM)
+  const toggleRecording = () => {
+    if (isRecording && mediaRecorderRef.current) {
+      try {
+        mediaRecorderRef.current.stop();
+      } catch {}
+      setIsRecording(false);
+      return;
+    }
+
+    const recordStream = screenStreamRef.current || mediaStreamRef.current;
+    if (!recordStream || typeof MediaRecorder === 'undefined') {
+      setMediaNotice('Recording requires an active camera/screen stream in a supported browser.');
+      return;
+    }
+
+    try {
+      const tracks = [...recordStream.getTracks()];
+      if (screenStreamRef.current && mediaStreamRef.current) {
+        mediaStreamRef.current.getAudioTracks().forEach((a) => {
+          if (!tracks.includes(a)) tracks.push(a);
+        });
+      }
+      const combined = new MediaStream(tracks);
+      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
+        ? 'video/webm;codecs=vp9,opus'
+        : MediaRecorder.isTypeSupported('video/webm')
+        ? 'video/webm'
+        : '';
+      const recorder = mimeType ? new MediaRecorder(combined, { mimeType }) : new MediaRecorder(combined);
+      recordedChunksRef.current = [];
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
+      };
+      recorder.onstop = () => {
+        const blob = new Blob(recordedChunksRef.current, { type: recorder.mimeType || 'video/webm' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `Classroom_${classroom?.code || classroomId}_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.webm`;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 4000);
+        setIsRecording(false);
+      };
+      mediaRecorderRef.current = recorder;
+      recorder.start(1000);
+      setIsRecording(true);
+    } catch (err) {
+      setMediaNotice('Unable to start recording in this browser.');
+      setIsRecording(false);
     }
   };
 
@@ -2085,7 +2173,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                   return (
                     <div key={p.id} className="h-full aspect-video rounded-xl bg-slate-950 border border-slate-800 overflow-hidden relative shrink-0">
                       {isSelf ? (
-                        isVideoOn ? (
+                        isVideoOn && hasLocalVideo ? (
                           <video ref={localVideoRef} autoPlay muted playsInline className="w-full h-full object-cover transform -scale-x-100" />
                         ) : (
                           <div className="w-full h-full flex items-center justify-center text-xs font-bold text-slate-300">
@@ -2128,7 +2216,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                   return (
                     <div key={p.id} className="h-full aspect-video rounded-xl bg-slate-950 border border-slate-800 overflow-hidden relative shrink-0">
                       {isSelf ? (
-                        isVideoOn ? (
+                        isVideoOn && hasLocalVideo ? (
                           <video ref={localVideoRef} autoPlay muted playsInline className="w-full h-full object-cover transform -scale-x-100" />
                         ) : (
                           <div className="w-full h-full flex items-center justify-center text-xs font-bold text-slate-300">
@@ -2152,13 +2240,12 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
             </div>
           )}
 
-          {/* C. STAGE: SPEAKER OR GRID MODE */}
+          {/* C. STAGE: GOOGLE MEET-STYLE MULTI-PARTICIPANT VIDEO GALLERY */}
           {stageMode !== 'whiteboard' && stageMode !== 'notes' && (
-            <div className="flex-1 flex flex-col justify-center items-center gap-2 sm:gap-3 overflow-y-auto w-full">
-              
+            <div className="flex-1 min-h-0 flex flex-col justify-center items-center gap-2 overflow-hidden w-full bg-[#131314] rounded-2xl p-1.5 sm:p-2">
               {/* Screen Share Window (local OR remote participant via Cloudflare Realtime SFU) */}
               {(isScreenSharing || remoteScreenStream) && (
-                <div className="w-full flex-1 max-h-[50vh] sm:max-h-[70vh] bg-slate-900 rounded-2xl border border-indigo-500/40 overflow-hidden relative shadow-2xl flex items-center justify-center">
+                <div className="w-full flex-1 min-h-0 bg-slate-950 rounded-xl border border-indigo-500/40 overflow-hidden relative shadow-2xl flex items-center justify-center">
                   <video
                     ref={isScreenSharing ? screenVideoRef : remoteScreenVideoRef}
                     autoPlay
@@ -2177,140 +2264,23 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                 </div>
               )}
 
-              {/* Video Feeds Container */}
-              <div className={`w-full ${stageMode === 'grid' ? 'grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5 sm:gap-3 flex-1' : 'flex-1 flex flex-col justify-center items-center gap-2 w-full'}`}>
-                
-                {/* 1. Host / Teacher Stage Tile */}
-                {(() => {
-                  const hostParticipant = displayedParticipants.find(
-                    p => p.userRole === 'teacher' || p.userId === classroom?.staffId || p.userEmail?.toLowerCase() === classroom?.staffEmail?.toLowerCase()
-                  ) || {
-                    id: `host_${(classroom?.staffEmail || 'host').replace(/[^a-zA-Z0-9_-]/g, '_')}`,
-                    classroomId,
-                    userId: classroom?.staffId || 'host',
-                    userName: classroom?.staffName || 'Lead Instructor',
-                    userEmail: classroom?.staffEmail || '',
-                    userRole: 'teacher',
-                    joinedAt: new Date().toISOString(),
-                    lastSeenAt: new Date().toISOString(),
-                    durationSeconds: 0,
-                    status: 'online',
-                    isAudioMuted: Boolean(classroom?.isAudioMutedAll && !isTeacher),
-                    isVideoOn: true,
-                    isScreenSharing: false
-                  } as ClassroomParticipant;
-
-                  const isHostSpeaking = speakingUserId === hostParticipant.userId;
-
-                  return (
-                    <div className={`bg-slate-900 rounded-2xl border ${isHostSpeaking ? 'border-emerald-500 ring-2 ring-emerald-500/30' : 'border-slate-800'} overflow-hidden relative shadow-lg flex items-center justify-center ${stageMode === 'speaker' ? 'w-full max-w-4xl aspect-video max-h-[44vh] sm:max-h-[56vh]' : 'w-full aspect-video sm:h-56'}`}>
-                      {isTeacher ? (
-                        isVideoOn ? (
-                          <video
-                            ref={localVideoRef}
-                            autoPlay
-                            muted
-                            playsInline
-                            className="w-full h-full object-cover transform -scale-x-100"
-                          />
-                        ) : (
-                          <div className="flex flex-col items-center justify-center space-y-3">
-                            <div className="w-16 h-16 sm:w-20 sm:h-20 rounded-full bg-gradient-to-br from-indigo-600 to-purple-700 flex items-center justify-center text-white font-extrabold text-xl sm:text-2xl shadow-xl border-2 border-indigo-400">
-                              {classroom?.staffName?.charAt(0) || 'T'}
-                            </div>
-                            <div className="text-center">
-                              <p className="text-xs sm:text-sm font-bold text-slate-200">{classroom?.staffName}</p>
-                              <span className="text-[9px] sm:text-[10px] font-mono text-indigo-400 uppercase tracking-wider font-bold">Host / Lead Instructor</span>
-                            </div>
-                          </div>
-                        )
-                      ) : (
-                        <RemoteVideoTile
-                          stream={getPeerStream(hostParticipant)}
-                          participant={hostParticipant}
-                          isHostTile={true}
-                        />
-                      )}
-
-                      {/* Local Host Tile Badges */}
-                      {isTeacher && (
-                        <>
-                          <div className="absolute bottom-3 left-3 bg-slate-950/80 backdrop-blur-md px-2.5 py-1 rounded-lg text-xs font-bold flex items-center gap-1.5 border border-slate-800 z-10">
-                            <Shield className="w-3 h-3 text-amber-400" />
-                            <span>{classroom?.staffName} (Host)</span>
-                          </div>
-
-                          <div className="absolute top-3 right-3 flex items-center gap-1.5 z-10">
-                            <div className={`p-1.5 rounded-lg text-white ${isMuted ? 'bg-rose-600' : 'bg-slate-950/80 border border-slate-800'}`}>
-                              {isMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5 text-emerald-400" />}
-                            </div>
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  );
-                })()}
-
-                {/* 2. Other Participants Tiles */}
-                {displayedParticipants.filter(p => p.userRole !== 'teacher' && p.userId !== classroom?.staffId).map(p => {
-                  const isSelf = p.id === myParticipantId || p.userId === currentUser.uid;
-                  const isSpeaking = speakingUserId === p.id || (p.userId && speakingUserId === p.userId);
-
-                  return (
-                    <div key={p.id} className={`bg-slate-900 rounded-2xl border ${isSpeaking ? 'border-emerald-500 ring-2 ring-emerald-500/30' : 'border-slate-800'} overflow-hidden relative shadow-md flex items-center justify-center w-full aspect-video sm:h-56`}>
-                      {isSelf ? (
-                        isVideoOn && hasLocalVideo ? (
-                          <video
-                            ref={localVideoRef}
-                            autoPlay
-                            muted
-                            playsInline
-                            className="w-full h-full object-cover transform -scale-x-100"
-                          />
-                        ) : (
-                          <div className="flex flex-col items-center justify-center space-y-2">
-                            <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-full bg-slate-800 flex items-center justify-center text-slate-300 font-bold text-base sm:text-lg border border-slate-700">
-                              {p.userName.charAt(0).toUpperCase()}
-                            </div>
-                            <p className="text-xs font-bold text-slate-200">{p.userName}</p>
-                            <span className="text-[9px] text-slate-400 font-mono">{p.regNumber || p.schoolName || 'Student'}</span>
-                          </div>
-                        )
-                      ) : (
-                        <RemoteVideoTile
-                          stream={getPeerStream(p)}
-                          participant={p}
-                        />
-                      )}
-
-                      {/* Participant Overlay Badges for Local Participant */}
-                      {isSelf && (
-                        <>
-                          {p.isHandRaised && (
-                            <div className="absolute top-2 left-2 bg-amber-500 text-slate-950 text-[10px] font-extrabold px-2 py-0.5 rounded-full flex items-center gap-1 shadow-md animate-bounce z-10">
-                              <Hand className="w-3 h-3" />
-                              <span>Hand Raised</span>
-                            </div>
-                          )}
-
-                          <div className="absolute bottom-2 left-2 bg-slate-950/80 backdrop-blur-sm px-2 py-0.5 rounded text-[10px] font-semibold text-slate-300 border border-slate-800 z-10">
-                            {p.userName} (You)
-                          </div>
-
-                          <div className="absolute bottom-2 right-2 flex items-center gap-1 z-10">
-                            {isMuted && (
-                              <div className="p-1 bg-rose-600/90 rounded text-white">
-                                <MicOff className="w-3 h-3" />
-                              </div>
-                            )}
-                          </div>
-                        </>
-                      )}
-                    </div>
-                  );
-                })}
-
-              </div>
+              <ClassroomVideoGallery
+                participants={displayedParticipants}
+                myParticipantId={myParticipantId}
+                currentUserId={currentUser.uid}
+                hostStaffId={classroom?.staffId}
+                hostEmail={classroom?.staffEmail}
+                localVideoRef={localVideoRef}
+                isMuted={isMuted}
+                isVideoOn={isVideoOn}
+                hasLocalVideo={hasLocalVideo}
+                speakingId={speakingUserId}
+                getPeerStream={getPeerStream}
+                mode={stageMode === 'speaker' ? 'speaker' : 'grid'}
+                pinnedParticipantId={pinnedParticipantId}
+                onSelectPin={setPinnedParticipantId}
+                hasScreenShare={Boolean(isScreenSharing || remoteScreenStream)}
+              />
             </div>
           )}
 
@@ -2441,6 +2411,20 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               {/* Teacher Classroom Management Controls */}
               {isTeacher && (
                 <>
+                  <button
+                    type="button"
+                    onClick={toggleRecording}
+                    className={`px-2.5 py-2 font-bold text-[11px] sm:text-xs rounded-xl flex items-center gap-1 cursor-pointer transition shadow-xs whitespace-nowrap shrink-0 ${
+                      isRecording
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white animate-pulse'
+                        : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                    }`}
+                    title={isRecording ? 'Stop Recording & Download' : 'Record Classroom Session'}
+                  >
+                    <Radio className={`w-3.5 h-3.5 shrink-0 ${isRecording ? 'text-white' : 'text-rose-400'}`} />
+                    <span>{isRecording ? 'Stop Rec' : 'Record'}</span>
+                  </button>
+
                   {classroom?.status === 'live' ? (
                     <button
                       type="button"

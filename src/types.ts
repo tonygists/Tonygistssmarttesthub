@@ -1389,6 +1389,17 @@ export interface ClassroomParticipant {
   isAudioMuted: boolean;
   isVideoOn: boolean;
   isScreenSharing: boolean;
+
+  // Cloudflare Realtime SFU media descriptors
+  sfuSessionId?: string;
+  publishedTracks?: Array<{
+    mid?: string;
+    trackName: string;
+    kind: 'audio' | 'video';
+    source: 'camera' | 'microphone' | 'screen';
+    enabled?: boolean;
+    publishedAt?: string;
+  }>;
 }
 
 export interface ClassroomMessage {
