@@ -2042,7 +2042,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
         }`}>
           <div className="flex items-center gap-2 min-w-0">
             <AlertTriangle className="w-4 h-4 shrink-0" />
-            <span className="truncate">
+            <span className="break-words">
               {realtimeStatus === 'not_configured' || realtimeStatus === 'error'
                 ? realtimeStatusMessage || 'Cloudflare Realtime credentials are not yet configured on this server.'
                 : mediaNotice}
@@ -2065,7 +2065,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       <div className="flex-1 flex overflow-hidden relative">
         
         {/* LEFT / CENTER: PRIMARY STAGE */}
-        <div className="flex-1 flex flex-col bg-slate-950 p-3 overflow-hidden relative">
+        <div className="flex-1 min-w-0 flex flex-col bg-slate-950 p-2 sm:p-3 overflow-hidden relative">
           
           {/* A. STAGE: WHITEBOARD MODE */}
           {stageMode === 'whiteboard' && (
@@ -2315,45 +2315,45 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
           )}
 
           {/* 4. BOTTOM AV CONTROLS TOOLBAR */}
-          <div className="bg-slate-900/95 backdrop-blur-md border border-slate-800 rounded-2xl p-2 sm:px-4 sm:py-2.5 mt-2 z-10 shadow-2xl flex flex-col sm:flex-row items-center justify-between gap-2">
+          <div className="bg-slate-900/95 backdrop-blur-md border border-slate-800 rounded-2xl p-2 sm:px-3 sm:py-2 mt-2 z-10 shadow-2xl w-full min-w-0 flex flex-wrap items-center justify-center md:justify-between gap-2">
             
             {/* Left & Middle: Core AV & Classroom Controls */}
-            <div className="flex items-center justify-between sm:justify-start gap-1.5 sm:gap-2 w-full sm:w-auto overflow-x-auto pb-1 sm:pb-0 scrollbar-none">
+            <div className="flex flex-wrap items-center justify-center sm:justify-start gap-1.5 min-w-0 max-w-full">
               <button
                 type="button"
                 onClick={toggleMic}
-                className={`p-2.5 sm:p-3 rounded-xl transition cursor-pointer flex items-center gap-1.5 sm:gap-2 text-xs font-bold shrink-0 ${
+                className={`px-2.5 py-2 rounded-xl transition cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs font-bold whitespace-nowrap shrink-0 ${
                   isMuted ? 'bg-rose-600 hover:bg-rose-700 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
                 }`}
                 title={isMuted ? 'Unmute Microphone' : 'Mute Microphone'}
               >
-                {isMuted ? <MicOff className="w-4 h-4" /> : <Mic className="w-4 h-4 text-emerald-400" />}
-                <span className="text-[11px] sm:text-xs">{isMuted ? 'Unmute' : 'Mute'}</span>
+                {isMuted ? <MicOff className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" /> : <Mic className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-emerald-400 shrink-0" />}
+                <span>{isMuted ? 'Unmute' : 'Mute'}</span>
               </button>
 
               <button
                 type="button"
                 onClick={toggleVideo}
-                className={`p-2.5 sm:p-3 rounded-xl transition cursor-pointer flex items-center gap-1.5 sm:gap-2 text-xs font-bold shrink-0 ${
+                className={`px-2.5 py-2 rounded-xl transition cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs font-bold whitespace-nowrap shrink-0 ${
                   !isVideoOn ? 'bg-rose-600 hover:bg-rose-700 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
                 }`}
                 title={isVideoOn ? 'Turn Off Camera' : 'Turn On Camera'}
               >
-                {!isVideoOn ? <VideoOff className="w-4 h-4" /> : <Video className="w-4 h-4 text-indigo-400" />}
-                <span className="text-[11px] sm:text-xs">{isVideoOn ? 'Camera' : 'Off'}</span>
+                {!isVideoOn ? <VideoOff className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" /> : <Video className="w-3.5 h-3.5 sm:w-4 sm:h-4 text-indigo-400 shrink-0" />}
+                <span>{isVideoOn ? 'Camera' : 'Off'}</span>
               </button>
 
               {(isTeacher || !classroom?.isLocked) && (
                 <button
                   type="button"
                   onClick={toggleScreenShare}
-                  className={`p-2.5 sm:p-3 rounded-xl transition cursor-pointer flex items-center gap-1.5 sm:gap-2 text-xs font-bold shrink-0 ${
+                  className={`px-2.5 py-2 rounded-xl transition cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs font-bold whitespace-nowrap shrink-0 ${
                     isScreenSharing ? 'bg-indigo-600 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
                   }`}
                   title="Share Screen"
                 >
-                  <MonitorUp className="w-4 h-4" />
-                  <span className="hidden md:inline">{isScreenSharing ? 'Stop Share' : 'Share'}</span>
+                  <MonitorUp className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                  <span>{isScreenSharing ? 'Stop Share' : 'Share'}</span>
                 </button>
               )}
 
@@ -2365,12 +2365,12 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                     void refreshMediaDevices();
                     setShowDeviceMenu((prev) => !prev);
                   }}
-                  className={`p-2.5 sm:p-3 rounded-xl transition cursor-pointer flex items-center gap-1 text-xs font-bold ${
+                  className={`p-2 rounded-xl transition cursor-pointer flex items-center justify-center text-xs font-bold ${
                     showDeviceMenu ? 'bg-indigo-600 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
                   }`}
                   title="Camera & Microphone Settings"
                 >
-                  <Settings className="w-4 h-4" />
+                  <Settings className="w-4 h-4 shrink-0" />
                 </button>
 
                 {showDeviceMenu && (
@@ -2428,126 +2428,126 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                 <button
                   type="button"
                   onClick={toggleHandRaise}
-                  className={`p-2.5 sm:p-3 rounded-xl transition cursor-pointer flex items-center gap-1.5 sm:gap-2 text-xs font-bold shrink-0 ${
+                  className={`px-2.5 py-2 rounded-xl transition cursor-pointer flex items-center gap-1.5 text-[11px] sm:text-xs font-bold whitespace-nowrap shrink-0 ${
                     isHandRaised ? 'bg-amber-500 text-slate-950 animate-bounce' : 'bg-slate-800 hover:bg-slate-700 text-amber-300'
                   }`}
                   title="Raise / Lower Hand"
                 >
-                  <Hand className="w-4 h-4" />
-                  <span className="text-[11px] sm:text-xs">{isHandRaised ? 'Hand Down' : 'Raise Hand'}</span>
+                  <Hand className="w-3.5 h-3.5 sm:w-4 sm:h-4 shrink-0" />
+                  <span>{isHandRaised ? 'Hand Down' : 'Raise Hand'}</span>
                 </button>
               )}
 
               {/* Teacher Classroom Management Controls */}
               {isTeacher && (
-                <div className="flex items-center gap-1.5 shrink-0">
+                <>
                   {classroom?.status === 'live' ? (
                     <button
                       type="button"
                       onClick={() => handleUpdateClassStatus('paused')}
-                      className="px-2.5 sm:px-3 py-2 bg-amber-600 hover:bg-amber-500 text-white font-bold text-[11px] sm:text-xs rounded-xl flex items-center gap-1 cursor-pointer shadow-xs"
+                      className="px-2.5 py-2 bg-amber-600 hover:bg-amber-500 text-white font-bold text-[11px] sm:text-xs rounded-xl flex items-center gap-1 cursor-pointer shadow-xs whitespace-nowrap shrink-0"
                       title="Pause Classroom"
                     >
-                      <Pause className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Pause</span>
+                      <Pause className="w-3.5 h-3.5 shrink-0" />
+                      <span>Pause</span>
                     </button>
                   ) : (
                     <button
                       type="button"
                       onClick={() => handleUpdateClassStatus('live')}
-                      className="px-2.5 sm:px-3 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] sm:text-xs rounded-xl flex items-center gap-1 cursor-pointer shadow-xs"
+                      className="px-2.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] sm:text-xs rounded-xl flex items-center gap-1 cursor-pointer shadow-xs whitespace-nowrap shrink-0"
                       title="Start / Resume Class"
                     >
-                      <Play className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Start</span>
+                      <Play className="w-3.5 h-3.5 shrink-0" />
+                      <span>Start</span>
                     </button>
                   )}
 
                   <button
                     type="button"
                     onClick={handleEndClass}
-                    className="px-2.5 sm:px-3 py-2 bg-rose-700 hover:bg-rose-800 text-white font-bold text-[11px] sm:text-xs rounded-xl flex items-center gap-1 cursor-pointer transition shadow-xs"
+                    className="px-2.5 py-2 bg-rose-700 hover:bg-rose-800 text-white font-bold text-[11px] sm:text-xs rounded-xl flex items-center gap-1 cursor-pointer transition shadow-xs whitespace-nowrap shrink-0"
                     title="End Class Session"
                   >
-                    <PhoneOff className="w-3.5 h-3.5" />
+                    <PhoneOff className="w-3.5 h-3.5 shrink-0" />
                     <span>End</span>
                   </button>
 
                   <button
                     type="button"
                     onClick={handleExportAttendancePDF}
-                    className="px-2.5 sm:px-3 py-2 bg-indigo-950 border border-indigo-700 text-indigo-300 hover:bg-indigo-900 font-bold text-[11px] sm:text-xs rounded-xl flex items-center gap-1 cursor-pointer transition"
+                    className="px-2.5 py-2 bg-indigo-950 border border-indigo-700 text-indigo-300 hover:bg-indigo-900 font-bold text-[11px] sm:text-xs rounded-xl flex items-center gap-1 cursor-pointer transition whitespace-nowrap shrink-0"
                     title="Export Live Attendance"
                   >
-                    <Download className="w-3.5 h-3.5" />
-                    <span className="hidden sm:inline">Attendance</span>
+                    <Download className="w-3.5 h-3.5 shrink-0" />
+                    <span>Attendance</span>
                   </button>
-                </div>
+                </>
               )}
             </div>
 
             {/* Right: Side Panel Tabs Selectors */}
-            <div className="flex items-center justify-between sm:justify-end gap-1 w-full sm:w-auto overflow-x-auto pt-1 sm:pt-0 border-t border-slate-800/80 sm:border-0">
+            <div className="flex flex-wrap items-center justify-center sm:justify-end gap-1 min-w-0 max-w-full">
               <button
                 type="button"
                 onClick={() => setActiveTab(prev => prev === 'chat' ? null : 'chat')}
-                className={`p-2 sm:p-2.5 rounded-xl transition cursor-pointer relative flex items-center gap-1 text-xs font-semibold ${
+                className={`p-2 rounded-xl transition cursor-pointer relative flex items-center gap-1 text-xs font-semibold shrink-0 whitespace-nowrap ${
                   activeTab === 'chat' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-slate-800 hover:text-white'
                 }`}
                 title="Classroom Chat"
               >
-                <MessageSquare className="w-4 h-4" />
+                <MessageSquare className="w-4 h-4 shrink-0" />
                 <span className="text-[11px] sm:hidden">Chat</span>
                 {messages.length > 0 && (
-                  <span className="w-2 h-2 bg-indigo-400 rounded-full"></span>
+                  <span className="w-1.5 h-1.5 bg-indigo-300 rounded-full shrink-0"></span>
                 )}
               </button>
 
               <button
                 type="button"
                 onClick={() => setActiveTab(prev => prev === 'participants' ? null : 'participants')}
-                className={`p-2 sm:p-2.5 rounded-xl transition cursor-pointer relative flex items-center gap-1 text-xs font-semibold ${
+                className={`p-2 rounded-xl transition cursor-pointer relative flex items-center gap-1 text-xs font-semibold shrink-0 whitespace-nowrap ${
                   activeTab === 'participants' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-slate-800 hover:text-white'
                 }`}
                 title="Participants"
               >
-                <Users className="w-4 h-4" />
+                <Users className="w-4 h-4 shrink-0" />
                 <span className="text-[11px] font-mono font-bold">{displayedParticipants.length}</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setActiveTab(prev => prev === 'qa' ? null : 'qa')}
-                className={`p-2 sm:p-2.5 rounded-xl transition cursor-pointer flex items-center gap-1 text-xs font-semibold ${
+                className={`p-2 rounded-xl transition cursor-pointer flex items-center gap-1 text-xs font-semibold shrink-0 whitespace-nowrap ${
                   activeTab === 'qa' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-slate-800 hover:text-white'
                 }`}
                 title="Q&A Questions"
               >
-                <HelpCircle className="w-4 h-4" />
+                <HelpCircle className="w-4 h-4 shrink-0" />
                 <span className="text-[11px] sm:hidden">Q&A</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setActiveTab(prev => prev === 'polls' ? null : 'polls')}
-                className={`p-2 sm:p-2.5 rounded-xl transition cursor-pointer flex items-center gap-1 text-xs font-semibold ${
+                className={`p-2 rounded-xl transition cursor-pointer flex items-center gap-1 text-xs font-semibold shrink-0 whitespace-nowrap ${
                   activeTab === 'polls' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-slate-800 hover:text-white'
                 }`}
                 title="Live Polls"
               >
-                <BarChart2 className="w-4 h-4" />
+                <BarChart2 className="w-4 h-4 shrink-0" />
                 <span className="text-[11px] sm:hidden">Polls</span>
               </button>
 
               <button
                 type="button"
                 onClick={() => setActiveTab(prev => prev === 'materials' ? null : 'materials')}
-                className={`p-2 sm:p-2.5 rounded-xl transition cursor-pointer flex items-center gap-1 text-xs font-semibold ${
+                className={`p-2 rounded-xl transition cursor-pointer flex items-center gap-1 text-xs font-semibold shrink-0 whitespace-nowrap ${
                   activeTab === 'materials' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-slate-800 hover:text-white'
                 }`}
                 title="Materials & Files"
               >
-                <FileText className="w-4 h-4" />
+                <FileText className="w-4 h-4 shrink-0" />
                 <span className="text-[11px] sm:hidden">Files</span>
               </button>
 
@@ -2555,12 +2555,12 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                 <button
                   type="button"
                   onClick={() => setActiveTab(prev => prev === 'settings' ? null : 'settings')}
-                  className={`p-2 sm:p-2.5 rounded-xl transition cursor-pointer flex items-center gap-1 text-xs font-semibold ${
+                  className={`p-2 rounded-xl transition cursor-pointer flex items-center gap-1 text-xs font-semibold shrink-0 whitespace-nowrap ${
                     activeTab === 'settings' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-slate-800 hover:text-white'
                   }`}
                   title="Classroom Security & Rules"
                 >
-                  <Settings className="w-4 h-4" />
+                  <Settings className="w-4 h-4 shrink-0" />
                   <span className="text-[11px] sm:hidden">Rules</span>
                 </button>
               )}

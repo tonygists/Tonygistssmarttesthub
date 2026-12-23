@@ -2571,10 +2571,7 @@ function getParticipantCountMap(): Record<string, number> {
 }
 
 function getCfRealtimeConfig() {
-  return parseCloudflareRealtimeConfig({
-    CLOUDFLARE_REALTIME_APP_ID: process.env.CLOUDFLARE_REALTIME_APP_ID,
-    CLOUDFLARE_REALTIME_APP_SECRET: process.env.CLOUDFLARE_REALTIME_APP_SECRET
-  });
+  return parseCloudflareRealtimeConfig(process.env);
 }
 
 // 1. GET ALL Classrooms (normalized, filtered for non-deleted by default)

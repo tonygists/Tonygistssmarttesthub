@@ -575,12 +575,47 @@ export function deduplicateParticipants(
  * Reads Cloudflare Realtime SFU credentials strictly from server-side env vars.
  * Never returns the appSecret in public diagnostics.
  */
+function readEnvSecret(value: unknown): string {
+  const raw = String(value ?? '').trim();
+  if (
+    (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) ||
+    (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2)
+  ) {
+    return raw.slice(1, -1).trim();
+  }
+  return raw;
+}
+
 export function parseCloudflareRealtimeConfig(env: {
   CLOUDFLARE_REALTIME_APP_ID?: string;
   CLOUDFLARE_REALTIME_APP_SECRET?: string;
+  CLOUDFLARE_REALTIME_APP_TOKEN?: string;
+  CLOUDFLARE_REALTIME_SECRET?: string;
+  CF_REALTIME_APP_ID?: string;
+  CF_REALTIME_APP_SECRET?: string;
+  CF_REALTIME_APP_TOKEN?: string;
+  CLOUDFLARE_CALLS_APP_ID?: string;
+  CLOUDFLARE_CALLS_APP_SECRET?: string;
+  CLOUDFLARE_CALLS_APP_TOKEN?: string;
+  REALTIME_APP_ID?: string;
+  REALTIME_APP_SECRET?: string;
+  REALTIME_APP_TOKEN?: string;
 }): CloudflareRealtimeConfig {
-  const appId = String(env.CLOUDFLARE_REALTIME_APP_ID || '').trim();
-  const appSecret = String(env.CLOUDFLARE_REALTIME_APP_SECRET || '').trim();
+  const appId =
+    readEnvSecret(env.CLOUDFLARE_REALTIME_APP_ID) ||
+    readEnvSecret(env.CF_REALTIME_APP_ID) ||
+    readEnvSecret(env.CLOUDFLARE_CALLS_APP_ID) ||
+    readEnvSecret(env.REALTIME_APP_ID);
+  const appSecret =
+    readEnvSecret(env.CLOUDFLARE_REALTIME_APP_SECRET) ||
+    readEnvSecret(env.CLOUDFLARE_REALTIME_APP_TOKEN) ||
+    readEnvSecret(env.CLOUDFLARE_REALTIME_SECRET) ||
+    readEnvSecret(env.CF_REALTIME_APP_SECRET) ||
+    readEnvSecret(env.CF_REALTIME_APP_TOKEN) ||
+    readEnvSecret(env.CLOUDFLARE_CALLS_APP_SECRET) ||
+    readEnvSecret(env.CLOUDFLARE_CALLS_APP_TOKEN) ||
+    readEnvSecret(env.REALTIME_APP_SECRET) ||
+    readEnvSecret(env.REALTIME_APP_TOKEN);
 
   if (!appId && !appSecret) {
     return {

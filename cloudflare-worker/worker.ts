@@ -221,6 +221,17 @@ export interface Env {
   CLOUDFLARE_WORKER_URL?: string;
   CLOUDFLARE_REALTIME_APP_ID?: string;
   CLOUDFLARE_REALTIME_APP_SECRET?: string;
+  CLOUDFLARE_REALTIME_APP_TOKEN?: string;
+  CLOUDFLARE_REALTIME_SECRET?: string;
+  CF_REALTIME_APP_ID?: string;
+  CF_REALTIME_APP_SECRET?: string;
+  CF_REALTIME_APP_TOKEN?: string;
+  CLOUDFLARE_CALLS_APP_ID?: string;
+  CLOUDFLARE_CALLS_APP_SECRET?: string;
+  CLOUDFLARE_CALLS_APP_TOKEN?: string;
+  REALTIME_APP_ID?: string;
+  REALTIME_APP_SECRET?: string;
+  REALTIME_APP_TOKEN?: string;
   SMTP_HOST?: string;
   SMTP_PORT?: string;
   SMTP_USER?: string;
@@ -4753,10 +4764,7 @@ export default {
       // ROUTE: CLASSROOMS, LIVE PRESENCE & CLOUDFLARE REALTIME SFU
       // -------------------------------------------------------------
       if (url.pathname === '/api/classrooms' || url.pathname.startsWith('/api/classrooms/')) {
-        const cfRealtimeConfig = parseCloudflareRealtimeConfig({
-          CLOUDFLARE_REALTIME_APP_ID: env.CLOUDFLARE_REALTIME_APP_ID,
-          CLOUDFLARE_REALTIME_APP_SECRET: env.CLOUDFLARE_REALTIME_APP_SECRET
-        });
+        const cfRealtimeConfig = parseCloudflareRealtimeConfig(env);
 
         const loadAllNormalizedD1Classrooms = async (includeDeleted = false) => {
           const sql = includeDeleted
