@@ -3,13 +3,27 @@ import path from 'path';
 import crypto from 'crypto';
 import { jsPDF } from 'jspdf';
 import QRCode from 'qrcode';
-import { uploadToR2, downloadFromR2, isR2Configured } from './r2-service';
+import { uploadToR2, downloadFromR2, isR2Configured, getR2Config } from './r2-service';
 import {
   verifyRequestAuth,
   canAccessReceipt,
   canAccessAdminFees,
   issuePinSessionToken
 } from './server-auth';
+import {
+  APP_IDENTIFIER,
+  GENERAL_HUB_DISPLAY_NAME,
+  GENERIC_SCHOOL_IDS,
+  validateAndNormalizeFeeStructure,
+  inspectPaystackKeys,
+  resolveDynamicAppDomain,
+  parseForwardWebhookUrls,
+  verifyPaystackLiveConnection,
+  generateFeeReceiptPdfBytes,
+  isValidPdfBytes,
+  buildQrSvgDataUrl,
+  timingSafeEqualHex
+} from '../utils/schoolFeesReceiptHelpers';
 
 // Database persistence paths
 const DB_PATH = path.join(process.cwd(), 'server_database.json');
@@ -93,19 +107,7 @@ export interface OfficialReceiptData {
   r2ObjectKey?: string;
 }
 
-const GENERIC_SCHOOL_IDS = new Set([
-  '',
-  'default_school',
-  'tonygists_hub_main',
-  'org_default',
-  'general',
-  'none',
-  'null',
-  'undefined'
-]);
-
-const GENERAL_HUB_DISPLAY_NAME = 'TONYGISTS SMART TEST HUB';
-const RECEIPT_TEMPLATE_VERSION = 'bursary-v6';
+const RECEIPT_TEMPLATE_VERSION = 'bursary-v7';
 
 function isTonygistsSchoolName(name?: string): boolean {
   const clean = String(name || '').toLowerCase().trim();
@@ -1336,10 +1338,12 @@ async function getOrArchiveReceiptPdfBuffer(
   buffer: Buffer;
   objectKey?: string;
   storageProvider: 'cloudflare-r2' | 'on-demand';
+  storageError?: string;
 }> {
   const fingerprint = computeReceiptFingerprint(receiptData);
+  const r2Ready = isR2Configured();
 
-  if (tx.r2ObjectKey && tx.receiptFingerprint === fingerprint && isR2Configured()) {
+  if (tx.r2ObjectKey && tx.receiptFingerprint === fingerprint && r2Ready) {
     try {
       const downloaded = await downloadFromR2(tx.r2ObjectKey);
       let buf = downloaded.buffer;
@@ -1358,9 +1362,18 @@ async function getOrArchiveReceiptPdfBuffer(
     }
   }
 
-  const pdfBuffer = await generateFeeReceiptPdfBuffer(receiptData);
-  if (!isValidPdfBuffer(pdfBuffer)) {
+  const pdfBytes = generateFeeReceiptPdfBytes(receiptData as any);
+  const pdfBuffer = Buffer.from(pdfBytes);
+  if (!isValidPdfBytes(pdfBytes) || !isValidPdfBuffer(pdfBuffer)) {
     throw new Error('Generated PDF receipt buffer failed validation.');
+  }
+
+  if (!r2Ready) {
+    // R2 credentials are not set in this local Node environment; return valid PDF honestly marked on-demand.
+    return {
+      buffer: pdfBuffer,
+      storageProvider: 'on-demand'
+    };
   }
 
   const previousObjectKey = String(tx.r2ObjectKey || '').trim();
@@ -1442,12 +1455,27 @@ export function registerSchoolFeesRoutes(
   setTimeout(() => {
     upgradeExistingFeeReceiptsOnBoot();
   }, 500);
+  let liveCheckCache: { at: number; secretHash: string; result: { reachable: boolean; verified: boolean; statusCode?: number; error?: string } } | null = null;
+
+  async function getCachedPaystackVerification(secretKey: string) {
+    const secretHash = crypto.createHash('sha256').update(secretKey).digest('hex').slice(0, 12);
+    if (liveCheckCache && liveCheckCache.secretHash === secretHash && Date.now() - liveCheckCache.at < 5 * 60 * 1000) {
+      return liveCheckCache.result;
+    }
+    const result = await verifyPaystackLiveConnection(secretKey);
+    liveCheckCache = { at: Date.now(), secretHash, result };
+    return result;
+  }
+
   // 0. GET /api/school-fees/config (Public non-secret payment gateway configuration)
   app.get('/api/school-fees/config', (req: any, res: any) => {
+    const keyInfo = inspectPaystackKeys(process.env.PAYSTACK_PUBLIC_KEY, process.env.PAYSTACK_SECRET_KEY);
     return res.json({
       success: true,
-      paystackPublicKey: process.env.PAYSTACK_PUBLIC_KEY || '',
-      isPaystackConfigured: Boolean(process.env.PAYSTACK_SECRET_KEY)
+      paystackPublicKey: keyInfo.hasPublicKey ? String(process.env.PAYSTACK_PUBLIC_KEY || '').trim() : '',
+      isPaystackConfigured: keyInfo.isPaystackConfigured,
+      keyMode: keyInfo.keyMode,
+      isLiveKeysPresent: keyInfo.isLiveKeysPresent
     });
   });
 
@@ -1514,10 +1542,26 @@ export function registerSchoolFeesRoutes(
     const dbDocs = loadServerDb();
     const structures: any[] = [];
     for (const [k, v] of dbDocs.entries()) {
-      if (k.startsWith('feeStructures/') || k.startsWith('school_fees_structures/')) {
-        structures.push(v);
+      if ((k.startsWith('feeStructures/') || k.startsWith('school_fees_structures/')) && v) {
+        const categories = Array.isArray(v.categories)
+          ? v.categories
+          : Array.isArray(v.items)
+          ? v.items
+          : [];
+        const totalAmount =
+          typeof v.totalAmount === 'number' && v.totalAmount > 0
+            ? v.totalAmount
+            : categories.reduce((sum: number, c: any) => sum + (Number(c?.amount) || 0), 0);
+        structures.push({
+          ...v,
+          categories,
+          items: categories,
+          totalAmount,
+          active: v.active !== false
+        });
       }
     }
+    structures.sort((a, b) => new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime());
     return res.json({ success: true, structures });
   });
 
@@ -1535,8 +1579,10 @@ export function registerSchoolFeesRoutes(
       const schools: Array<{ id: string; name: string }> = [];
       for (const [k, v] of dbDocs.entries()) {
         if (k.startsWith('schools/') && v?.name) {
+          const sId = String(v.id || k.slice('schools/'.length));
+          if (!authCtx.isSuperAdmin && authCtx.schoolId && sId !== authCtx.schoolId) continue;
           schools.push({
-            id: String(v.id || k.slice('schools/'.length)),
+            id: sId,
             name: String(v.name)
           });
         }
@@ -1547,8 +1593,61 @@ export function registerSchoolFeesRoutes(
     }
   });
 
+  const listSchoolsAndStructuresForValidation = (dbDocs: Map<string, any>) => {
+    const schools: Array<{ id: string; name?: string; code?: string }> = [];
+    const existingStructures: any[] = [];
+    for (const [k, v] of dbDocs.entries()) {
+      if (k.startsWith('schools/') && v) {
+        schools.push({ id: String(v.id || k.slice('schools/'.length)), name: v.name, code: v.code });
+      }
+      if ((k.startsWith('feeStructures/') || k.startsWith('school_fees_structures/')) && v) {
+        existingStructures.push(v);
+      }
+    }
+    return { schools, existingStructures };
+  };
+
   // 2. POST /api/school-fees/structures (Admin create/update fee structure)
   app.post('/api/school-fees/structures', async (req: any, res: any) => {
+    try {
+      const dbDocs = loadServerDb();
+      const authCtx = await verifyRequestAuth(req, dbDocs);
+      if (!authCtx) {
+        return res.status(401).json({ success: false, error: 'Authentication required. Please sign in as an administrator.' });
+      }
+      if (!canAccessAdminFees(authCtx)) {
+        return res.status(403).json({ success: false, error: 'Administrator permission required to configure school fees.' });
+      }
+
+      const { schools, existingStructures } = listSchoolsAndStructuresForValidation(dbDocs);
+      const validation = validateAndNormalizeFeeStructure({
+        body: req.body,
+        schools,
+        existingStructures,
+        actorEmail: authCtx.email,
+        actorSchoolId: authCtx.schoolId,
+        isSuperAdmin: authCtx.isSuperAdmin
+      });
+      if (!validation.ok) {
+        const failure = validation as { ok: false; status: number; error: string };
+        return res.status(failure.status).json({ success: false, error: failure.error });
+      }
+
+      dbDocs.set(`feeStructures/${validation.structure.id}`, validation.structure);
+      saveServerDb(dbDocs);
+
+      return res.status(validation.isUpdate ? 200 : 201).json({
+        success: true,
+        structure: validation.structure,
+        message: validation.isUpdate ? 'Fee structure updated successfully.' : 'Fee structure saved successfully.'
+      });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Unable to save fee structure.' });
+    }
+  });
+
+  // 2b. PUT/PATCH /api/school-fees/structures/:id (Edit or activate/deactivate existing structure)
+  const updateFeeStructureHandler = async (req: any, res: any) => {
     try {
       const dbDocs = loadServerDb();
       const authCtx = await verifyRequestAuth(req, dbDocs);
@@ -1559,26 +1658,94 @@ export function registerSchoolFeesRoutes(
         return res.status(403).json({ success: false, error: 'Administrator permission required.' });
       }
 
-      const d = req.body || {};
-      const id = d.id || 'fee_struct_' + Date.now();
-      const struct = {
-        id,
-        schoolId: d.schoolId || 'default_school',
-        academicSession: d.academicSession || '2025/2026',
-        term: d.term || 'First Term',
-        classLevel: d.classLevel || 'All Classes',
-        categories: Array.isArray(d.categories) ? d.categories : [],
-        allowInstallments: d.allowInstallments !== false,
-        dueDate: d.dueDate || new Date(Date.now() + 30 * 86400000).toISOString(),
-        createdAt: d.createdAt || new Date().toISOString()
-      };
+      const id = decodeURIComponent(req.params.id || '').trim();
+      const existingKey = dbDocs.has(`feeStructures/${id}`)
+        ? `feeStructures/${id}`
+        : dbDocs.has(`school_fees_structures/${id}`)
+        ? `school_fees_structures/${id}`
+        : '';
+      if (!existingKey) {
+        return res.status(404).json({ success: false, error: 'Fee structure not found.' });
+      }
+      const existing = dbDocs.get(existingKey);
+      if (!authCtx.isSuperAdmin && authCtx.schoolId && existing.schoolId && existing.schoolId !== authCtx.schoolId) {
+        return res.status(403).json({ success: false, error: 'Forbidden: You may only manage fee structures for your assigned school.' });
+      }
 
-      dbDocs.set(`feeStructures/${id}`, struct);
+      // Allow quick active/inactive toggle with PATCH
+      if (req.method === 'PATCH' && req.body && typeof req.body.active === 'boolean' && !req.body.categories && !req.body.items) {
+        const toggled = {
+          ...existing,
+          active: req.body.active,
+          updatedAt: new Date().toISOString(),
+          updatedBy: authCtx.email
+        };
+        dbDocs.set(existingKey, toggled);
+        saveServerDb(dbDocs);
+        return res.json({ success: true, structure: toggled });
+      }
+
+      const { schools, existingStructures } = listSchoolsAndStructuresForValidation(dbDocs);
+      const validation = validateAndNormalizeFeeStructure({
+        body: { ...existing, ...(req.body || {}) },
+        schools,
+        existingStructures,
+        existingId: id,
+        actorEmail: authCtx.email,
+        actorSchoolId: authCtx.schoolId,
+        isSuperAdmin: authCtx.isSuperAdmin
+      });
+      if (!validation.ok) {
+        const failure = validation as { ok: false; status: number; error: string };
+        return res.status(failure.status).json({ success: false, error: failure.error });
+      }
+
+      dbDocs.set(existingKey, validation.structure);
       saveServerDb(dbDocs);
-
-      return res.json({ success: true, structure: struct });
+      return res.json({ success: true, structure: validation.structure, message: 'Fee structure updated successfully.' });
     } catch (err: any) {
-      return res.status(500).json({ success: false, error: err.message });
+      return res.status(500).json({ success: false, error: err?.message || 'Unable to update fee structure.' });
+    }
+  };
+  app.put('/api/school-fees/structures/:id', updateFeeStructureHandler);
+  app.patch('/api/school-fees/structures/:id', updateFeeStructureHandler);
+
+  // 2c. DELETE /api/school-fees/structures/:id (Deactivate by default, or hard delete with ?hard=true)
+  app.delete('/api/school-fees/structures/:id', async (req: any, res: any) => {
+    try {
+      const dbDocs = loadServerDb();
+      const authCtx = await verifyRequestAuth(req, dbDocs);
+      if (!authCtx) {
+        return res.status(401).json({ success: false, error: 'Authentication required.' });
+      }
+      if (!canAccessAdminFees(authCtx)) {
+        return res.status(403).json({ success: false, error: 'Administrator permission required.' });
+      }
+      const id = decodeURIComponent(req.params.id || '').trim();
+      const existingKey = dbDocs.has(`feeStructures/${id}`)
+        ? `feeStructures/${id}`
+        : dbDocs.has(`school_fees_structures/${id}`)
+        ? `school_fees_structures/${id}`
+        : '';
+      if (!existingKey) {
+        return res.status(404).json({ success: false, error: 'Fee structure not found.' });
+      }
+      const existing = dbDocs.get(existingKey);
+      if (!authCtx.isSuperAdmin && authCtx.schoolId && existing.schoolId && existing.schoolId !== authCtx.schoolId) {
+        return res.status(403).json({ success: false, error: 'Forbidden: You may only manage fee structures for your assigned school.' });
+      }
+
+      if (req.query.hard === 'true') {
+        dbDocs.delete(existingKey);
+        saveServerDb(dbDocs);
+        return res.json({ success: true, deleted: true });
+      }
+      const updated = { ...existing, active: false, updatedAt: new Date().toISOString(), updatedBy: authCtx.email };
+      dbDocs.set(existingKey, updated);
+      saveServerDb(dbDocs);
+      return res.json({ success: true, structure: updated, deactivated: true });
+    } catch (err: any) {
+      return res.status(500).json({ success: false, error: err?.message || 'Unable to deactivate fee structure.' });
     }
   });
 
@@ -1774,18 +1941,13 @@ export function registerSchoolFeesRoutes(
     }
   });
 
-  // Helper: Resolve canonical domain for this application (respecting YOUR_APP_DOMAIN)
+  // Helper: Resolve canonical domain dynamically (respecting YOUR_APP_DOMAIN without stale preview placeholder)
   function getAppDomain(req?: any): string {
-    const envDomain = process.env.YOUR_APP_DOMAIN || process.env.APP_URL;
-    if (envDomain && envDomain.trim()) {
-      return envDomain.trim().replace(/\/+$/, '');
-    }
-    if (req) {
-      const proto = req.headers['x-forwarded-proto'] || (req.secure ? 'https' : 'http');
-      const host = req.headers['x-forwarded-host'] || req.get('host') || 'ais-pre-2cab5ij6ecjwlwzlnruhtm-904023858789.europe-west2.run.app';
-      return `${proto}://${host}`.replace(/\/+$/, '');
-    }
-    return 'https://ais-pre-2cab5ij6ecjwlwzlnruhtm-904023858789.europe-west2.run.app';
+    return resolveDynamicAppDomain({
+      envDomain: process.env.YOUR_APP_DOMAIN || process.env.APP_URL,
+      forwardedProto: req?.headers?.['x-forwarded-proto'] || (req?.secure ? 'https' : 'http'),
+      forwardedHost: req?.headers?.['x-forwarded-host'] || req?.get?.('host')
+    });
   }
 
   // 4. POST /api/school-fees/initialize-paystack (Initialize Paystack payment)
@@ -1885,71 +2047,71 @@ export function registerSchoolFeesRoutes(
       dbDocs.set(`feeTransactions/${reference}`, transactionRecord);
       saveServerDb(dbDocs);
 
-      const paystackSecretKey = process.env.PAYSTACK_SECRET_KEY || '';
+      const keyInfo = inspectPaystackKeys(process.env.PAYSTACK_PUBLIC_KEY, process.env.PAYSTACK_SECRET_KEY);
+      const paystackSecretKey = String(process.env.PAYSTACK_SECRET_KEY || '').trim();
 
-      if (paystackSecretKey) {
-        const paystackRes = await fetch('https://api.paystack.co/transaction/initialize', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${paystackSecretKey}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            email: cleanEmail,
-            amount: amountKobo,
-            reference,
-            callback_url: callbackUrl,
-            metadata: {
-              application_identifier: appIdentifier,
-              app_id: appIdentifier,
-              app_name: 'Tony Gists Smart Test Hub',
-              school_identifier: schoolIdentifier,
-              student_identifier: studentIdentifier,
-              student_email: cleanEmail,
-              student_name: transactionRecord.studentName,
-              payment_purpose: purpose,
-              expected_amount: expectedAmount,
-              academic_session: transactionRecord.academicSession,
-              term: transactionRecord.term,
-              class_level: transactionRecord.classLevel,
-              callback_url: callbackUrl,
-              custom_fields: [
-                { display_name: 'Application', variable_name: 'application_identifier', value: appIdentifier },
-                { display_name: 'School ID', variable_name: 'school_identifier', value: schoolIdentifier },
-                { display_name: 'Student ID', variable_name: 'student_identifier', value: studentIdentifier },
-                { display_name: 'Payment Purpose', variable_name: 'payment_purpose', value: purpose },
-                { display_name: 'Expected Amount', variable_name: 'expected_amount', value: `NGN ${expectedAmount.toLocaleString()}` }
-              ]
-            }
-          })
+      if (!keyInfo.isPaystackConfigured || !paystackSecretKey) {
+        dbDocs.delete(`feeTransactions/${reference}`);
+        saveServerDb(dbDocs);
+        return res.status(503).json({
+          success: false,
+          code: 'PAYSTACK_NOT_CONFIGURED',
+          keyMode: keyInfo.keyMode,
+          error: keyInfo.diagnosticMessage
         });
-
-        const paystackData = await paystackRes.json();
-        if (paystackData.status && paystackData.data) {
-          return res.json({
-            success: true,
-            authorizationUrl: paystackData.data.authorization_url,
-            reference,
-            accessCode: paystackData.data.access_code,
-            callbackUrl,
-            mode: 'live'
-          });
-        } else {
-          console.warn('[PAYSTACK INITIALIZE WARNING]', paystackData.message);
-          return res.status(400).json({
-            success: false,
-            error: paystackData.message || 'Unable to initialize Paystack transaction'
-          });
-        }
       }
 
-      return res.json({
-        success: true,
-        authorizationUrl: callbackUrl,
-        reference,
-        callbackUrl,
-        mode: 'test-sandbox',
-        message: 'Paystack sandbox test mode. Click continue to simulate payment completion.'
+      const paystackRes = await fetch('https://api.paystack.co/transaction/initialize', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${paystackSecretKey}`,
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({
+          email: cleanEmail,
+          amount: amountKobo,
+          reference,
+          callback_url: callbackUrl,
+          metadata: {
+            application_identifier: appIdentifier,
+            app_id: appIdentifier,
+            app_name: 'Tonygists Smart Test Hub',
+            school_identifier: schoolIdentifier,
+            student_identifier: studentIdentifier,
+            student_email: cleanEmail,
+            student_name: transactionRecord.studentName,
+            payment_purpose: purpose,
+            expected_amount: expectedAmount,
+            academic_session: transactionRecord.academicSession,
+            term: transactionRecord.term,
+            class_level: transactionRecord.classLevel,
+            callback_url: callbackUrl,
+            custom_fields: [
+              { display_name: 'Application', variable_name: 'application_identifier', value: appIdentifier },
+              { display_name: 'School ID', variable_name: 'school_identifier', value: schoolIdentifier },
+              { display_name: 'Student ID', variable_name: 'student_identifier', value: studentIdentifier },
+              { display_name: 'Payment Purpose', variable_name: 'payment_purpose', value: purpose },
+              { display_name: 'Expected Amount', variable_name: 'expected_amount', value: `NGN ${expectedAmount.toLocaleString()}` }
+            ]
+          }
+        })
+      });
+
+      const paystackData = await paystackRes.json().catch(() => ({}));
+      if (paystackRes.ok && paystackData?.status && paystackData?.data?.authorization_url) {
+        return res.json({
+          success: true,
+          authorizationUrl: paystackData.data.authorization_url,
+          reference,
+          accessCode: paystackData.data.access_code,
+          callbackUrl,
+          mode: keyInfo.keyMode
+        });
+      }
+      console.warn('[PAYSTACK INITIALIZE WARNING]', paystackData?.message);
+      return res.status(400).json({
+        success: false,
+        error: paystackData?.message || 'Unable to initialize Paystack transaction.'
       });
     } catch (err: any) {
       console.error('[PAYSTACK INITIALIZE ERROR]', err);
@@ -1985,59 +2147,70 @@ export function registerSchoolFeesRoutes(
       };
     }
 
-    const paystackSecretKey = process.env.PAYSTACK_SECRET_KEY || '';
+    const paystackSecretKey = String(process.env.PAYSTACK_SECRET_KEY || '').trim();
     let paystackVerified = false;
 
-    if (paystackSecretKey) {
-      try {
-        const verifyRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${paystackSecretKey}`,
-            'Content-Type': 'application/json'
-          }
-        });
-        const verifyData = await verifyRes.json();
-        if (verifyData && verifyData.status && verifyData.data) {
-          const vData = verifyData.data;
-          if (vData.status === 'success') {
-            const verifiedKobo = Number(vData.amount || 0);
-            const expectedKobo = Math.round(Number(tx.expectedAmount || tx.amountPaid || 0) * 100);
+    if (tx.status === 'successful' && tx.paystackVerified === true && tx.receiptNumber) {
+      return { success: true, tx, duplicate: true };
+    }
 
-            if (expectedKobo > 0 && verifiedKobo < expectedKobo) {
-              console.warn(`[PAYSTACK VERIFICATION WARNING] Received ${verifiedKobo} kobo < expected ${expectedKobo} kobo`);
-              return { success: false, tx, message: 'Transaction underpaid according to Paystack records.' };
-            }
+    if (!paystackSecretKey) {
+      return {
+        success: false,
+        tx,
+        message: 'PAYSTACK_SECRET_KEY is not configured. Payment cannot be verified.'
+      };
+    }
 
-            paystackVerified = true;
-            tx.amountPaid = verifiedKobo / 100;
-            if (vData.customer?.email) {
-              tx.studentEmail = vData.customer.email.toLowerCase().trim();
-            }
-            if (vData.metadata) {
-              if (vData.metadata.student_name) tx.studentName = vData.metadata.student_name;
-              if (vData.metadata.class_level) tx.classLevel = vData.metadata.class_level;
-              if (vData.metadata.academic_session) tx.academicSession = vData.metadata.academic_session;
-              if (vData.metadata.term) tx.term = vData.metadata.term;
-              if (vData.metadata.school_identifier) tx.schoolIdentifier = vData.metadata.school_identifier;
-              if (vData.metadata.payment_purpose) tx.paymentPurpose = vData.metadata.payment_purpose;
-              if (vData.metadata.student_identifier) tx.studentIdentifier = vData.metadata.student_identifier;
-            }
-            tx.paystackTransactionId = vData.id;
-            tx.gatewayResponse = vData.gateway_response || 'Successful';
-            tx.channel = vData.channel || 'card';
-            tx.paidAt = vData.paid_at || new Date().toISOString();
-          } else {
-            console.warn(`[PAYSTACK VERIFICATION STATUS] Paystack reported status: ${vData.status}`);
-          }
-        } else {
-          console.warn('[PAYSTACK VERIFICATION FAILED]', verifyData?.message);
+    try {
+      const verifyRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(reference)}`, {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${paystackSecretKey}`,
+          'Content-Type': 'application/json'
         }
-      } catch (err: any) {
-        console.error('[PAYSTACK API VERIFY EXCEPTION]', err);
+      });
+      const verifyData = await verifyRes.json().catch(() => ({}));
+      if (verifyRes.ok && verifyData && verifyData.status && verifyData.data) {
+        const vData = verifyData.data;
+        if (vData.status === 'success') {
+          const verifiedKobo = Number(vData.amount || 0);
+          const expectedKobo = Math.round(Number(tx.expectedAmount || tx.amountPaid || 0) * 100);
+
+          if (expectedKobo > 0 && verifiedKobo < expectedKobo) {
+            console.warn(`[PAYSTACK VERIFICATION WARNING] Received ${verifiedKobo} kobo < expected ${expectedKobo} kobo`);
+            return { success: false, tx, message: 'Transaction underpaid according to Paystack records.' };
+          }
+
+          paystackVerified = true;
+          tx.amountPaid = verifiedKobo / 100;
+          if (vData.customer?.email) {
+            tx.studentEmail = vData.customer.email.toLowerCase().trim();
+          }
+          if (vData.metadata) {
+            if (vData.metadata.student_name) tx.studentName = vData.metadata.student_name;
+            if (vData.metadata.class_level) tx.classLevel = vData.metadata.class_level;
+            if (vData.metadata.academic_session) tx.academicSession = vData.metadata.academic_session;
+            if (vData.metadata.term) tx.term = vData.metadata.term;
+            if (vData.metadata.school_identifier) tx.schoolIdentifier = vData.metadata.school_identifier;
+            if (vData.metadata.payment_purpose) tx.paymentPurpose = vData.metadata.payment_purpose;
+            if (vData.metadata.student_identifier) tx.studentIdentifier = vData.metadata.student_identifier;
+          }
+          tx.paystackTransactionId = vData.id;
+          tx.gatewayResponse = vData.gateway_response || 'Successful';
+          tx.channel = vData.channel || 'card';
+          tx.paidAt = vData.paid_at || new Date().toISOString();
+        } else {
+          console.warn(`[PAYSTACK VERIFICATION STATUS] Paystack reported status: ${vData.status}`);
+          return { success: false, tx, message: `Paystack reported payment status: ${vData.status}.` };
+        }
+      } else {
+        console.warn('[PAYSTACK VERIFICATION FAILED]', verifyData?.message);
+        return { success: false, tx, message: verifyData?.message || 'Unable to verify payment with Paystack.' };
       }
-    } else {
-      paystackVerified = true;
+    } catch (err: any) {
+      console.error('[PAYSTACK API VERIFY EXCEPTION]', err);
+      return { success: false, tx, message: err?.message || 'Paystack verification request failed.' };
     }
 
     if (paystackVerified || tx.status === 'successful' || tx.status === 'paid') {
@@ -2208,16 +2381,20 @@ export function registerSchoolFeesRoutes(
   // 6. Shared Webhook Architecture for Multi-Application Merchant Accounts
   const webhookHandler = async (req: any, res: any) => {
     try {
-      const secret = process.env.PAYSTACK_SECRET_KEY || '';
-      const signature = req.headers['x-paystack-signature'];
+      const secret = String(process.env.PAYSTACK_SECRET_KEY || '').trim();
+      const signature = String(req.headers['x-paystack-signature'] || '').trim();
 
-      if (secret && signature) {
-        const payloadBuf = req.rawBody || Buffer.from(JSON.stringify(req.body));
-        const hash = crypto.createHmac('sha512', secret).update(payloadBuf).digest('hex');
-        if (hash !== signature) {
-          console.warn('[PAYSTACK SHARED WEBHOOK] Signature mismatch warning');
-          return res.status(400).json({ status: false, message: 'Invalid Paystack webhook signature' });
-        }
+      if (!secret) {
+        return res.status(503).json({ status: false, message: 'PAYSTACK_SECRET_KEY is not configured.' });
+      }
+      if (!signature) {
+        return res.status(401).json({ status: false, message: 'Missing Paystack webhook signature.' });
+      }
+      const payloadBuf = req.rawBody || Buffer.from(JSON.stringify(req.body || {}));
+      const hash = crypto.createHmac('sha512', secret).update(payloadBuf).digest('hex');
+      if (!timingSafeEqualHex(hash, signature)) {
+        console.warn('[PAYSTACK SHARED WEBHOOK] Signature mismatch rejected');
+        return res.status(401).json({ status: false, message: 'Invalid Paystack webhook signature.' });
       }
 
       const event = req.body;
@@ -2232,8 +2409,8 @@ export function registerSchoolFeesRoutes(
           reference.startsWith('TSTH-') ||
           reference.startsWith('TGH-') ||
           reference.startsWith('TG-') ||
-          meta.app_id === 'tonygists-smart-test-hub' ||
-          meta.application_identifier === 'tonygists-smart-test-hub' ||
+          meta.app_id === APP_IDENTIFIER ||
+          meta.application_identifier === APP_IDENTIFIER ||
           (reference && loadServerDb().has(`feeTransactions/${reference}`));
 
         if (belongsToThisApp && reference) {
@@ -2244,10 +2421,9 @@ export function registerSchoolFeesRoutes(
           console.log(`[PAYSTACK SHARED WEBHOOK] Event reference ${reference} is for another application`);
         }
 
-        const forwardTargets = (process.env.PAYSTACK_SHARED_WEBHOOK_FORWARD_URLS || process.env.OTHER_APP_WEBHOOKS || '')
-          .split(',')
-          .map(u => u.trim())
-          .filter(Boolean);
+        const forwardTargets = parseForwardWebhookUrls(
+          process.env.PAYSTACK_SHARED_WEBHOOK_FORWARD_URLS || process.env.OTHER_APP_WEBHOOKS
+        );
 
         if (forwardTargets.length > 0) {
           for (const targetUrl of forwardTargets) {
@@ -2255,10 +2431,10 @@ export function registerSchoolFeesRoutes(
               method: 'POST',
               headers: {
                 'Content-Type': 'application/json',
-                'x-paystack-signature': (signature || '').toString()
+                'x-paystack-signature': signature
               },
               body: req.rawBody || JSON.stringify(req.body)
-            }).catch(fErr => {
+            }).catch((fErr) => {
               console.error(`[PAYSTACK DISPATCH ERROR to ${targetUrl}]:`, fErr.message);
             });
           }
@@ -2268,12 +2444,12 @@ export function registerSchoolFeesRoutes(
       return res.status(200).json({
         status: true,
         received: true,
-        service: 'tonygists-smart-test-hub',
+        service: APP_IDENTIFIER,
         handledByThisApp
       });
     } catch (err: any) {
       console.error('[PAYSTACK WEBHOOK ERROR]', err);
-      return res.status(200).json({ status: false, error: err.message });
+      return res.status(500).json({ status: false, error: err.message });
     }
   };
 
@@ -2281,18 +2457,48 @@ export function registerSchoolFeesRoutes(
   app.post('/api/school-fees/paystack-webhook', webhookHandler);
   app.post('/api/paystack/shared-webhook', webhookHandler);
 
-  const webhookDiagnostics = (req: any, res: any) => {
+  const webhookDiagnostics = async (req: any, res: any) => {
     const appDomain = getAppDomain(req);
-    const forwardTargets = (process.env.PAYSTACK_SHARED_WEBHOOK_FORWARD_URLS || process.env.OTHER_APP_WEBHOOKS || '')
-      .split(',')
-      .map(u => u.trim())
-      .filter(Boolean);
+    const forwardTargets = parseForwardWebhookUrls(
+      process.env.PAYSTACK_SHARED_WEBHOOK_FORWARD_URLS || process.env.OTHER_APP_WEBHOOKS
+    );
+    const keyInfo = inspectPaystackKeys(process.env.PAYSTACK_PUBLIC_KEY, process.env.PAYSTACK_SECRET_KEY);
+    const r2Cfg = getR2Config();
+    const r2Ready = isR2Configured();
+
+    let apiCheck: { reachable: boolean; verified: boolean; statusCode?: number; error?: string } = {
+      reachable: false,
+      verified: false,
+      error: keyInfo.diagnosticMessage
+    };
+    if (keyInfo.isPaystackConfigured && process.env.PAYSTACK_SECRET_KEY) {
+      apiCheck = await getCachedPaystackVerification(String(process.env.PAYSTACK_SECRET_KEY).trim());
+    }
+
+    const isLiveActive = keyInfo.isLiveKeysPresent && apiCheck.verified;
+    const paystackStatusLabel = isLiveActive
+      ? 'PAYSTACK LIVE MODE – ACTIVE & CONNECTED'
+      : keyInfo.keyMode === 'live' && !apiCheck.verified
+      ? 'Live Keys Present – Verification Failed'
+      : keyInfo.keyMode === 'test' && apiCheck.verified
+      ? 'Test Mode – Connected'
+      : keyInfo.keyMode === 'mismatch'
+      ? 'Key Mode Mismatch'
+      : keyInfo.keyMode === 'incomplete'
+      ? 'Incomplete Paystack Keys'
+      : keyInfo.keyMode === 'invalid'
+      ? 'Invalid Paystack Key Format'
+      : 'Paystack Keys Not Configured';
+
+    const diagnosticMessage = isLiveActive
+      ? 'Live Paystack credentials verified against Paystack API.'
+      : apiCheck.error || keyInfo.diagnosticMessage;
 
     return res.json({
       status: true,
-      active: true,
+      active: isLiveActive || (keyInfo.keyMode === 'test' && apiCheck.verified),
       service: 'Tonygists Smart Test Hub - Paystack Multi-App Gateway',
-      applicationIdentifier: 'tonygists-smart-test-hub',
+      applicationIdentifier: APP_IDENTIFIER,
       appDomain,
       routes: {
         callbackUrl: `${appDomain}/api/paystack/callback`,
@@ -2303,13 +2509,21 @@ export function registerSchoolFeesRoutes(
       sharedWebhookArchitecture: {
         paystackDashboardWebhook: `${appDomain}/api/paystack/webhook`,
         forwardingConfigured: forwardTargets.length > 0,
-        forwardingTargets: forwardTargets,
+        forwardingTargetsCount: forwardTargets.length,
         guarantee: 'Every transaction explicitly sends this application domain as callback_url, preventing dashboard collision across apps',
         serverSideVerification: 'All transactions verified server-side with Paystack before generating Cloudflare R2 receipts'
       },
       referencePrefixes: ['TSTH-FEE-*', 'TGH-FEE-*', 'TG-FEE-*'],
-      isPaystackConfigured: Boolean(process.env.PAYSTACK_SECRET_KEY),
-      isR2Configured: isR2Configured(),
+      keyMode: keyInfo.keyMode,
+      publicKeyHint: keyInfo.publicKeyHint,
+      isPaystackConfigured: keyInfo.isPaystackConfigured,
+      isLiveKeysPresent: keyInfo.isLiveKeysPresent,
+      isLiveVerified: isLiveActive,
+      paystackStatusLabel,
+      diagnosticMessage,
+      isR2Configured: r2Ready,
+      r2BucketName: r2Ready ? r2Cfg.bucketName : undefined,
+      r2StatusLabel: r2Ready ? 'Cloudflare R2 Connected' : 'Not Configured in Local Dev',
       timestamp: new Date().toISOString()
     });
   };

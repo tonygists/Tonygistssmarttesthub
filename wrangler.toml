@@ -38,6 +38,7 @@ ENVIRONMENT = "production"
 R2_BUCKET_NAME = "tonygists-smart-test-hubtonygists2gmail"
 R2_PUBLIC_DOMAIN = "https://files.sth.tonygists.name.ng"
 FIREBASE_PROJECT_ID = "tonygists-smart-test-hub"
+YOUR_APP_DOMAIN = "https://sth.tonygists.name.ng"
 
 # Secrets to configure via `npx wrangler secret put <NAME>` or Cloudflare Dashboard:
 # - FIREBASE_WEB_API_KEY

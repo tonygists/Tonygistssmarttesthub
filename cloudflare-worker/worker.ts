@@ -110,6 +110,29 @@ import {
   shouldHandleHtmlNavigation
 } from '../src/utils/seoServerHelpers';
 import { CANONICAL_SITE_ORIGIN } from '../src/utils/seo';
+import {
+  APP_IDENTIFIER,
+  GENERAL_HUB_DISPLAY_NAME,
+  buildQrSvgDataUrl,
+  computeReceiptFingerprintWeb,
+  generateFeeReceiptPdfBytes,
+  hmacSha512HexWeb,
+  inspectPaystackKeys,
+  isGenericHubName,
+  isGenericSchoolId,
+  isSuccessfulFeeTx,
+  isTonygistsHubSchoolDoc,
+  isTonygistsSchoolName,
+  isValidPdfBytes,
+  parseForwardWebhookUrls,
+  renderPaymentResultHtml,
+  resolveDynamicAppDomain,
+  sha256HexWeb,
+  timingSafeEqualHex,
+  validateAndNormalizeFeeStructure,
+  verifyPaystackLiveConnection,
+  type SharedOfficialReceiptData
+} from '../src/utils/schoolFeesReceiptHelpers';
 
 async function getCoreTableCountsD1(db: D1Database, includeExtended = false): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
@@ -162,14 +185,20 @@ export interface Env {
   ASSETS?: { fetch: (request: Request) => Promise<Response> };
   ENVIRONMENT?: string;
   APP_URL?: string;
+  YOUR_APP_DOMAIN?: string;
   FIREBASE_WEB_API_KEY?: string;
   FIREBASE_PROJECT_ID?: string;
   SESSION_SECRET?: string;
   PAYSTACK_PUBLIC_KEY?: string;
   PAYSTACK_SECRET_KEY?: string;
+  PAYSTACK_SHARED_WEBHOOK_FORWARD_URLS?: string;
+  OTHER_APP_WEBHOOKS?: string;
   R2_BUCKET_NAME?: string;
   R2_ENDPOINT?: string;
   R2_PUBLIC_DOMAIN?: string;
+  R2_ACCESS_KEY_ID?: string;
+  R2_SECRET_ACCESS_KEY?: string;
+  R2_ACCOUNT_ID?: string;
   CLOUDFLARE_ACCOUNT_ID?: string;
   CLOUDFLARE_API_TOKEN?: string;
   CLOUDFLARE_D1_DATABASE_ID?: string;
@@ -4763,41 +4792,1141 @@ export default {
       }
 
       // -------------------------------------------------------------
-      // ROUTE: SCHOOL FEES READ & CONFIG ON D1
+      // ROUTE: SCHOOL FEES, RECEIPTS, R2 PDF & PAYSTACK LIVE GATEWAY
       // -------------------------------------------------------------
+      const canAccessAdminFeesWorkerCheck = (ctx: WorkerAuthContext | null): boolean => {
+        if (!ctx) return false;
+        if (ctx.isSuperAdmin) return true;
+        if (ctx.role !== 'admin') return false;
+        if (!ctx.permissions || ctx.permissions.length === 0) return true;
+        const allowed = new Set(['schoolFees', 'school_fees', 'bursary', 'finance', 'all', '*']);
+        return ctx.permissions.some((p) => allowed.has(String(p)));
+      };
+
+      const canAccessReceiptWorkerCheck = (ctx: WorkerAuthContext | null, tx: any, allStudents: any[], allUsers: any[]): boolean => {
+        if (!ctx || !tx) return false;
+        if (canAccessAdminFeesWorkerCheck(ctx)) {
+          if (ctx.isSuperAdmin || !ctx.schoolId) return true;
+          const txSchool = String(tx.schoolId || tx.schoolIdentifier || '').trim();
+          return !txSchool || isGenericSchoolId(txSchool) || txSchool === ctx.schoolId;
+        }
+        const txEmail = String(tx.studentEmail || '').toLowerCase().trim();
+        if (txEmail && ctx.email && txEmail === ctx.email.toLowerCase().trim()) return true;
+        const txIdent = String(tx.studentIdentifier || tx.studentId || '').toLowerCase().trim();
+        if (txIdent && ctx.selfIdentifiers.some((id) => id.toLowerCase() === txIdent)) return true;
+        const matchingStudent = allStudents.find(
+          (s: any) => s && String(s.email || '').toLowerCase().trim() === txEmail
+        ) || allUsers.find(
+          (u: any) => u && String(u.email || '').toLowerCase().trim() === txEmail
+        );
+        if (matchingStudent && ctx.selfIdentifiers.some((id) => id === String(matchingStudent.id || '') || id === String(matchingStudent.studentId || ''))) {
+          return true;
+        }
+        return false;
+      };
+
+      const getWorkerAppDomain = (): string => {
+        return resolveDynamicAppDomain({
+          envDomain: env.YOUR_APP_DOMAIN || env.APP_URL,
+          requestOrigin: url.origin,
+          forwardedProto: request.headers.get('X-Forwarded-Proto') || url.protocol.replace(':', ''),
+          forwardedHost: request.headers.get('X-Forwarded-Host') || url.host
+        });
+      };
+
+      const listMergedFeeStructuresD1 = async (): Promise<any[]> => {
+        await ensureSupportTables(env.DB);
+        const map = new Map<string, any>();
+        try {
+          const genericList = await queryCollectionD1(env.DB, 'feeStructures').catch(() => []);
+          for (const g of genericList) {
+            if (!g || !g.id) continue;
+            const categories = Array.isArray(g.categories) ? g.categories : Array.isArray(g.items) ? g.items : [];
+            const totalAmount = Number(g.totalAmount) > 0
+              ? Number(g.totalAmount)
+              : categories.reduce((sum: number, c: any) => sum + (Number(c?.amount) || 0), 0);
+            map.set(String(g.id), {
+              ...g,
+              categories,
+              items: categories,
+              totalAmount,
+              active: g.active !== false
+            });
+          }
+        } catch {
+          // ignore generic lookup error
+        }
+        try {
+          const rows = await env.DB.prepare('SELECT * FROM fee_structures ORDER BY updated_at DESC, created_at DESC').all<any>();
+          for (const r of rows.results || []) {
+            let parsedItems: any[] = [];
+            try {
+              parsedItems = r.items_json ? JSON.parse(r.items_json) : [];
+            } catch {
+              parsedItems = [];
+            }
+            let meta: any = {};
+            try {
+              meta = r.metadata_json ? JSON.parse(r.metadata_json) : {};
+            } catch {
+              meta = {};
+            }
+            const existing = map.get(String(r.id)) || {};
+            map.set(String(r.id), {
+              ...existing,
+              ...meta,
+              id: String(r.id),
+              schoolId: r.school_id || existing.schoolId || 'default_school',
+              schoolName: r.school_name || existing.schoolName || GENERAL_HUB_DISPLAY_NAME,
+              classLevel: r.class_level || existing.classLevel || 'All Classes',
+              academicSession: r.academic_session || existing.academicSession || '2025/2026',
+              term: r.term || existing.term || 'First Term',
+              totalAmount: Number(r.total_amount || existing.totalAmount || 0),
+              currency: r.currency || existing.currency || 'NGN',
+              categories: parsedItems.length > 0 ? parsedItems : (existing.categories || []),
+              items: parsedItems.length > 0 ? parsedItems : (existing.items || []),
+              allowInstallments: meta.allowInstallments !== false && existing.allowInstallments !== false,
+              dueDate: meta.dueDate || existing.dueDate || '',
+              active: Boolean(r.active),
+              createdAt: r.created_at || existing.createdAt || '',
+              updatedAt: r.updated_at || existing.updatedAt || ''
+            });
+          }
+        } catch {
+          // ignore SQL table read error
+        }
+        return Array.from(map.values()).sort(
+          (a, b) => new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime()
+        );
+      };
+
+      const saveFeeStructureD1 = async (struct: any) => {
+        await ensureSupportTables(env.DB);
+        const now = struct.updatedAt || new Date().toISOString();
+        const itemsJson = JSON.stringify(struct.categories || struct.items || []);
+        const metaJson = JSON.stringify(struct);
+        await env.DB.prepare(`
+          INSERT OR REPLACE INTO fee_structures (
+            id, school_id, school_name, class_level, academic_session, term,
+            total_amount, currency, items_json, active, created_at, updated_at, metadata_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          struct.id,
+          struct.schoolId || 'default_school',
+          struct.schoolName || GENERAL_HUB_DISPLAY_NAME,
+          struct.classLevel || 'All Classes',
+          struct.academicSession || '2025/2026',
+          struct.term || 'First Term',
+          Number(struct.totalAmount || 0),
+          struct.currency || 'NGN',
+          itemsJson,
+          struct.active === false ? 0 : 1,
+          struct.createdAt || now,
+          now,
+          metaJson
+        ).run();
+        await upsertDocD1(env.DB, `feeStructures/${struct.id}`, struct).catch(() => {});
+      };
+
+      const findTxD1 = async (refOrId: string): Promise<any | null> => {
+        const clean = String(refOrId || '').trim();
+        if (!clean) return null;
+        try {
+          const directRow = await env.DB.prepare(
+            'SELECT * FROM fee_transactions WHERE reference = ? OR id = ? LIMIT 1'
+          ).bind(clean, clean).first<any>();
+          if (directRow) {
+            let meta: any = {};
+            try {
+              meta = directRow.metadata_json ? JSON.parse(directRow.metadata_json) : {};
+            } catch {
+              meta = {};
+            }
+            let items: any[] = [];
+            try {
+              items = directRow.items_json ? JSON.parse(directRow.items_json) : [];
+            } catch {
+              items = [];
+            }
+            return {
+              ...meta,
+              id: meta.id || directRow.id,
+              reference: directRow.reference || meta.reference || clean,
+              receiptNumber: directRow.receipt_number || meta.receiptNumber || '',
+              studentIdentifier: meta.studentIdentifier || directRow.student_id || '',
+              studentEmail: (directRow.student_email || meta.studentEmail || '').toLowerCase().trim(),
+              studentName: directRow.student_name || meta.studentName || '',
+              schoolId: directRow.school_id || meta.schoolId || '',
+              schoolName: directRow.school_name || meta.schoolName || '',
+              academicSession: directRow.academic_session || meta.academicSession || '2025/2026',
+              term: directRow.term || meta.term || 'First Term',
+              amountPaid: Number(meta.amountPaid ?? directRow.amount ?? 0),
+              amount: Number(directRow.amount ?? meta.amountPaid ?? 0),
+              currency: directRow.currency || meta.currency || 'NGN',
+              status: directRow.status || meta.status || 'pending',
+              paymentMethod: directRow.payment_method || meta.paymentMethod || 'paystack',
+              paidAt: directRow.paid_at || meta.paidAt || meta.createdAt || '',
+              r2ObjectKey: directRow.r2_object_key || meta.r2ObjectKey || '',
+              items: items.length > 0 ? items : (Array.isArray(meta.items) ? meta.items : [])
+            };
+          }
+        } catch {
+          // fallback to generic scan
+        }
+        const allTx = await queryCollectionD1(env.DB, 'feeTransactions').catch(() => []);
+        return allTx.find((t: any) => t && (String(t.reference || '').trim() === clean || String(t.id || '').trim() === clean)) || null;
+      };
+
+      const saveTxD1 = async (tx: any) => {
+        await ensureSupportTables(env.DB);
+        const keyId = String(tx.reference || tx.id || `tx_${Date.now()}`).trim();
+        await upsertDocD1(env.DB, `feeTransactions/${keyId}`, {
+          ...tx,
+          id: tx.id || keyId,
+          reference: tx.reference || keyId
+        });
+      };
+
+      const resolveLogoDataUrlWorker = async (
+        rawLogo?: string,
+        fallbackKey?: string
+      ): Promise<string> => {
+        const candidates = [rawLogo, fallbackKey].map((v) => String(v || '').trim()).filter(Boolean);
+        for (const candidate of candidates) {
+          if (candidate.startsWith('data:image/')) return candidate;
+          if (r2 && (candidate.startsWith('/api/r2/file/') || candidate.startsWith('schools/') || candidate.startsWith('uploads/'))) {
+            try {
+              const cleanKey = candidate.startsWith('/api/r2/file/')
+                ? candidate.slice('/api/r2/file/'.length)
+                : candidate;
+              const safeKey = cleanKey.split('?')[0].replace(/\.\./g, '').replace(/^\/+/, '');
+              const obj = await r2.get(safeKey);
+              if (obj) {
+                const ab = await obj.arrayBuffer();
+                const bytes = new Uint8Array(ab);
+                if (bytes.byteLength > 0 && bytes.byteLength < 2 * 1024 * 1024) {
+                  let bin = '';
+                  for (let i = 0; i < bytes.byteLength; i++) bin += String.fromCharCode(bytes[i]);
+                  const ct = obj.httpMetadata?.contentType || 'image/png';
+                  return `data:${ct.startsWith('image/') ? ct : 'image/png'};base64,${btoa(bin)}`;
+                }
+              }
+            } catch {
+              // ignore R2 logo failure
+            }
+          }
+        }
+        return '';
+      };
+
+      const resolveSchoolIdentityWorker = (allSchools: any[], studentDoc: any, userDoc: any, tx?: any) => {
+        const rawTxSchoolId = String(tx?.schoolId || tx?.schoolIdentifier || '').trim();
+        const rawStudentSchoolId = String(studentDoc?.schoolId || userDoc?.schoolId || '').trim();
+        const lookupById = (sid: string) => {
+          if (!sid || isGenericSchoolId(sid)) return null;
+          return allSchools.find((sc: any) => sc && (String(sc.id || '').trim() === sid || String(sc.code || '').trim() === sid)) || null;
+        };
+        let schoolDoc = lookupById(rawStudentSchoolId) || lookupById(rawTxSchoolId);
+        if (!schoolDoc) {
+          const candidateName = String(studentDoc?.schoolName || userDoc?.schoolName || tx?.schoolName || '').trim();
+          if (candidateName && !isGenericHubName(candidateName)) {
+            schoolDoc = allSchools.find((sc: any) => sc?.name && String(sc.name).toLowerCase().trim() === candidateName.toLowerCase()) || null;
+          }
+        }
+        const isHubAlias = isTonygistsHubSchoolDoc(schoolDoc);
+        const isRegisteredSchool = Boolean(schoolDoc) && !isHubAlias;
+        const structureSchoolId = schoolDoc ? String(schoolDoc.id || rawStudentSchoolId || rawTxSchoolId).trim() : '';
+        const schoolId = isRegisteredSchool ? structureSchoolId : '';
+        const schoolName = isRegisteredSchool
+          ? String(schoolDoc.name || '').trim() || GENERAL_HUB_DISPLAY_NAME
+          : GENERAL_HUB_DISPLAY_NAME;
+        return { schoolDoc: isRegisteredSchool ? schoolDoc : null, schoolId, structureSchoolId, schoolName, isRegisteredSchool };
+      };
+
+      const buildAuthoritativeReceiptWorker = async (
+        reference: string,
+        persistUpdates = true
+      ): Promise<{ receipt?: SharedOfficialReceiptData; tx?: any; error?: string; status?: number }> => {
+        const tx = await findTxD1(reference);
+        if (!tx) {
+          return { error: 'Payment transaction record not found.', status: 404 };
+        }
+        if (!isSuccessfulFeeTx(tx)) {
+          return { error: 'Official receipts are only available for confirmed PAID transactions.', status: 400 };
+        }
+
+        let dirty = false;
+        if (!tx.receiptNumber) {
+          const digestNum = (await sha256HexWeb(`${tx.reference}|${tx.studentEmail || ''}|rcp`)).slice(0, 6);
+          const intVal = parseInt(digestNum, 16) % 900000;
+          tx.receiptNumber = `RCP-${100000 + intVal}`;
+          dirty = true;
+        }
+        if (!tx.verificationCode) {
+          const digest = (await sha256HexWeb(`${tx.reference}|${tx.receiptNumber}|${tx.studentEmail || ''}|${tx.amountPaid || tx.amount || 0}`)).slice(0, 10).toUpperCase();
+          tx.verificationCode = `VER-${digest}`;
+          dirty = true;
+        }
+
+        const [allStudents, allUsers, allSchools, allStructs, allTx] = await Promise.all([
+          queryCollectionD1(env.DB, 'students').catch(() => []),
+          queryCollectionD1(env.DB, 'users').catch(() => []),
+          queryCollectionD1(env.DB, 'schools').catch(() => []),
+          listMergedFeeStructuresD1().catch(() => []),
+          queryCollectionD1(env.DB, 'feeTransactions').catch(() => [])
+        ]);
+
+        const studentEmail = String(tx.studentEmail || '').toLowerCase().trim();
+        const studentDoc = allStudents.find((s: any) => s?.email && String(s.email).toLowerCase().trim() === studentEmail) || null;
+        const userDoc = allUsers.find((u: any) => u?.email && String(u.email).toLowerCase().trim() === studentEmail) || null;
+        const { schoolDoc, schoolId, structureSchoolId, schoolName, isRegisteredSchool } =
+          resolveSchoolIdentityWorker(allSchools, studentDoc, userDoc, tx);
+
+        const rawTxName = String(tx.studentName || '').trim();
+        const isGenericName = !rawTxName || rawTxName.toLowerCase() === 'student candidate' || rawTxName.toLowerCase() === 'candidate student';
+        const studentName = (!isGenericName ? rawTxName : '') || studentDoc?.fullName || userDoc?.name || rawTxName || 'Student';
+        const rawTxReg = String(tx.studentIdentifier || '').trim();
+        const validTxReg = rawTxReg && !rawTxReg.includes('@') ? rawTxReg : '';
+        const regNumber = studentDoc?.studentId || userDoc?.regNumber || validTxReg || 'N/A';
+        const rawTxClass = String(tx.classLevel || '').trim();
+        const classLevel =
+          (rawTxClass && rawTxClass.toLowerCase() !== 'all classes' && rawTxClass.toLowerCase() !== 'n/a' ? rawTxClass : '') ||
+          studentDoc?.level || userDoc?.level || studentDoc?.classLevel || userDoc?.classLevel || rawTxClass || 'N/A';
+        const department = studentDoc?.department || userDoc?.department || tx.department || '';
+
+        const canonicalPdfUrl = `/api/school-fees/receipt/${encodeURIComponent(String(tx.reference))}/pdf`;
+        if (tx.receiptPdfUrl !== canonicalPdfUrl) {
+          tx.receiptPdfUrl = canonicalPdfUrl;
+          dirty = true;
+        }
+        if (tx.schoolName !== schoolName) {
+          tx.schoolName = schoolName;
+          dirty = true;
+        }
+        if (persistUpdates && dirty) {
+          await saveTxD1(tx).catch(() => {});
+        }
+
+        const academicSession = tx.academicSession || '2025/2026';
+        const term = tx.term || 'First Term';
+        const amountPaid = Number(tx.amountPaid ?? tx.amount ?? 0);
+
+        // Find matching active fee structure
+        let bestScore = -1;
+        let configuredStructure: any = null;
+        for (const s of allStructs) {
+          if (!s || s.active === false) continue;
+          const sSchool = String(s.schoolId || '').trim();
+          const isGen = isGenericSchoolId(sSchool);
+          const targetSchool = structureSchoolId || schoolId;
+          if (targetSchool) {
+            if (!isGen && sSchool !== targetSchool) continue;
+          } else if (!isGen) {
+            continue;
+          }
+          const sClass = String(s.classLevel || 'All Classes').toLowerCase().trim();
+          const isExact = Boolean(classLevel && sClass === classLevel.toLowerCase().trim());
+          if (!isExact && sClass !== 'all classes') continue;
+          if (academicSession && s.academicSession && String(s.academicSession).toLowerCase().trim() !== academicSession.toLowerCase().trim()) continue;
+          if (term && s.term && String(s.term).toLowerCase().trim() !== term.toLowerCase().trim()) continue;
+          let score = 0;
+          if (targetSchool && sSchool === targetSchool) score += 10;
+          if (isExact) score += 5;
+          if (score > bestScore) {
+            bestScore = score;
+            configuredStructure = s;
+          }
+        }
+
+        const configuredCategories = configuredStructure && Array.isArray(configuredStructure.categories)
+          ? configuredStructure.categories
+              .filter((c: any) => c && (c.name || c.category))
+              .map((c: any) => ({
+                category: String(c.name || c.category || 'School Fee').trim(),
+                amount: Number(c.amount || 0),
+                mandatory: c.mandatory !== false
+              }))
+          : [];
+
+        let totalFeeAmount: number | null = null;
+        if (configuredCategories.length > 0) {
+          totalFeeAmount = configuredCategories.reduce((sum: number, c: any) => sum + Number(c.amount || 0), 0);
+        } else if (tx.expectedAmount && Number(tx.expectedAmount) > 0) {
+          totalFeeAmount = Number(tx.expectedAmount);
+        }
+
+        let totalPaidToDate = amountPaid;
+        if (studentEmail) {
+          const sum = allTx
+            .filter((v: any) => {
+              if (!v || !isSuccessfulFeeTx(v)) return false;
+              const vEmail = String(v.studentEmail || '').toLowerCase().trim();
+              return vEmail === studentEmail &&
+                (!v.academicSession || v.academicSession === academicSession) &&
+                (!v.term || v.term === term);
+            })
+            .reduce((acc: number, v: any) => acc + Number(v.amountPaid ?? v.amount ?? 0), 0);
+          if (sum > 0) totalPaidToDate = sum;
+        }
+
+        const outstandingBalance = totalFeeAmount !== null ? Math.max(0, totalFeeAmount - totalPaidToDate) : null;
+        let overallFeeStatus: 'PAID' | 'PARTIALLY PAID' | 'UNPAID' = 'PAID';
+        if (totalFeeAmount !== null && totalFeeAmount > 0) {
+          if (totalPaidToDate >= totalFeeAmount) overallFeeStatus = 'PAID';
+          else if (totalPaidToDate > 0) overallFeeStatus = 'PARTIALLY PAID';
+          else overallFeeStatus = 'UNPAID';
+        }
+
+        const paymentDate = tx.paidAt || tx.verifiedAt || tx.createdAt || new Date().toISOString();
+        const baseMethod = String(tx.paymentMethod || 'Paystack');
+        const paymentMethod = tx.channel
+          ? `${baseMethod.charAt(0).toUpperCase() + baseMethod.slice(1)} (${String(tx.channel).replace(/_/g, ' ')})`
+          : baseMethod.charAt(0).toUpperCase() + baseMethod.slice(1);
+        const verificationStatus = tx.paystackVerified
+          ? `Verified by Paystack${tx.gatewayResponse ? ` (${tx.gatewayResponse})` : ''}`
+          : tx.gatewayResponse || 'Verified Payment';
+        const paymentDescription = tx.paymentPurpose || 'School Fees Payment';
+
+        let items: Array<{ category: string; amount: number }> = [];
+        if (Array.isArray(tx.items) && tx.items.length > 0) {
+          items = tx.items.map((it: any) => ({
+            category: String(it.category || it.name || 'School Fees'),
+            amount: Number(it.amount || 0)
+          }));
+        } else if (configuredCategories.length > 0 && totalFeeAmount !== null && Math.abs(totalFeeAmount - amountPaid) < 0.01) {
+          items = configuredCategories.map((c: any) => ({ category: c.category, amount: c.amount }));
+        } else {
+          items = [{ category: paymentDescription, amount: amountPaid }];
+        }
+
+        const schoolLogo = await resolveLogoDataUrlWorker(schoolDoc?.logo, schoolDoc?.logoMetadata?.objectKey);
+        const qrPayload = JSON.stringify({
+          receipt: tx.receiptNumber,
+          ref: tx.reference,
+          code: tx.verificationCode,
+          school: schoolName,
+          student: studentName,
+          regNo: regNumber,
+          amount: amountPaid,
+          currency: tx.currency || 'NGN',
+          status: 'PAID',
+          paidAt: paymentDate
+        });
+        const qrCodeDataUrl = buildQrSvgDataUrl(qrPayload);
+
+        const receipt: SharedOfficialReceiptData = {
+          receiptTitle: 'OFFICIAL BURSARY RECEIPT',
+          receiptSubtitle: 'Official School Fees Payment Receipt',
+          receiptNumber: String(tx.receiptNumber),
+          transactionReference: String(tx.reference),
+          verificationCode: String(tx.verificationCode),
+          qrCodeDataUrl: qrCodeDataUrl || undefined,
+          isRegisteredSchool,
+          schoolId: schoolId || undefined,
+          schoolName,
+          schoolAddress: schoolDoc?.address || undefined,
+          schoolPhone: schoolDoc?.phone || undefined,
+          schoolEmail: schoolDoc?.email || undefined,
+          schoolLogo: schoolLogo || undefined,
+          studentName,
+          regNumber,
+          email: studentEmail,
+          classLevel,
+          department: department || undefined,
+          academicSession,
+          term,
+          paymentDescription,
+          amountPaid,
+          currency: tx.currency || 'NGN',
+          totalFeeAmount,
+          totalPaidToDate,
+          outstandingBalance,
+          overallFeeStatus,
+          paymentDate,
+          paymentMethod,
+          paymentStatus: 'PAID',
+          verificationStatus,
+          paystackTransactionId: tx.paystackTransactionId || null,
+          generatedAt: tx.verifiedAt || tx.paidAt || tx.createdAt || new Date().toISOString(),
+          items,
+          assessedFeeBreakdown: configuredCategories.length > 0 ? configuredCategories : undefined,
+          r2ObjectKey: tx.r2ObjectKey || undefined,
+          storageProvider: r2 && tx.r2ObjectKey ? 'cloudflare-r2' : 'on-demand'
+        };
+
+        return { receipt, tx };
+      };
+
+      const getOrArchiveReceiptPdfWorker = async (
+        receiptData: SharedOfficialReceiptData,
+        tx: any,
+        uploadedBy = 'worker-receipt-archiver'
+      ): Promise<{ bytes: Uint8Array; objectKey?: string; storageProvider: 'cloudflare-r2' | 'on-demand' }> => {
+        const fingerprint = await computeReceiptFingerprintWeb(receiptData);
+
+        if (r2 && tx.r2ObjectKey && tx.receiptFingerprint === fingerprint) {
+          try {
+            const existingObj = await r2.get(tx.r2ObjectKey);
+            if (existingObj) {
+              const bytes = new Uint8Array(await existingObj.arrayBuffer());
+              if (isValidPdfBytes(bytes)) {
+                return { bytes, objectKey: tx.r2ObjectKey, storageProvider: 'cloudflare-r2' };
+              }
+            }
+          } catch {
+            // regenerate below
+          }
+        }
+
+        const pdfBytes = generateFeeReceiptPdfBytes(receiptData);
+        if (!isValidPdfBytes(pdfBytes)) {
+          throw new Error('Generated PDF receipt failed validation.');
+        }
+
+        if (!r2) {
+          return { bytes: pdfBytes, storageProvider: 'on-demand' };
+        }
+
+        const safeSchool = (receiptData.schoolId || 'general_tonygists').replace(/[^a-zA-Z0-9_-]/g, '_');
+        const safeSession = String(receiptData.academicSession || 'session').replace(/[^a-zA-Z0-9_-]/g, '_');
+        const safeTerm = String(receiptData.term || 'term').replace(/[^a-zA-Z0-9_-]/g, '_');
+        const safeEmail = String(receiptData.email || 'general').replace(/[^a-zA-Z0-9@._-]/g, '_');
+        const safeReceiptNo = String(receiptData.receiptNumber || receiptData.transactionReference).replace(/[^a-zA-Z0-9._-]/g, '_');
+        const objectKey = `school-fees/${safeSchool}/${safeSession}/${safeTerm}/${safeEmail}/receipts/School-Fees-Receipt-${safeReceiptNo}.pdf`;
+
+        await r2.put(objectKey, pdfBytes, {
+          httpMetadata: {
+            contentType: 'application/pdf',
+            contentDisposition: `inline; filename="School-Fees-Receipt-${safeReceiptNo}.pdf"`
+          },
+          customMetadata: {
+            uploadedBy,
+            receiptNumber: receiptData.receiptNumber,
+            reference: receiptData.transactionReference
+          }
+        });
+
+        tx.r2ObjectKey = objectKey;
+        tx.r2BucketName = getActiveBucketName();
+        tx.receiptFingerprint = fingerprint;
+        tx.receiptPdfUrl = `/api/school-fees/receipt/${encodeURIComponent(receiptData.transactionReference)}/pdf`;
+        await saveTxD1(tx).catch(() => {});
+
+        return { bytes: pdfBytes, objectKey, storageProvider: 'cloudflare-r2' };
+      };
+
+      const verifyAndProcessPaystackPaymentWorker = async (reference: string) => {
+        const cleanRef = String(reference || '').trim();
+        let tx = await findTxD1(cleanRef);
+        if (!tx) {
+          tx = {
+            id: `tx_${Date.now()}`,
+            reference: cleanRef,
+            applicationIdentifier: APP_IDENTIFIER,
+            appId: APP_IDENTIFIER,
+            schoolIdentifier: 'tonygists_hub_main',
+            studentIdentifier: '',
+            studentEmail: '',
+            studentName: 'Student',
+            classLevel: 'All Classes',
+            academicSession: '2025/2026',
+            term: 'First Term',
+            paymentPurpose: 'School Fees Payment',
+            expectedAmount: 0,
+            amountPaid: 0,
+            currency: 'NGN',
+            status: 'pending',
+            paymentMethod: 'paystack',
+            createdAt: new Date().toISOString()
+          };
+        }
+
+        if (tx.status === 'successful' && tx.paystackVerified === true && tx.receiptNumber) {
+          return { success: true, tx, duplicate: true };
+        }
+
+        const secretKey = String(env.PAYSTACK_SECRET_KEY || '').trim();
+        if (!secretKey) {
+          return { success: false, tx, message: 'PAYSTACK_SECRET_KEY is not configured. Payment cannot be verified.' };
+        }
+
+        try {
+          const verifyRes = await fetch(`https://api.paystack.co/transaction/verify/${encodeURIComponent(cleanRef)}`, {
+            method: 'GET',
+            headers: {
+              Authorization: `Bearer ${secretKey}`,
+              'Content-Type': 'application/json'
+            }
+          });
+          const verifyData: any = await verifyRes.json().catch(() => ({}));
+          if (!verifyRes.ok || !verifyData?.status || !verifyData?.data) {
+            return { success: false, tx, message: verifyData?.message || 'Unable to verify payment with Paystack.' };
+          }
+          const vData = verifyData.data;
+          if (vData.status !== 'success') {
+            return { success: false, tx, message: `Paystack reported payment status: ${vData.status}.` };
+          }
+          const verifiedKobo = Number(vData.amount || 0);
+          const expectedKobo = Math.round(Number(tx.expectedAmount || tx.amountPaid || 0) * 100);
+          if (expectedKobo > 0 && verifiedKobo < expectedKobo) {
+            return { success: false, tx, message: 'Transaction underpaid according to Paystack records.' };
+          }
+
+          tx.amountPaid = verifiedKobo / 100;
+          tx.amount = verifiedKobo / 100;
+          if (vData.customer?.email) tx.studentEmail = String(vData.customer.email).toLowerCase().trim();
+          if (vData.metadata) {
+            if (vData.metadata.student_name) tx.studentName = vData.metadata.student_name;
+            if (vData.metadata.class_level) tx.classLevel = vData.metadata.class_level;
+            if (vData.metadata.academic_session) tx.academicSession = vData.metadata.academic_session;
+            if (vData.metadata.term) tx.term = vData.metadata.term;
+            if (vData.metadata.school_identifier) tx.schoolIdentifier = vData.metadata.school_identifier;
+            if (vData.metadata.payment_purpose) tx.paymentPurpose = vData.metadata.payment_purpose;
+            if (vData.metadata.student_identifier) tx.studentIdentifier = vData.metadata.student_identifier;
+          }
+          tx.paystackTransactionId = vData.id;
+          tx.gatewayResponse = vData.gateway_response || 'Successful';
+          tx.channel = vData.channel || 'card';
+          tx.paidAt = vData.paid_at || new Date().toISOString();
+          tx.status = 'successful';
+          tx.paystackVerified = true;
+          tx.verifiedAt = tx.verifiedAt || new Date().toISOString();
+          if (!tx.receiptNumber) {
+            const digestNum = (await sha256HexWeb(`${cleanRef}|${tx.studentEmail || ''}|rcp`)).slice(0, 6);
+            tx.receiptNumber = `RCP-${100000 + (parseInt(digestNum, 16) % 900000)}`;
+          }
+          await saveTxD1(tx);
+
+          try {
+            const built = await buildAuthoritativeReceiptWorker(cleanRef, true);
+            if (built.receipt && built.tx) {
+              await getOrArchiveReceiptPdfWorker(built.receipt, built.tx, 'paystack-verification');
+              tx = built.tx;
+            }
+          } catch (pdfErr) {
+            console.error('[WORKER PDF RECEIPT ARCHIVE ERROR]', pdfErr);
+          }
+
+          return { success: true, tx };
+        } catch (err: any) {
+          return { success: false, tx, message: err?.message || 'Paystack verification request failed.' };
+        }
+      };
+
+      // GET /api/school-fees/config
       if (request.method === 'GET' && url.pathname === '/api/school-fees/config') {
+        const keyInfo = inspectPaystackKeys(env.PAYSTACK_PUBLIC_KEY, env.PAYSTACK_SECRET_KEY);
         return jsonResponse(request, {
-          paystackPublicKey: env.PAYSTACK_PUBLIC_KEY || '',
-          configured: Boolean(env.PAYSTACK_PUBLIC_KEY && env.PAYSTACK_SECRET_KEY)
+          success: true,
+          paystackPublicKey: keyInfo.hasPublicKey ? String(env.PAYSTACK_PUBLIC_KEY || '').trim() : '',
+          configured: keyInfo.isPaystackConfigured,
+          isPaystackConfigured: keyInfo.isPaystackConfigured,
+          keyMode: keyInfo.keyMode,
+          isLiveKeysPresent: keyInfo.isLiveKeysPresent
         });
       }
 
+      // GET /api/school-fees/structures
       if (request.method === 'GET' && url.pathname === '/api/school-fees/structures') {
-        let rows: any = { results: [] };
-        try {
-          rows = await env.DB.prepare('SELECT * FROM fee_structures ORDER BY created_at DESC').all<any>();
-        } catch {
-          await ensureSupportTables(env.DB);
-          rows = await env.DB.prepare('SELECT * FROM fee_structures ORDER BY created_at DESC').all<any>();
-        }
-        const list = (rows.results || []).map((r: any) => ({
-          id: r.id,
-          schoolId: r.school_id,
-          schoolName: r.school_name,
-          classLevel: r.class_level,
-          academicSession: r.academic_session,
-          term: r.term,
-          totalAmount: r.total_amount,
-          currency: r.currency,
-          items: r.items_json ? JSON.parse(r.items_json) : [],
-          active: Boolean(r.active)
-        }));
+        const list = await listMergedFeeStructuresD1();
         return jsonResponse(request, { success: true, structures: list });
       }
 
+      // POST /api/school-fees/structures
+      if (request.method === 'POST' && url.pathname === '/api/school-fees/structures') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) {
+          return jsonResponse(request, { success: false, error: 'Authentication required. Please sign in as an administrator.' }, 401);
+        }
+        if (!canAccessAdminFeesWorkerCheck(authCtx)) {
+          return jsonResponse(request, { success: false, error: 'Administrator permission required to configure school fees.' }, 403);
+        }
+        const body: any = await request.json().catch(() => null);
+        if (!body) {
+          return jsonResponse(request, { success: false, error: 'Invalid JSON request body.' }, 400);
+        }
+        const [allSchools, existingStructures] = await Promise.all([
+          queryCollectionD1(env.DB, 'schools').catch(() => []),
+          listMergedFeeStructuresD1().catch(() => [])
+        ]);
+        const validation = validateAndNormalizeFeeStructure({
+          body,
+          schools: allSchools,
+          existingStructures,
+          actorEmail: authCtx.email,
+          actorSchoolId: authCtx.schoolId,
+          isSuperAdmin: authCtx.isSuperAdmin
+        });
+        if (!validation.ok) {
+          const failure = validation as { ok: false; status: number; error: string };
+          return jsonResponse(request, { success: false, error: failure.error }, failure.status);
+        }
+        await saveFeeStructureD1(validation.structure);
+        return jsonResponse(
+          request,
+          {
+            success: true,
+            structure: validation.structure,
+            message: validation.isUpdate ? 'Fee structure updated successfully.' : 'Fee structure saved successfully.'
+          },
+          validation.isUpdate ? 200 : 201
+        );
+      }
+
+      // PUT/PATCH/DELETE /api/school-fees/structures/:id
+      if (
+        (request.method === 'PUT' || request.method === 'PATCH' || request.method === 'DELETE') &&
+        url.pathname.startsWith('/api/school-fees/structures/')
+      ) {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) {
+          return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        }
+        if (!canAccessAdminFeesWorkerCheck(authCtx)) {
+          return jsonResponse(request, { success: false, error: 'Administrator permission required.' }, 403);
+        }
+        const structId = decodeURIComponent(url.pathname.replace('/api/school-fees/structures/', '')).trim();
+        if (!structId) {
+          return jsonResponse(request, { success: false, error: 'Fee structure ID is required.' }, 400);
+        }
+        const [allSchools, existingStructures] = await Promise.all([
+          queryCollectionD1(env.DB, 'schools').catch(() => []),
+          listMergedFeeStructuresD1().catch(() => [])
+        ]);
+        const existing = existingStructures.find((s) => String(s.id || '').trim() === structId);
+        if (!existing) {
+          return jsonResponse(request, { success: false, error: 'Fee structure not found.' }, 404);
+        }
+        if (!authCtx.isSuperAdmin && authCtx.schoolId && existing.schoolId && !isGenericSchoolId(existing.schoolId) && existing.schoolId !== authCtx.schoolId) {
+          return jsonResponse(request, { success: false, error: 'Forbidden: You may only manage fee structures for your assigned school.' }, 403);
+        }
+
+        if (request.method === 'DELETE') {
+          if (url.searchParams.get('hard') === 'true') {
+            await ensureSupportTables(env.DB);
+            await env.DB.prepare('DELETE FROM fee_structures WHERE id = ?').bind(structId).run();
+            await deleteDocD1(env.DB, `feeStructures/${structId}`).catch(() => {});
+            return jsonResponse(request, { success: true, deleted: true });
+          }
+          const updated = { ...existing, active: false, updatedAt: new Date().toISOString(), updatedBy: authCtx.email };
+          await saveFeeStructureD1(updated);
+          return jsonResponse(request, { success: true, structure: updated, deactivated: true });
+        }
+
+        const body: any = await request.json().catch(() => ({}));
+        if (request.method === 'PATCH' && typeof body.active === 'boolean' && !body.categories && !body.items) {
+          const toggled = { ...existing, active: body.active, updatedAt: new Date().toISOString(), updatedBy: authCtx.email };
+          await saveFeeStructureD1(toggled);
+          return jsonResponse(request, { success: true, structure: toggled });
+        }
+
+        const validation = validateAndNormalizeFeeStructure({
+          body: { ...existing, ...body },
+          schools: allSchools,
+          existingStructures,
+          existingId: structId,
+          actorEmail: authCtx.email,
+          actorSchoolId: authCtx.schoolId,
+          isSuperAdmin: authCtx.isSuperAdmin
+        });
+        if (!validation.ok) {
+          const failure = validation as { ok: false; status: number; error: string };
+          return jsonResponse(request, { success: false, error: failure.error }, failure.status);
+        }
+        await saveFeeStructureD1(validation.structure);
+        return jsonResponse(request, { success: true, structure: validation.structure, message: 'Fee structure updated successfully.' });
+      }
+
+      // GET /api/school-fees/schools (Admin RBAC protected)
       if (request.method === 'GET' && url.pathname === '/api/school-fees/schools') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) {
+          return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        }
+        if (!canAccessAdminFeesWorkerCheck(authCtx)) {
+          return jsonResponse(request, { success: false, error: 'Administrator permission required.' }, 403);
+        }
         const schools = await queryCollectionD1(env.DB, 'schools');
-        return jsonResponse(request, { success: true, schools });
+        const filtered = schools
+          .filter((s: any) => s?.name && (authCtx.isSuperAdmin || !authCtx.schoolId || String(s.id || '') === authCtx.schoolId))
+          .map((s: any) => ({ id: String(s.id || ''), name: String(s.name || '') }));
+        return jsonResponse(request, { success: true, schools: filtered });
+      }
+
+      // GET /api/school-fees/receipt/:reference and /api/school-fees/receipt/:reference/pdf
+      if (request.method === 'GET' && url.pathname.startsWith('/api/school-fees/receipt/')) {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) {
+          return jsonResponse(request, { success: false, error: 'Authentication required to access receipt.' }, 401);
+        }
+        const tail = url.pathname.replace('/api/school-fees/receipt/', '');
+        const isPdf = tail.endsWith('/pdf');
+        const rawRef = isPdf ? tail.slice(0, -4) : tail;
+        const reference = decodeURIComponent(rawRef || '').trim();
+        if (!reference) {
+          return jsonResponse(request, { success: false, error: 'Payment reference is required.' }, 400);
+        }
+
+        const tx = await findTxD1(reference);
+        if (!tx) {
+          return jsonResponse(request, { success: false, error: 'Payment receipt not found.' }, 404);
+        }
+        const [allStudents, allUsers] = await Promise.all([
+          queryCollectionD1(env.DB, 'students').catch(() => []),
+          queryCollectionD1(env.DB, 'users').catch(() => [])
+        ]);
+        if (!canAccessReceiptWorkerCheck(authCtx, tx, allStudents, allUsers)) {
+          return jsonResponse(request, { success: false, error: 'Forbidden: You do not have permission to access this receipt.' }, 403);
+        }
+
+        const built = await buildAuthoritativeReceiptWorker(reference, true);
+        if (built.error || !built.receipt || !built.tx) {
+          return jsonResponse(request, { success: false, error: built.error || 'Unable to generate receipt.' }, built.status || 400);
+        }
+
+        if (!isPdf) {
+          return jsonResponse(request, { success: true, receipt: built.receipt, transaction: built.tx });
+        }
+
+        const archived = await getOrArchiveReceiptPdfWorker(built.receipt, built.tx, authCtx.email || 'worker-receipt-pdf');
+        const safeReceiptNo = String(built.receipt.receiptNumber || built.receipt.transactionReference).replace(/[^a-zA-Z0-9._-]/g, '_');
+        const isDownload = url.searchParams.get('download') === 'true' || url.searchParams.get('download') === '1';
+        const headers = new Headers(getCorsHeaders(request));
+        headers.set('Content-Type', 'application/pdf');
+        headers.set('Content-Disposition', `${isDownload ? 'attachment' : 'inline'}; filename="School-Fees-Receipt-${safeReceiptNo}.pdf"`);
+        headers.set('Content-Length', String(archived.bytes.byteLength));
+        headers.set('X-Receipt-Storage', archived.storageProvider);
+        headers.set('Cache-Control', 'private, no-store');
+        headers.set('X-Content-Type-Options', 'nosniff');
+        return new Response(archived.bytes, { status: 200, headers });
+      }
+
+      // POST /api/school-fees/initialize-paystack
+      if (request.method === 'POST' && url.pathname === '/api/school-fees/initialize-paystack') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) {
+          return jsonResponse(request, { success: false, error: 'Authentication required to initiate payment.' }, 401);
+        }
+        const body: any = await request.json().catch(() => ({}));
+        const cleanEmail = String(body.email || '').toLowerCase().trim();
+        const expectedAmount = Number(body.amount);
+        if (!cleanEmail || !Number.isFinite(expectedAmount) || expectedAmount <= 0) {
+          return jsonResponse(request, { success: false, error: 'Valid email and positive amount are required.' }, 400);
+        }
+        if (!canAccessAdminFeesWorkerCheck(authCtx) && authCtx.email !== cleanEmail) {
+          return jsonResponse(request, { success: false, error: 'Forbidden: Cannot initiate fee payment for another student.' }, 403);
+        }
+
+        const keyInfo = inspectPaystackKeys(env.PAYSTACK_PUBLIC_KEY, env.PAYSTACK_SECRET_KEY);
+        const secretKey = String(env.PAYSTACK_SECRET_KEY || '').trim();
+        if (!keyInfo.isPaystackConfigured || !secretKey) {
+          return jsonResponse(request, {
+            success: false,
+            code: 'PAYSTACK_NOT_CONFIGURED',
+            keyMode: keyInfo.keyMode,
+            error: keyInfo.diagnosticMessage
+          }, 503);
+        }
+
+        const [allStudents, allUsers, allSchools] = await Promise.all([
+          queryCollectionD1(env.DB, 'students').catch(() => []),
+          queryCollectionD1(env.DB, 'users').catch(() => []),
+          queryCollectionD1(env.DB, 'schools').catch(() => [])
+        ]);
+        const studentDoc = allStudents.find((s: any) => s?.email && String(s.email).toLowerCase().trim() === cleanEmail) || null;
+        const userDoc = allUsers.find((u: any) => u?.email && String(u.email).toLowerCase().trim() === cleanEmail) || null;
+        const identity = resolveSchoolIdentityWorker(allSchools, studentDoc, userDoc, { schoolId: body.schoolId });
+
+        const appDomain = getWorkerAppDomain();
+        const randBytes = new Uint8Array(3);
+        crypto.getRandomValues(randBytes);
+        const suffix = Array.from(randBytes).map((b) => b.toString(16).padStart(2, '0')).join('').toUpperCase();
+        const reference = `TSTH-FEE-${Date.now()}-${suffix}`;
+        const callbackUrl = `${appDomain}/api/paystack/callback?reference=${encodeURIComponent(reference)}`;
+        const schoolIdentifier = identity.isRegisteredSchool ? identity.schoolId : 'tonygists_hub_main';
+        const studentIdentifier = studentDoc?.studentId || userDoc?.regNumber || body.studentId || cleanEmail;
+        const resolvedClassLevel = body.classLevel || studentDoc?.level || userDoc?.level || 'All Classes';
+        const purpose = body.paymentPurpose || 'School Fees Payment';
+
+        const txRecord: Record<string, any> = {
+          id: `tx_${Date.now()}`,
+          reference,
+          applicationIdentifier: APP_IDENTIFIER,
+          appId: APP_IDENTIFIER,
+          schoolId: identity.isRegisteredSchool ? identity.schoolId : undefined,
+          schoolIdentifier,
+          schoolName: identity.schoolName,
+          studentIdentifier,
+          studentEmail: cleanEmail,
+          studentName: studentDoc?.fullName || userDoc?.name || body.studentName || 'Student',
+          classLevel: resolvedClassLevel,
+          academicSession: body.academicSession || '2025/2026',
+          term: body.term || 'First Term',
+          paymentPurpose: purpose,
+          expectedAmount,
+          amountPaid: expectedAmount,
+          amount: expectedAmount,
+          currency: 'NGN',
+          status: 'pending',
+          paymentMethod: 'paystack',
+          paymentType: body.paymentType || 'full',
+          items: Array.isArray(body.items) ? body.items : undefined,
+          callbackUrl,
+          createdAt: new Date().toISOString()
+        };
+
+        const paystackRes = await fetch('https://api.paystack.co/transaction/initialize', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${secretKey}`,
+            'Content-Type': 'application/json'
+          },
+          body: JSON.stringify({
+            email: cleanEmail,
+            amount: Math.round(expectedAmount * 100),
+            reference,
+            callback_url: callbackUrl,
+            metadata: {
+              application_identifier: APP_IDENTIFIER,
+              app_id: APP_IDENTIFIER,
+              app_name: 'Tonygists Smart Test Hub',
+              school_identifier: schoolIdentifier,
+              student_identifier: studentIdentifier,
+              student_email: cleanEmail,
+              student_name: txRecord.studentName,
+              payment_purpose: purpose,
+              expected_amount: expectedAmount,
+              academic_session: txRecord.academicSession,
+              term: txRecord.term,
+              class_level: txRecord.classLevel,
+              callback_url: callbackUrl,
+              custom_fields: [
+                { display_name: 'Application', variable_name: 'application_identifier', value: APP_IDENTIFIER },
+                { display_name: 'School ID', variable_name: 'school_identifier', value: schoolIdentifier },
+                { display_name: 'Student ID', variable_name: 'student_identifier', value: studentIdentifier },
+                { display_name: 'Payment Purpose', variable_name: 'payment_purpose', value: purpose }
+              ]
+            }
+          })
+        });
+        const paystackData: any = await paystackRes.json().catch(() => ({}));
+        if (!paystackRes.ok || !paystackData?.status || !paystackData?.data?.authorization_url) {
+          return jsonResponse(request, {
+            success: false,
+            error: paystackData?.message || 'Unable to initialize Paystack transaction.'
+          }, 400);
+        }
+
+        await saveTxD1(txRecord);
+        return jsonResponse(request, {
+          success: true,
+          authorizationUrl: paystackData.data.authorization_url,
+          reference,
+          accessCode: paystackData.data.access_code,
+          callbackUrl,
+          mode: keyInfo.keyMode
+        });
+      }
+
+      // GET/POST /api/paystack/callback & aliases
+      if (
+        (request.method === 'GET' || request.method === 'POST') &&
+        new Set([
+          '/api/paystack/callback',
+          '/api/school-fees/callback',
+          '/api/school-fees/verify-callback',
+          '/api/paystack/verify',
+          '/api/payment/callback'
+        ]).has(url.pathname)
+      ) {
+        let body: any = {};
+        if (request.method === 'POST') {
+          body = await request.json().catch(() => ({}));
+        }
+        const reference = String(
+          url.searchParams.get('reference') ||
+          url.searchParams.get('trxref') ||
+          url.searchParams.get('trx_ref') ||
+          body?.reference ||
+          body?.trxref ||
+          ''
+        ).trim();
+        if (!reference) {
+          return new Response('Missing transaction reference.', { status: 400 });
+        }
+        const result = await verifyAndProcessPaystackPaymentWorker(reference);
+        if ((request.headers.get('Accept') || '').includes('application/json') || url.searchParams.get('format') === 'json') {
+          return jsonResponse(request, {
+            success: result.success,
+            verified: result.success,
+            tx: result.tx,
+            message: result.message
+          }, result.success ? 200 : 400);
+        }
+        const html = renderPaymentResultHtml({
+          success: Boolean(result.success),
+          reference,
+          receiptNumber: result.tx?.receiptNumber,
+          amountPaid: Number(result.tx?.amountPaid || result.tx?.amount || 0),
+          currency: result.tx?.currency || 'NGN',
+          message: result.message
+        });
+        return new Response(html, {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
+        });
+      }
+
+      // GET /api/paystack/webhook, /api/paystack/shared-webhook, /api/school-fees/paystack-webhook (Diagnostics)
+      if (
+        request.method === 'GET' &&
+        new Set([
+          '/api/paystack/webhook',
+          '/api/paystack/shared-webhook',
+          '/api/school-fees/paystack-webhook'
+        ]).has(url.pathname)
+      ) {
+        const appDomain = getWorkerAppDomain();
+        const forwardTargets = parseForwardWebhookUrls(
+          env.PAYSTACK_SHARED_WEBHOOK_FORWARD_URLS || env.OTHER_APP_WEBHOOKS
+        );
+        const keyInfo = inspectPaystackKeys(env.PAYSTACK_PUBLIC_KEY, env.PAYSTACK_SECRET_KEY);
+        const activeBucketName = getActiveBucketName();
+        const r2Ready = Boolean(r2);
+
+        let apiCheck: { reachable: boolean; verified: boolean; statusCode?: number; error?: string } = {
+          reachable: false,
+          verified: false,
+          error: keyInfo.diagnosticMessage
+        };
+        if (keyInfo.isPaystackConfigured && env.PAYSTACK_SECRET_KEY) {
+          apiCheck = await verifyPaystackLiveConnection(String(env.PAYSTACK_SECRET_KEY).trim());
+        }
+
+        const isLiveActive = keyInfo.isLiveKeysPresent && apiCheck.verified;
+        const paystackStatusLabel = isLiveActive
+          ? 'PAYSTACK LIVE MODE – ACTIVE & CONNECTED'
+          : keyInfo.keyMode === 'live' && !apiCheck.verified
+          ? 'Live Keys Present – Verification Failed'
+          : keyInfo.keyMode === 'test' && apiCheck.verified
+          ? 'Test Mode – Connected'
+          : keyInfo.keyMode === 'mismatch'
+          ? 'Key Mode Mismatch'
+          : keyInfo.keyMode === 'incomplete'
+          ? 'Incomplete Paystack Keys'
+          : keyInfo.keyMode === 'invalid'
+          ? 'Invalid Paystack Key Format'
+          : 'Paystack Keys Not Configured';
+
+        return jsonResponse(request, {
+          status: true,
+          active: isLiveActive || (keyInfo.keyMode === 'test' && apiCheck.verified),
+          service: 'Tonygists Smart Test Hub - Paystack Multi-App Gateway',
+          applicationIdentifier: APP_IDENTIFIER,
+          appDomain,
+          routes: {
+            callbackUrl: `${appDomain}/api/paystack/callback`,
+            primaryWebhookUrl: `${appDomain}/api/paystack/webhook`,
+            sharedWebhookUrl: `${appDomain}/api/paystack/shared-webhook`,
+            alternativeWebhookUrl: `${appDomain}/api/school-fees/paystack-webhook`
+          },
+          sharedWebhookArchitecture: {
+            paystackDashboardWebhook: `${appDomain}/api/paystack/webhook`,
+            forwardingConfigured: forwardTargets.length > 0,
+            forwardingTargetsCount: forwardTargets.length,
+            guarantee: 'Every transaction explicitly binds this application domain as callback_url to prevent collision across apps.',
+            serverSideVerification: 'All transactions are verified server-side with Paystack before generating Cloudflare R2 receipts.'
+          },
+          referencePrefixes: ['TSTH-FEE-*', 'TGH-FEE-*', 'TG-FEE-*'],
+          keyMode: keyInfo.keyMode,
+          publicKeyHint: keyInfo.publicKeyHint,
+          isPaystackConfigured: keyInfo.isPaystackConfigured,
+          isLiveKeysPresent: keyInfo.isLiveKeysPresent,
+          isLiveVerified: isLiveActive,
+          paystackStatusLabel,
+          diagnosticMessage: isLiveActive
+            ? 'Live Paystack credentials verified against Paystack API.'
+            : apiCheck.error || keyInfo.diagnosticMessage,
+          isR2Configured: r2Ready,
+          r2BucketName: r2Ready ? activeBucketName : undefined,
+          r2StatusLabel: r2Ready ? 'Cloudflare R2 Connected' : 'R2 Binding Missing',
+          timestamp: new Date().toISOString()
+        });
+      }
+
+      // POST /api/paystack/webhook, /api/paystack/shared-webhook, /api/school-fees/paystack-webhook
+      if (
+        request.method === 'POST' &&
+        new Set([
+          '/api/paystack/webhook',
+          '/api/paystack/shared-webhook',
+          '/api/school-fees/paystack-webhook'
+        ]).has(url.pathname)
+      ) {
+        const secret = String(env.PAYSTACK_SECRET_KEY || '').trim();
+        const signature = String(request.headers.get('x-paystack-signature') || '').trim();
+        if (!secret) {
+          return jsonResponse(request, { status: false, message: 'PAYSTACK_SECRET_KEY is not configured.' }, 503);
+        }
+        if (!signature) {
+          return jsonResponse(request, { status: false, message: 'Missing Paystack webhook signature.' }, 401);
+        }
+        const rawBody = await request.text();
+        const expectedSig = await hmacSha512HexWeb(secret, rawBody);
+        if (!timingSafeEqualHex(expectedSig, signature)) {
+          return jsonResponse(request, { status: false, message: 'Invalid Paystack webhook signature.' }, 401);
+        }
+        let event: any = null;
+        try {
+          event = JSON.parse(rawBody);
+        } catch {
+          return jsonResponse(request, { status: false, message: 'Invalid JSON webhook payload.' }, 400);
+        }
+        let handledByThisApp = false;
+        if (event?.event === 'charge.success') {
+          const data = event.data || {};
+          const reference = String(data.reference || '').trim();
+          const meta = data.metadata || {};
+          const existingTx = reference ? await findTxD1(reference) : null;
+          const belongsToThisApp =
+            reference.startsWith('TSTH-') ||
+            reference.startsWith('TGH-') ||
+            reference.startsWith('TG-') ||
+            meta.app_id === APP_IDENTIFIER ||
+            meta.application_identifier === APP_IDENTIFIER ||
+            Boolean(existingTx);
+          if (belongsToThisApp && reference) {
+            handledByThisApp = true;
+            await verifyAndProcessPaystackPaymentWorker(reference);
+          }
+
+          const forwardTargets = parseForwardWebhookUrls(
+            env.PAYSTACK_SHARED_WEBHOOK_FORWARD_URLS || env.OTHER_APP_WEBHOOKS
+          );
+          if (forwardTargets.length > 0) {
+            const forwardWork = Promise.allSettled(
+              forwardTargets.map((targetUrl) =>
+                fetch(targetUrl, {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'x-paystack-signature': signature
+                  },
+                  body: rawBody
+                })
+              )
+            );
+            if (ctx && typeof ctx.waitUntil === 'function') {
+              ctx.waitUntil(forwardWork);
+            }
+          }
+        }
+        return jsonResponse(request, {
+          status: true,
+          received: true,
+          service: APP_IDENTIFIER,
+          handledByThisApp
+        });
       }
 
       if (request.method === 'GET' && url.pathname.startsWith('/api/school-fees/student/')) {
@@ -5062,9 +6191,85 @@ export default {
 
       if (request.method === 'GET' && url.pathname === '/api/school-fees/admin/transactions') {
         const authCtx = await resolveWorkerAuthContext(request, env);
-        if (!authCtx?.isAdmin) return jsonResponse(request, { success: false, error: 'Admin access required.' }, 403);
-        const allTx = await queryCollectionD1(env.DB, 'feeTransactions');
-        return jsonResponse(request, { success: true, transactions: allTx });
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        if (!canAccessAdminFeesWorkerCheck(authCtx)) return jsonResponse(request, { success: false, error: 'Administrator permission required.' }, 403);
+        const [allTx, allStudents, allUsers, allSchools] = await Promise.all([
+          queryCollectionD1(env.DB, 'feeTransactions').catch(() => []),
+          queryCollectionD1(env.DB, 'students').catch(() => []),
+          queryCollectionD1(env.DB, 'users').catch(() => []),
+          queryCollectionD1(env.DB, 'schools').catch(() => [])
+        ]);
+        let totalCollected = 0;
+        const transactions: any[] = [];
+        for (const v of allTx) {
+          if (!v) continue;
+          const vEmail = String(v.studentEmail || '').toLowerCase().trim();
+          const stuDoc = allStudents.find((s: any) => s?.email && String(s.email).toLowerCase().trim() === vEmail) || null;
+          const usrDoc = allUsers.find((u: any) => u?.email && String(u.email).toLowerCase().trim() === vEmail) || null;
+          const identity = resolveSchoolIdentityWorker(allSchools, stuDoc, usrDoc, v);
+          if (!authCtx.isSuperAdmin && authCtx.schoolId) {
+            const effSchool = identity.schoolId || identity.structureSchoolId;
+            if (effSchool && effSchool !== authCtx.schoolId) continue;
+          }
+          const resolvedName = v.studentName && v.studentName.toLowerCase() !== 'student candidate'
+            ? v.studentName
+            : (stuDoc?.fullName || usrDoc?.name || v.studentName || 'Student');
+          transactions.push({
+            ...v,
+            studentName: resolvedName,
+            classLevel: v.classLevel || stuDoc?.level || usrDoc?.level || 'N/A',
+            schoolName: identity.schoolName,
+            amountPaid: Number(v.amountPaid ?? v.amount ?? 0),
+            receiptPdfUrl: v.reference ? `/api/school-fees/receipt/${encodeURIComponent(String(v.reference))}/pdf` : v.receiptPdfUrl
+          });
+          if (isSuccessfulFeeTx(v)) {
+            totalCollected += Number(v.amountPaid ?? v.amount ?? 0);
+          }
+        }
+        transactions.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+        return jsonResponse(request, {
+          success: true,
+          totalCollected,
+          totalCount: transactions.length,
+          transactions
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/school-fees/admin/reconcile') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        if (!canAccessAdminFeesWorkerCheck(authCtx)) return jsonResponse(request, { success: false, error: 'Administrator permission required.' }, 403);
+        const allTx = await queryCollectionD1(env.DB, 'feeTransactions').catch(() => []);
+        let reconciledCount = 0;
+        const errors: any[] = [];
+        for (const v of allTx) {
+          if (v && v.status === 'pending' && v.reference) {
+            const result = await verifyAndProcessPaystackPaymentWorker(String(v.reference));
+            if (result.success) reconciledCount++;
+            else errors.push({ reference: v.reference, message: result.message });
+          }
+        }
+        return jsonResponse(request, { success: true, reconciledCount, errors });
+      }
+
+      if (
+        (request.method === 'DELETE' || request.method === 'PUT') &&
+        url.pathname.startsWith('/api/school-fees/admin/transaction/')
+      ) {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        if (!canAccessAdminFeesWorkerCheck(authCtx)) return jsonResponse(request, { success: false, error: 'Administrator permission required.' }, 403);
+        const txRef = decodeURIComponent(url.pathname.replace('/api/school-fees/admin/transaction/', '')).trim();
+        const found = await findTxD1(txRef);
+        if (!found) return jsonResponse(request, { success: false, error: 'Transaction not found.' }, 404);
+        if (request.method === 'DELETE') {
+          await env.DB.prepare('DELETE FROM fee_transactions WHERE reference = ? OR id = ?').bind(found.reference, found.id).run();
+          await deleteDocD1(env.DB, `feeTransactions/${found.reference}`).catch(() => {});
+          return jsonResponse(request, { success: true });
+        }
+        const patch: any = await request.json().catch(() => ({}));
+        await saveTxD1({ ...found, ...patch });
+        return jsonResponse(request, { success: true });
       }
 
       // -------------------------------------------------------------

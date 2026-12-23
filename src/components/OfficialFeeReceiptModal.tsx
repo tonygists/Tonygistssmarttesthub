@@ -499,7 +499,7 @@ function CertifiedPdfPreviewPane({
   const storageLabel =
     storageProvider === 'cloudflare-r2'
       ? 'Cloudflare R2 Archival Copy'
-      : 'Verified PDF Archival Copy';
+      : 'On-Demand Verified PDF Copy';
 
   return (
     <div className="max-w-3xl mx-auto space-y-3">
@@ -570,6 +570,7 @@ export default function OfficialFeeReceiptModal({
   const [pdfStorageProvider, setPdfStorageProvider] = useState<string>('cloudflare-r2');
   const [pdfLoading, setPdfLoading] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
+  const [pdfDownloadError, setPdfDownloadError] = useState<string | null>(null);
   const autoPrintedRef = useRef<string | null>(null);
 
   useEffect(() => {
@@ -587,6 +588,7 @@ export default function OfficialFeeReceiptModal({
     setError(null);
     setPdfBytes(null);
     setPdfError(null);
+    setPdfDownloadError(null);
     setActiveTab('receipt');
 
     fetchOfficialReceipt(reference)
@@ -701,13 +703,14 @@ export default function OfficialFeeReceiptModal({
     if (!reference) return;
     try {
       setDownloadingPdf(true);
+      setPdfDownloadError(null);
       await downloadOfficialReceiptPdf(
         reference,
         receipt?.receiptNumber || reference,
         pdfBytes || undefined
       );
     } catch (err: any) {
-      setError(err?.message || 'Unable to download PDF receipt.');
+      setPdfDownloadError(err?.message || 'Unable to download PDF receipt.');
     } finally {
       setDownloadingPdf(false);
     }
@@ -803,7 +806,22 @@ export default function OfficialFeeReceiptModal({
           </div>
 
           {/* Isolated Receipt / PDF Preview Body */}
-          <div className="flex-1 overflow-y-auto p-3 sm:p-6">
+          <div className="flex-1 overflow-y-auto p-3 sm:p-6 space-y-3">
+            {pdfDownloadError && (
+              <div className="max-w-3xl mx-auto p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 text-rose-600" />
+                  <span>{pdfDownloadError}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setPdfDownloadError(null)}
+                  className="text-rose-600 hover:text-rose-800 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
             {loading ? (
               <div className="bg-white rounded-xl border border-slate-200 p-12 text-center space-y-3 max-w-md mx-auto">
                 <RotateCw className="w-8 h-8 animate-spin text-indigo-600 mx-auto" />

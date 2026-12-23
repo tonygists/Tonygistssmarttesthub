@@ -9637,9 +9637,100 @@ Answer: A`}
                   </div>
                 </div>
 
-                {/* Attendance Register Table */}
+                {/* Attendance Register Table (Mobile Cards + Desktop Table) */}
                 <div className="bg-white rounded-2xl border border-neutral-200 shadow-sm overflow-hidden">
-                  <div className="overflow-x-auto">
+                  {/* Mobile Card Layout (Zero horizontal scrolling) */}
+                  <div className="md:hidden divide-y divide-neutral-100" id="list-attendance-mobile">
+                    {filteredAttendance.map((att) => {
+                      const isStaff = att.userType === 'staff' || att.role === 'staff';
+                      const idValue = att.staffId || att.regNumber || (isStaff ? 'Staff' : (att.studentId || 'N/A'));
+                      const statusLabel = (att.status || att.action || 'PRESENT').toUpperCase();
+                      const clockInLabel = att.signInTime
+                        ? new Date(att.signInTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+                        : 'N/A';
+                      const clockOutLabel = att.signOutTime
+                        ? new Date(att.signOutTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+                        : null;
+
+                      return (
+                        <div key={att.id} className="p-4 space-y-3">
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <div className={`w-9 h-9 rounded-xl flex items-center justify-center font-bold text-xs shrink-0 ${
+                                isStaff ? 'bg-emerald-100 text-emerald-800' : 'bg-blue-100 text-blue-800'
+                              }`}>
+                                {isStaff ? <Briefcase className="w-4 h-4" /> : <User className="w-4 h-4" />}
+                              </div>
+                              <div className="min-w-0">
+                                <span className="font-bold text-neutral-900 text-sm block break-words">{att.studentName || 'Unnamed User'}</span>
+                                <span className={`inline-block text-[10px] font-black uppercase px-1.5 py-0.5 rounded mt-0.5 ${
+                                  isStaff ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-blue-50 text-blue-700 border border-blue-200'
+                                }`}>
+                                  {isStaff ? 'Staff Member' : 'Student'}
+                                </span>
+                              </div>
+                            </div>
+
+                            <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 shrink-0 whitespace-nowrap">
+                              <span className="h-1.5 w-1.5 rounded-full bg-emerald-600 animate-pulse"></span>
+                              {statusLabel}
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-x-3 gap-y-2 text-xs bg-slate-50/80 rounded-xl p-3 border border-slate-100">
+                            <div className="col-span-2">
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Email</span>
+                              <span className="font-mono text-[11px] text-neutral-700 break-all">{att.studentEmail || 'N/A'}</span>
+                            </div>
+                            <div>
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">ID / Reg No</span>
+                              <span className="font-mono font-bold text-slate-800 break-all">{idValue}</span>
+                            </div>
+                            <div>
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Department / Position</span>
+                              <span className="font-semibold text-neutral-800 block">{att.department || (isStaff ? 'General Staff' : 'Student')}</span>
+                              {att.jobPosition && (
+                                <span className="text-[10px] text-neutral-500 block">{att.jobPosition}</span>
+                              )}
+                            </div>
+                            <div>
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Marked Date</span>
+                              <span className="font-mono text-neutral-700 whitespace-nowrap">{att.date || 'N/A'}</span>
+                            </div>
+                            <div>
+                              <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Clock-in Time</span>
+                              <span className="font-mono font-semibold text-neutral-800 whitespace-nowrap">{clockInLabel}</span>
+                            </div>
+                            {clockOutLabel && (
+                              <div className="col-span-2">
+                                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">Clock-out Time</span>
+                                <span className="font-mono font-semibold text-neutral-800 whitespace-nowrap">{clockOutLabel}</span>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                    {filteredAttendance.length === 0 && (
+                      <div className="text-center py-10 px-4 text-neutral-400 text-xs font-mono space-y-3">
+                        <div>
+                          No attendance check-ins found for {showAllAttendanceDates ? 'the selected filters' : attendanceDate}.
+                        </div>
+                        {!showAllAttendanceDates && attendance.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => setShowAllAttendanceDates(true)}
+                            className="px-4 py-2 rounded-lg bg-slate-900 text-white font-sans font-semibold text-xs hover:bg-slate-800 transition cursor-pointer"
+                          >
+                            Show All {attendance.length} Restored Attendance Records
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Desktop Table Layout */}
+                  <div className="hidden md:block overflow-x-auto">
                     <table className="w-full text-left text-sm" id="table-attendance">
                       <thead>
                         <tr className="border-b border-neutral-100 text-neutral-500 font-semibold bg-slate-50/80 text-xs">
@@ -9685,36 +9776,36 @@ Answer: A`}
                                 )}
                               </td>
                               <td className="py-3.5 px-4">
-                                  <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200">
-                                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-600 animate-pulse"></span>
-                                    {(att.status || att.action || 'PRESENT').toUpperCase()}
-                                  </span>
-                                </td>
-                                <td className="py-3.5 px-4 text-neutral-500 font-mono text-xs">{att.date}</td>
-                                <td className="py-3.5 px-4 text-neutral-700 font-mono text-xs font-semibold">
-                                  {att.signInTime ? new Date(att.signInTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'N/A'}
-                                </td>
-                              </tr>
-                            );
-                          })}
-                          {filteredAttendance.length === 0 && (
-                            <tr>
-                              <td colSpan={7} className="text-center py-12 text-neutral-400 text-xs font-mono space-y-3">
-                                <div>
-                                  No attendance check-ins found for {showAllAttendanceDates ? 'the selected filters' : attendanceDate}.
-                                </div>
-                                {!showAllAttendanceDates && attendance.length > 0 && (
-                                  <button
-                                    type="button"
-                                    onClick={() => setShowAllAttendanceDates(true)}
-                                    className="px-4 py-2 rounded-lg bg-slate-900 text-white font-sans font-semibold text-xs hover:bg-slate-800 transition cursor-pointer"
-                                  >
-                                    Show All {attendance.length} Restored Attendance Records
-                                  </button>
-                                )}
+                                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-800 border border-emerald-200 whitespace-nowrap">
+                                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-600 animate-pulse"></span>
+                                  {(att.status || att.action || 'PRESENT').toUpperCase()}
+                                </span>
+                              </td>
+                              <td className="py-3.5 px-4 text-neutral-500 font-mono text-xs whitespace-nowrap">{att.date}</td>
+                              <td className="py-3.5 px-4 text-neutral-700 font-mono text-xs font-semibold whitespace-nowrap">
+                                {att.signInTime ? new Date(att.signInTime).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'N/A'}
                               </td>
                             </tr>
-                          )}
+                          );
+                        })}
+                        {filteredAttendance.length === 0 && (
+                          <tr>
+                            <td colSpan={7} className="text-center py-12 text-neutral-400 text-xs font-mono space-y-3">
+                              <div>
+                                No attendance check-ins found for {showAllAttendanceDates ? 'the selected filters' : attendanceDate}.
+                              </div>
+                              {!showAllAttendanceDates && attendance.length > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => setShowAllAttendanceDates(true)}
+                                  className="px-4 py-2 rounded-lg bg-slate-900 text-white font-sans font-semibold text-xs hover:bg-slate-800 transition cursor-pointer"
+                                >
+                                  Show All {attendance.length} Restored Attendance Records
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                        )}
                       </tbody>
                     </table>
                   </div>
@@ -14915,15 +15006,15 @@ Answer: A`}
         )}
 
         {/* Footer Status Bar with active DB metrics */}
-        <footer className="h-8 bg-slate-100 border-t border-slate-200 flex items-center justify-between px-6 text-[10px] text-slate-500 flex-shrink-0">
-          <div className="flex space-x-4">
-            <span className="flex items-center">
-              <span className={`w-1.5 h-1.5 rounded-full mr-2 ${dbSyncWarning || restoreError || backendHealthOk === false ? 'bg-amber-500' : 'bg-green-500 animate-pulse'}`}></span>
+        <footer className="min-h-8 py-1.5 bg-slate-100 border-t border-slate-200 flex flex-col sm:flex-row items-center justify-between gap-1 sm:gap-4 px-3 sm:px-6 text-[10px] text-slate-500 flex-shrink-0 text-center sm:text-left">
+          <div className="flex flex-wrap items-center justify-center sm:justify-start gap-x-3 gap-y-0.5">
+            <span className="flex items-center whitespace-nowrap">
+              <span className={`w-1.5 h-1.5 rounded-full mr-1.5 shrink-0 ${dbSyncWarning || restoreError || backendHealthOk === false ? 'bg-amber-500' : 'bg-green-500 animate-pulse'}`}></span>
               <span>{dbSyncWarning || restoreError || backendHealthOk === false ? 'Database Sync Interrupted' : 'DB Connection: Optimal'}</span>
             </span>
-            <span>{dbSyncWarning || backendHealthOk === false ? 'Awaiting API Recovery' : 'Sync: Live'}</span>
+            <span className="whitespace-nowrap">{dbSyncWarning || backendHealthOk === false ? 'Awaiting API Recovery' : 'Sync: Live'}</span>
           </div>
-          <div>
+          <div className="leading-snug pr-0 sm:pr-14">
             Tonygists Smart Test Hub (STH) • © Tonygists Media and Tech Hub
           </div>
         </footer>
