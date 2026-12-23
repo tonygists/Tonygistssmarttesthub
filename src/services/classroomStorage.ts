@@ -13,9 +13,19 @@ import {
 } from '../firebase';
 import { LiveClassroom } from '../types';
 import { getAuthHeaders } from './firestore-adapter';
+import {
+  extractClassroomLookupKey,
+  matchesClassroomIdentifier,
+  normalizeClassroomRecord,
+  isSimulationClassroomRecord,
+  checkClassroomJoinAccess,
+  type ClassroomValidationState,
+  type NormalizedClassroom
+} from '../utils/classroomHelpers';
 
 const STORAGE_KEY = 'tg_virtual_classrooms_v1';
 const TOMBSTONES_KEY = 'tg_deleted_classrooms_v1';
+const LOOKUP_TIMEOUT_MS = 6000;
 
 export interface ClassroomTombstone {
   classroomId: string;
@@ -25,18 +35,60 @@ export interface ClassroomTombstone {
   isDeleted: boolean;
 }
 
+export interface ClassroomValidationResult {
+  success: boolean;
+  valid: boolean;
+  state: ClassroomValidationState | 'network_error';
+  isDeleted: boolean;
+  reason?: string;
+  classroom: LiveClassroom | null;
+  realtimeConfigured?: boolean;
+  networkError?: boolean;
+}
+
+export interface ClassroomAnalyticsResponse {
+  success: boolean;
+  total: number;
+  liveNow: number;
+  scheduled: number;
+  completed: number;
+  cancelled: number;
+  totalParticipants: number;
+  classrooms: LiveClassroom[];
+  realtimeConfigured?: boolean;
+  timestamp?: string;
+}
+
+async function fetchWithTimeout(url: string, init?: RequestInit, timeoutMs = LOOKUP_TIMEOUT_MS): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function withTimeout<T>(promise: Promise<T>, timeoutMs = LOOKUP_TIMEOUT_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error('Lookup timeout')), timeoutMs);
+    promise.then(
+      (v) => {
+        clearTimeout(timer);
+        resolve(v);
+      },
+      (e) => {
+        clearTimeout(timer);
+        reject(e);
+      }
+    );
+  });
+}
+
 export const DEFAULT_SEED_CLASSROOMS: LiveClassroom[] = [];
 
-const SIMULATION_IDS = new Set(['cls_k0xlk2a', 'cls_bio720x', 'cls_xc45jqr', 'CLS-9844', 'CLS-4210', 'CLS-XC45']);
-
 export function isSimulationClassroom(c: any): boolean {
-  if (!c) return false;
-  const id = (c.id || c.classroomId || '').toLowerCase();
-  const code = (c.code || c.classroomCode || '').toUpperCase();
-  if (SIMULATION_IDS.has(id) || SIMULATION_IDS.has(code)) return true;
-  if (id === 'cls_k0xlk2a' || id === 'cls_bio720x' || id === 'cls_xc45jqr') return true;
-  if (code === 'CLS-9844' || code === 'CLS-4210' || code === 'CLS-XC45') return true;
-  return false;
+  return isSimulationClassroomRecord(c);
 }
 
 export function cleanObject<T extends Record<string, any>>(obj: T): T {
@@ -58,7 +110,7 @@ export const getStoredTombstones = (): ClassroomTombstone[] => {
     const raw = localStorage.getItem(TOMBSTONES_KEY);
     if (!raw) return [];
     return JSON.parse(raw);
-  } catch (err) {
+  } catch {
     return [];
   }
 };
@@ -76,24 +128,19 @@ export const persistTombstoneLocally = (tombstone: ClassroomTombstone) => {
 export const getStoredClassrooms = (): LiveClassroom[] => {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
-      return [];
-    }
+    if (!raw) return [];
     let parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return [];
-    }
+    if (!Array.isArray(parsed)) return [];
 
-    // 1. Get tombstone IDs to exclude deleted items
     const tombstones = getStoredTombstones();
     const tombstoneIds = new Set(tombstones.map(t => t.classroomId));
 
-    // 2. Filter out tombstones, simulation records, and deleted records
-    parsed = parsed.filter((c: LiveClassroom) => 
+    parsed = parsed.filter((c: LiveClassroom) =>
+      c &&
       !isSimulationClassroom(c) &&
-      !c.isDeleted && 
-      c.status !== 'deleted' && 
-      !tombstoneIds.has(c.id) && 
+      !c.isDeleted &&
+      c.status !== 'deleted' &&
+      !tombstoneIds.has(c.id) &&
       !tombstoneIds.has(c.classroomId || '')
     );
 
@@ -127,13 +174,9 @@ export const upsertLocalClassroom = (classroom: LiveClassroom) => {
   persistClassroomsToStorage(updatedList);
 };
 
-/**
- * Normalizes user-entered classroom code to a standard uppercase format (e.g. 'CLS-9844')
- */
 export const normalizeClassroomCode = (raw: string): string => {
   if (!raw) return '';
   let clean = raw.trim().toUpperCase();
-  // Handle space separated like "CLS 9844" -> "CLS-9844"
   if (/^CLS\s+\d+$/i.test(clean)) {
     clean = clean.replace(/\s+/, '-');
   }
@@ -141,202 +184,256 @@ export const normalizeClassroomCode = (raw: string): string => {
 };
 
 /**
- * Single source of truth lookup for both shareable URL / ID (e.g. cls_k0xlk2a) and code (e.g. CLS-9844)
+ * Authoritative server analytics for Admin Panel & dashboards.
+ */
+export const fetchClassroomsAnalytics = async (schoolId?: string): Promise<ClassroomAnalyticsResponse | null> => {
+  try {
+    const authHeaders = await getAuthHeaders(false).catch(() => ({} as Record<string, string>));
+    const qs = schoolId && schoolId !== 'all' ? `?schoolId=${encodeURIComponent(schoolId)}` : '';
+    const res = await fetchWithTimeout(`/api/classrooms/analytics${qs}`, {
+      method: 'GET',
+      headers: authHeaders,
+      cache: 'no-store'
+    }, 8000);
+    if (!res.ok) return null;
+    const data = await res.json().catch(() => null);
+    if (!data || !data.success) return null;
+    return {
+      success: true,
+      total: Number(data.total || 0),
+      liveNow: Number(data.liveNow || 0),
+      scheduled: Number(data.scheduled || 0),
+      completed: Number(data.completed || 0),
+      cancelled: Number(data.cancelled || 0),
+      totalParticipants: Number(data.totalParticipants || 0),
+      classrooms: Array.isArray(data.classrooms)
+        ? data.classrooms.map((c: any) => (normalizeClassroomRecord(c) || c) as LiveClassroom)
+        : [],
+      realtimeConfigured: Boolean(data.realtimeConfigured),
+      timestamp: data.timestamp
+    };
+  } catch (err) {
+    console.warn('Classroom analytics fetch warning:', err);
+    return null;
+  }
+};
+
+/**
+ * Timeout-guarded validation of a classroom link/ID/code.
+ * Checks /api/classrooms/:id/validate first, then bounded Firestore lookup, then local cache.
+ */
+export const validateClassroomLink = async (
+  rawInput: string,
+  user?: {
+    uid?: string;
+    email?: string;
+    role?: string;
+    schoolId?: string;
+    classLevel?: string;
+    isAdmin?: boolean;
+  } | null
+): Promise<ClassroomValidationResult> => {
+  const clean = extractClassroomLookupKey(rawInput);
+  if (!clean) {
+    return {
+      success: false,
+      valid: false,
+      state: 'not_found',
+      isDeleted: false,
+      reason: 'Please enter a valid classroom link or code.',
+      classroom: null
+    };
+  }
+
+  let hadNetworkError = false;
+
+  // 1. Authoritative backend validation endpoint (Express or Cloudflare Worker D1)
+  try {
+    const authHeaders = await getAuthHeaders(false).catch(() => ({} as Record<string, string>));
+    const res = await fetchWithTimeout(`/api/classrooms/${encodeURIComponent(clean)}/validate`, {
+      method: 'GET',
+      headers: authHeaders,
+      cache: 'no-store'
+    }, LOOKUP_TIMEOUT_MS);
+
+    const data = await res.json().catch(() => null);
+    if (data && typeof data === 'object' && 'state' in data) {
+      const normalizedCls = data.classroom ? (normalizeClassroomRecord(data.classroom) as LiveClassroom | null) : null;
+      if (data.isDeleted) {
+        return {
+          success: false,
+          valid: false,
+          state: 'deleted',
+          isDeleted: true,
+          reason: data.reason || 'This classroom has been deleted and is no longer available.',
+          classroom: null,
+          realtimeConfigured: Boolean(data.realtimeConfigured)
+        };
+      }
+      if (normalizedCls) {
+        upsertLocalClassroom(normalizedCls);
+        return {
+          success: true,
+          valid: Boolean(data.valid),
+          state: (data.state || 'live') as ClassroomValidationState,
+          isDeleted: false,
+          reason: data.reason,
+          classroom: normalizedCls,
+          realtimeConfigured: Boolean(data.realtimeConfigured)
+        };
+      }
+      // Server explicitly returned not_found (404) — still check Firestore fallback once in case host wrote only to Firestore
+      if (res.status !== 404) {
+        hadNetworkError = true;
+      }
+    } else if (!res.ok && res.status !== 404) {
+      hadNetworkError = true;
+    }
+  } catch (err) {
+    hadNetworkError = true;
+    console.warn('Classroom validate API unreachable (trying bounded cloud/local lookup):', err);
+  }
+
+  // 2. Bounded Firestore fallback (parallel direct lookups + single fallback scan, all under 6s timeout)
+  try {
+    const directRes = await withTimeout(
+      Promise.allSettled([
+        getDoc(doc(db, 'classrooms', clean)),
+        getDoc(doc(db, 'classroom_tombstones', clean)),
+        getDocs(query(collection(db, 'classrooms'), where('code', '==', clean.toUpperCase())))
+      ]),
+      LOOKUP_TIMEOUT_MS
+    );
+
+    const [docSnapRes, tombSnapRes, codeSnapRes] = directRes;
+    if (tombSnapRes.status === 'fulfilled' && tombSnapRes.value.exists()) {
+      return {
+        success: false,
+        valid: false,
+        state: 'deleted',
+        isDeleted: true,
+        reason: 'This classroom has been deleted and is no longer available.',
+        classroom: null
+      };
+    }
+
+    let foundRaw: any = null;
+    if (docSnapRes.status === 'fulfilled' && docSnapRes.value.exists()) {
+      foundRaw = { id: docSnapRes.value.id, ...docSnapRes.value.data() };
+    } else if (codeSnapRes.status === 'fulfilled' && !codeSnapRes.value.empty) {
+      const first = codeSnapRes.value.docs[0];
+      foundRaw = { id: first.id, ...first.data() };
+    } else {
+      // Single bounded collection check for case/hyphen-insensitive matches
+      const allSnap = await withTimeout(getDocs(collection(db, 'classrooms')), LOOKUP_TIMEOUT_MS);
+      allSnap.forEach((d) => {
+        if (foundRaw) return;
+        const candidate = { id: d.id, ...d.data() };
+        if (matchesClassroomIdentifier(candidate, clean)) {
+          foundRaw = candidate;
+        }
+      });
+    }
+
+    if (foundRaw) {
+      const normalized = normalizeClassroomRecord(foundRaw);
+      const access = checkClassroomJoinAccess({
+        classroom: normalized,
+        isDeleted: Boolean(normalized?.isDeleted || normalized?.status === 'deleted'),
+        user
+      });
+      if (access.state === 'deleted') {
+        return {
+          success: false,
+          valid: false,
+          state: 'deleted',
+          isDeleted: true,
+          reason: access.reason,
+          classroom: null
+        };
+      }
+      if (normalized) {
+        upsertLocalClassroom(normalized as LiveClassroom);
+        return {
+          success: true,
+          valid: access.allowed,
+          state: access.state,
+          isDeleted: false,
+          reason: access.reason,
+          classroom: normalized as LiveClassroom
+        };
+      }
+    }
+  } catch (cloudErr) {
+    hadNetworkError = true;
+    console.warn('Classroom bounded Firestore lookup warning:', cloudErr);
+  }
+
+  // 3. Local Tombstones & Cache fallback
+  const localTombstone = getStoredTombstones().find((t) =>
+    matchesClassroomIdentifier({ id: t.classroomId, code: t.classroomCode }, clean)
+  );
+  if (localTombstone) {
+    return {
+      success: false,
+      valid: false,
+      state: 'deleted',
+      isDeleted: true,
+      reason: 'This classroom has been deleted and is no longer available.',
+      classroom: null
+    };
+  }
+
+  const localMatch = getStoredClassrooms().find((c) => matchesClassroomIdentifier(c, clean));
+  if (localMatch) {
+    const normalized = normalizeClassroomRecord(localMatch) as NormalizedClassroom | null;
+    const access = checkClassroomJoinAccess({
+      classroom: normalized,
+      isDeleted: Boolean(normalized?.isDeleted || normalized?.status === 'deleted'),
+      user
+    });
+    return {
+      success: access.state !== 'deleted',
+      valid: access.allowed,
+      state: access.state,
+      isDeleted: access.state === 'deleted',
+      reason: access.reason,
+      classroom: access.state === 'deleted' ? null : (normalized as LiveClassroom)
+    };
+  }
+
+  if (hadNetworkError) {
+    return {
+      success: false,
+      valid: false,
+      state: 'network_error',
+      isDeleted: false,
+      networkError: true,
+      reason: 'Unable to reach the classroom server right now. Please check your connection and retry.',
+      classroom: null
+    };
+  }
+
+  return {
+    success: false,
+    valid: false,
+    state: 'not_found',
+    isDeleted: false,
+    reason: 'This classroom link or code was not found. Please verify the link or enter a valid classroom code.',
+    classroom: null
+  };
+};
+
+/**
+ * Single source of truth lookup (backwards compatible wrapper over validateClassroomLink).
  */
 export const findClassroomByIdOrCode = async (
   rawInput: string
-): Promise<{ classroom: LiveClassroom | null; isDeleted?: boolean; notFound?: boolean }> => {
-  if (!rawInput || !rawInput.trim()) {
-    return { classroom: null, notFound: true };
-  }
-
-  let clean = rawInput.trim();
-
-  // If a full URL or path was passed (e.g., https://.../classroom/cls_k0xlk2a or /classroom/cls_k0xlk2a or ?classroom=cls_k0xlk2a)
-  if (clean.includes('/classroom/')) {
-    clean = clean.split('/classroom/')[1]?.split('?')[0]?.split('/')[0]?.trim() || clean;
-  } else if (clean.startsWith('classroom/')) {
-    clean = clean.replace(/^classroom\//, '').split('?')[0]?.split('/')[0]?.trim();
-  } else if (clean.includes('?classroom=')) {
-    clean = clean.split('?classroom=')[1]?.split('&')[0]?.trim() || clean;
-  } else if (clean.includes('?classroomId=')) {
-    clean = clean.split('?classroomId=')[1]?.split('&')[0]?.trim() || clean;
-  } else if (clean.includes('?code=')) {
-    clean = clean.split('?code=')[1]?.split('&')[0]?.trim() || clean;
-  }
-
-  // Clean trailing and leading slashes/quotes
-  clean = clean.replace(/^[/"']+|[/"']+$/g, '').trim();
-
-  if (!clean) {
-    return { classroom: null, notFound: true };
-  }
-
-  const normalizedCode = clean.toUpperCase().replace(/\s+/g, '');
-  const normalizedNoHyphen = normalizedCode.replace(/-/g, '');
-
-  // 1. FIRST: Query Shared Server API Endpoint (Instant across all devices, public links, and students)
-  try {
-    const serverRes = await fetch(`/api/classrooms/${encodeURIComponent(clean)}`);
-    if (serverRes.ok) {
-      const serverData = await serverRes.json();
-      if (serverData.success && serverData.classroom) {
-        if (serverData.isDeleted || serverData.classroom.isDeleted || serverData.classroom.status === 'deleted') {
-          return { classroom: null, isDeleted: true };
-        }
-        upsertLocalClassroom(serverData.classroom);
-        return { classroom: serverData.classroom };
-      }
-    }
-  } catch (serverErr) {
-    console.warn('Classroom server API query warning (falling back to cloud/local):', serverErr);
-  }
-
-  // 2. SECOND: Query Cloud Firestore (Authoritative Cloud Layer)
-  try {
-    // 2a. Direct doc lookup in classrooms collection
-    const directDocSnap = await getDoc(doc(db, 'classrooms', clean));
-    if (directDocSnap.exists()) {
-      const data = { id: directDocSnap.id, ...directDocSnap.data() } as LiveClassroom;
-      if (data.isDeleted || data.status === 'deleted') {
-        return { classroom: null, isDeleted: true };
-      }
-      upsertLocalClassroom(data);
-      return { classroom: data };
-    }
-
-    // 1b. Direct doc lookup in classroom_tombstones collection
-    const tombSnap = await getDoc(doc(db, 'classroom_tombstones', clean));
-    if (tombSnap.exists()) {
-      return { classroom: null, isDeleted: true };
-    }
-
-    // 1c. Query by id or classroomId field directly in classrooms collection
-    const qById = query(collection(db, 'classrooms'), where('id', '==', clean));
-    const snapById = await getDocs(qById);
-    if (!snapById.empty) {
-      const data = { id: snapById.docs[0].id, ...snapById.docs[0].data() } as LiveClassroom;
-      if (data.isDeleted || data.status === 'deleted') {
-        return { classroom: null, isDeleted: true };
-      }
-      upsertLocalClassroom(data);
-      return { classroom: data };
-    }
-
-    const qByClassroomId = query(collection(db, 'classrooms'), where('classroomId', '==', clean));
-    const snapByClassroomId = await getDocs(qByClassroomId);
-    if (!snapByClassroomId.empty) {
-      const data = { id: snapByClassroomId.docs[0].id, ...snapByClassroomId.docs[0].data() } as LiveClassroom;
-      if (data.isDeleted || data.status === 'deleted') {
-        return { classroom: null, isDeleted: true };
-      }
-      upsertLocalClassroom(data);
-      return { classroom: data };
-    }
-
-    // 1d. Query by code or classroomCode in classrooms
-    const qByCode = query(collection(db, 'classrooms'), where('code', '==', clean.toUpperCase()));
-    const snapByCode = await getDocs(qByCode);
-    if (!snapByCode.empty) {
-      const data = { id: snapByCode.docs[0].id, ...snapByCode.docs[0].data() } as LiveClassroom;
-      if (data.isDeleted || data.status === 'deleted') {
-        return { classroom: null, isDeleted: true };
-      }
-      upsertLocalClassroom(data);
-      return { classroom: data };
-    }
-
-    const qByClassroomCode = query(collection(db, 'classrooms'), where('classroomCode', '==', clean.toUpperCase()));
-    const snapByClassroomCode = await getDocs(qByClassroomCode);
-    if (!snapByClassroomCode.empty) {
-      const data = { id: snapByClassroomCode.docs[0].id, ...snapByClassroomCode.docs[0].data() } as LiveClassroom;
-      if (data.isDeleted || data.status === 'deleted') {
-        return { classroom: null, isDeleted: true };
-      }
-      upsertLocalClassroom(data);
-      return { classroom: data };
-    }
-
-    // 1e. Check tombstones by classroomCode
-    const qTombByCode = query(collection(db, 'classroom_tombstones'), where('classroomCode', '==', clean.toUpperCase()));
-    const snapTombByCode = await getDocs(qTombByCode);
-    if (!snapTombByCode.empty) {
-      return { classroom: null, isDeleted: true };
-    }
-
-    // 1f. Fallback: Query all classrooms for case-insensitive / space-normalized match
-    const allSnap = await getDocs(collection(db, 'classrooms'));
-    let foundDoc: LiveClassroom | null = null;
-    allSnap.forEach(d => {
-      const dData = { id: d.id, ...d.data() } as LiveClassroom;
-      const matchId = (dData.id && dData.id.toLowerCase() === clean.toLowerCase()) ||
-                      (dData.classroomId && dData.classroomId.toLowerCase() === clean.toLowerCase());
-      const dCode = (dData.code || dData.classroomCode || '').toUpperCase().replace(/\s+/g, '');
-      const dCodeNoHyphen = dCode.replace(/-/g, '');
-      if (matchId || dCode === normalizedCode || dCodeNoHyphen === normalizedNoHyphen) {
-        foundDoc = dData;
-      }
-    });
-
-    if (foundDoc) {
-      const docItem = foundDoc as LiveClassroom;
-      if (docItem.isDeleted || docItem.status === 'deleted') {
-        return { classroom: null, isDeleted: true };
-      }
-      upsertLocalClassroom(docItem);
-      return { classroom: docItem };
-    }
-
-    // 1g. Fallback: Query all tombstones
-    const allTombsSnap = await getDocs(collection(db, 'classroom_tombstones'));
-    let foundTomb = false;
-    allTombsSnap.forEach(d => {
-      const tData = d.data();
-      const matchId = (tData.classroomId && tData.classroomId.toLowerCase() === clean.toLowerCase()) || d.id.toLowerCase() === clean.toLowerCase();
-      const tCode = (tData.classroomCode || '').toUpperCase().replace(/\s+/g, '');
-      const tCodeNoHyphen = tCode.replace(/-/g, '');
-      if (matchId || tCode === normalizedCode || tCodeNoHyphen === normalizedNoHyphen) {
-        foundTomb = true;
-      }
-    });
-
-    if (foundTomb) {
-      return { classroom: null, isDeleted: true };
-    }
-
-  } catch (cloudErr) {
-    console.warn('Classroom lookup cloud query warning:', cloudErr);
-  }
-
-  // 2. SECOND: Check Local Tombstone Records
-  const localTombstones = getStoredTombstones();
-  const tombstoneMatch = localTombstones.find(t => 
-    t.classroomId?.toLowerCase() === clean.toLowerCase() ||
-    (t.classroomCode && t.classroomCode.toUpperCase().replace(/\s+/g, '') === normalizedCode) ||
-    (t.classroomCode && t.classroomCode.toUpperCase().replace(/[-\s]/g, '') === normalizedNoHyphen)
-  );
-  if (tombstoneMatch) {
-    return { classroom: null, isDeleted: true };
-  }
-
-  // 3. THIRD: Check Local Stored Classrooms (Fallback if offline)
-  const localClassrooms = getStoredClassrooms();
-  const localMatch = localClassrooms.find(c => {
-    const matchId = (c.id && c.id.toLowerCase() === clean.toLowerCase()) || 
-                    (c.classroomId && c.classroomId.toLowerCase() === clean.toLowerCase());
-    const cCode = (c.code || c.classroomCode || '').toUpperCase().replace(/\s+/g, '');
-    const cCodeNoHyphen = cCode.replace(/-/g, '');
-    const matchCode = cCode === normalizedCode || cCodeNoHyphen === normalizedNoHyphen;
-    return matchId || matchCode;
-  });
-
-  if (localMatch) {
-    if (localMatch.isDeleted || localMatch.status === 'deleted') {
-      return { classroom: null, isDeleted: true };
-    }
-    return { classroom: localMatch };
-  }
-
+): Promise<{ classroom: LiveClassroom | null; isDeleted?: boolean; notFound?: boolean; networkError?: boolean }> => {
+  const result = await validateClassroomLink(rawInput);
+  if (result.isDeleted) return { classroom: null, isDeleted: true };
+  if (result.classroom) return { classroom: result.classroom };
+  if (result.networkError) return { classroom: null, networkError: true };
   return { classroom: null, notFound: true };
 };
 

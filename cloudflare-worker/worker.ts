@@ -136,6 +136,19 @@ import {
   verifyPaystackLiveConnection,
   type SharedOfficialReceiptData
 } from '../src/utils/schoolFeesReceiptHelpers';
+import {
+  normalizeClassroomRecord,
+  matchesClassroomIdentifier,
+  computeClassroomAnalytics,
+  checkClassroomJoinAccess,
+  deduplicateParticipants,
+  parseCloudflareRealtimeConfig,
+  cfSfuCreateSession,
+  cfSfuNewTracks,
+  cfSfuRenegotiate,
+  cfSfuCloseTracks,
+  isSimulationClassroomRecord
+} from '../src/utils/classroomHelpers';
 
 async function getCoreTableCountsD1(db: D1Database, includeExtended = false): Promise<Record<string, number>> {
   const counts: Record<string, number> = {};
@@ -206,6 +219,8 @@ export interface Env {
   CLOUDFLARE_API_TOKEN?: string;
   CLOUDFLARE_D1_DATABASE_ID?: string;
   CLOUDFLARE_WORKER_URL?: string;
+  CLOUDFLARE_REALTIME_APP_ID?: string;
+  CLOUDFLARE_REALTIME_APP_SECRET?: string;
   SMTP_HOST?: string;
   SMTP_PORT?: string;
   SMTP_USER?: string;
@@ -1176,19 +1191,29 @@ export class ClassroomRoom {
       return jsonResponse(request, { success: true, count: activeList.length, participants: activeList });
     }
 
+    if (request.method === 'GET' && url.pathname.endsWith('/signals')) {
+      const receiverId = url.searchParams.get('receiverId') || '';
+      const since = Number(url.searchParams.get('since') || 0);
+      const filtered = this.signals.filter(
+        (s) => (!receiverId || s.receiverId === receiverId) && (!since || Number(s.createdAt || 0) > since)
+      );
+      return jsonResponse(request, { success: true, signals: filtered });
+    }
+
     if (request.method === 'POST' && url.pathname.endsWith('/broadcast-signal')) {
       const body: any = await request.json();
-      this.signals.push(body);
-      if (this.signals.length > 100) this.signals.shift();
+      const signal = { ...body, createdAt: body.createdAt || Date.now() };
+      this.signals.push(signal);
+      if (this.signals.length > 150) this.signals.shift();
 
       for (const [ws, meta] of this.sessions.entries()) {
-        if (!body.receiverId || meta.participantId === body.receiverId) {
+        if (!signal.receiverId || meta.participantId === signal.receiverId) {
           try {
-            ws.send(JSON.stringify({ type: 'signal', data: body }));
+            ws.send(JSON.stringify({ type: 'signal', data: signal }));
           } catch {}
         }
       }
-      return jsonResponse(request, { success: true });
+      return jsonResponse(request, { success: true, signal });
     }
 
     return jsonResponse(request, { error: 'Not found' }, 404);
@@ -4725,73 +4750,777 @@ export default {
       }
 
       // -------------------------------------------------------------
-      // ROUTE: CLASSROOMS & LIVE SESSIONS
+      // ROUTE: CLASSROOMS, LIVE PRESENCE & CLOUDFLARE REALTIME SFU
       // -------------------------------------------------------------
+      if (url.pathname === '/api/classrooms' || url.pathname.startsWith('/api/classrooms/')) {
+        const cfRealtimeConfig = parseCloudflareRealtimeConfig({
+          CLOUDFLARE_REALTIME_APP_ID: env.CLOUDFLARE_REALTIME_APP_ID,
+          CLOUDFLARE_REALTIME_APP_SECRET: env.CLOUDFLARE_REALTIME_APP_SECRET
+        });
 
-      if (request.method === 'GET' && url.pathname === '/api/classrooms') {
-        const list = await env.DB.prepare('SELECT * FROM classrooms WHERE is_deleted = 0 ORDER BY created_at DESC').all();
-        return jsonResponse(request, { success: true, classrooms: list.results });
-      }
+        const loadAllNormalizedD1Classrooms = async (includeDeleted = false) => {
+          const sql = includeDeleted
+            ? 'SELECT * FROM classrooms ORDER BY created_at DESC'
+            : 'SELECT * FROM classrooms WHERE is_deleted = 0 ORDER BY created_at DESC';
+          const res = await env.DB.prepare(sql).all<any>();
+          return (res.results || [])
+            .map((r: any) => normalizeClassroomRecord(r))
+            .filter((c): c is NonNullable<typeof c> => Boolean(c && !isSimulationClassroomRecord(c)));
+        };
 
-      if (request.method === 'GET' && url.pathname.startsWith('/api/classrooms/')) {
-        const idOrCode = decodeURIComponent(url.pathname.replace('/api/classrooms/', '')).trim();
-        if (url.pathname.endsWith('/live')) {
+        const findNormalizedD1Classroom = async (rawKey: string) => {
+          const clean = String(rawKey || '').trim();
+          if (!clean) return null;
+          const exact = await env.DB.prepare('SELECT * FROM classrooms WHERE id = ? OR UPPER(code) = ? LIMIT 1')
+            .bind(clean, clean.toUpperCase())
+            .first<any>();
+          if (exact) {
+            const norm = normalizeClassroomRecord(exact);
+            if (norm && !isSimulationClassroomRecord(norm)) return norm;
+          }
+          const all = await loadAllNormalizedD1Classrooms(true);
+          return all.find((c) => matchesClassroomIdentifier(c, clean)) || null;
+        };
+
+        const getRoomParticipantsD1 = async (roomId: string) => {
+          try {
+            const rows = await env.DB.prepare(
+              'SELECT * FROM classroom_participants WHERE classroom_id = ? ORDER BY last_seen_at DESC'
+            )
+              .bind(roomId)
+              .all<any>();
+            const parsed = (rows.results || []).map((row: any) => {
+              let meta: Record<string, any> = {};
+              if (row.metadata_json) {
+                try {
+                  meta = JSON.parse(String(row.metadata_json)) || {};
+                } catch {}
+              }
+              return {
+                ...meta,
+                id: row.id,
+                classroomId: row.classroom_id,
+                userId: row.user_id || meta.userId || row.id,
+                userEmail: row.user_email || meta.userEmail || '',
+                userName: row.user_name || meta.userName || 'Participant',
+                userRole: row.role || meta.userRole || 'student',
+                status: row.status || meta.status || 'online',
+                joinedAt: row.joined_at || meta.joinedAt,
+                lastSeenAt: row.last_seen_at || meta.lastSeenAt
+              };
+            });
+            return deduplicateParticipants(parsed);
+          } catch {
+            return [];
+          }
+        };
+
+        const getParticipantCountsMapD1 = async (): Promise<Record<string, number>> => {
+          const counts: Record<string, number> = {};
+          try {
+            const cutoff = new Date(Date.now() - 45_000).toISOString();
+            const rows = await env.DB.prepare(
+              `SELECT * FROM classroom_participants WHERE status NOT IN ('left', 'kicked') AND last_seen_at >= ?`
+            )
+              .bind(cutoff)
+              .all<any>();
+            const byRoom = new Map<string, any[]>();
+            for (const row of rows.results || []) {
+              const rId = String(row.classroom_id || '');
+              if (!rId) continue;
+              let meta: Record<string, any> = {};
+              if (row.metadata_json) {
+                try {
+                  meta = JSON.parse(String(row.metadata_json)) || {};
+                } catch {}
+              }
+              const list = byRoom.get(rId) || [];
+              list.push({
+                ...meta,
+                id: row.id,
+                classroomId: rId,
+                userId: row.user_id || meta.userId || row.id,
+                userEmail: row.user_email || meta.userEmail || '',
+                userName: row.user_name || meta.userName || 'Participant',
+                userRole: row.role || meta.userRole || 'student',
+                status: row.status || meta.status || 'online',
+                joinedAt: row.joined_at || meta.joinedAt,
+                lastSeenAt: row.last_seen_at || meta.lastSeenAt
+              });
+              byRoom.set(rId, list);
+            }
+            for (const [rId, list] of byRoom.entries()) {
+              counts[rId] = deduplicateParticipants(list).length;
+            }
+          } catch {
+            // Table may not yet have rows
+          }
+          return counts;
+        };
+
+        const saveParticipantD1 = async (roomId: string, participant: any) => {
+          const now = new Date().toISOString();
+          const pId = String(participant.id || '').trim();
+          if (!pId) return;
+          const existingRow = await env.DB.prepare('SELECT * FROM classroom_participants WHERE id = ? AND classroom_id = ? LIMIT 1')
+            .bind(pId, roomId)
+            .first<any>()
+            .catch(() => null);
+          let prevMeta: Record<string, any> = {};
+          if (existingRow?.metadata_json) {
+            try {
+              prevMeta = JSON.parse(String(existingRow.metadata_json)) || {};
+            } catch {}
+          }
+          const email = String(participant.userEmail || existingRow?.user_email || '').trim().toLowerCase();
+          const userId = String(participant.userId || existingRow?.user_id || pId).trim();
+          const userName = String(participant.userName || existingRow?.user_name || (email ? email.split('@')[0] : 'Participant'));
+          const role = String(participant.userRole || participant.role || existingRow?.role || 'student');
+          const status = String(participant.status || 'online');
+          const joinedAt = String(existingRow?.joined_at || participant.joinedAt || now);
+          const mergedMeta = {
+            ...prevMeta,
+            ...participant,
+            id: pId,
+            classroomId: roomId,
+            userId,
+            userEmail: email,
+            userName,
+            userRole: role,
+            status,
+            sfuSessionId: participant.sfuSessionId || prevMeta.sfuSessionId,
+            publishedTracks: Array.isArray(participant.publishedTracks)
+              ? participant.publishedTracks
+              : prevMeta.publishedTracks || [],
+            joinedAt,
+            lastSeenAt: now
+          };
+
+          // Ensure classroom row exists before FK insert, or ignore FK mismatch gracefully
+          try {
+            await env.DB.prepare(
+              `INSERT OR REPLACE INTO classroom_participants
+               (id, classroom_id, user_id, user_email, user_name, role, status, joined_at, last_seen_at, metadata_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+              .bind(pId, roomId, userId, email, userName, role, status, joinedAt, now, JSON.stringify(mergedMeta))
+              .run();
+          } catch {
+            // Fallback: avoid failing heartbeat if classroom parent row is still syncing
+          }
+        };
+
+        const checkTombstoneD1 = async (rawKey: string) => {
+          const clean = String(rawKey || '').trim();
+          if (!clean) return null;
+          const tomb = await env.DB.prepare(
+            'SELECT * FROM classroom_tombstones WHERE LOWER(classroom_id) = ? OR UPPER(classroom_code) = ? LIMIT 1'
+          )
+            .bind(clean.toLowerCase(), clean.toUpperCase())
+            .first<any>()
+            .catch(() => null);
+          return tomb || null;
+        };
+
+        // 1. GET /api/classrooms
+        if (request.method === 'GET' && url.pathname === '/api/classrooms') {
+          const includeDeleted = url.searchParams.get('includeDeleted') === 'true';
+          const list = await loadAllNormalizedD1Classrooms(includeDeleted);
+          const counts = await getParticipantCountsMapD1();
+          const enriched = list.map((c) => ({ ...c, connectedCount: counts[c.id] || 0 }));
+          return jsonResponse(request, { success: true, classrooms: enriched });
+        }
+
+        // 2. GET /api/classrooms/analytics
+        if (request.method === 'GET' && url.pathname === '/api/classrooms/analytics') {
+          const authCtx = await resolveWorkerAuthContext(request, env).catch(() => null);
+          const isSuper = Boolean(authCtx?.isSuperAdmin || authCtx?.isAdmin);
+          const schoolScope = isSuper
+            ? String(url.searchParams.get('schoolId') || '').trim()
+            : String(authCtx?.schoolId || '').trim();
+          let list = await loadAllNormalizedD1Classrooms(false);
+          if (schoolScope && schoolScope !== 'all') {
+            list = list.filter((c) => c.schoolId === schoolScope);
+          }
+          const counts = await getParticipantCountsMapD1();
+          const analytics = computeClassroomAnalytics(list, counts);
+          return jsonResponse(request, {
+            success: true,
+            ...analytics,
+            realtimeConfigured: cfRealtimeConfig.configured,
+            timestamp: new Date().toISOString()
+          });
+        }
+
+        // 3. POST /api/classrooms (upsert)
+        if (request.method === 'POST' && url.pathname === '/api/classrooms') {
+          const authCtx = await resolveWorkerAuthContext(request, env);
+          if (!authCtx) {
+            return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+          }
+          if (!authCtx.isAdmin && authCtx.role !== 'staff') {
+            return jsonResponse(request, { success: false, error: 'Staff or Administrator role required to manage classrooms.' }, 403);
+          }
+          const d: any = await request.json().catch(() => ({}));
+          if (!d || !d.title) {
+            return jsonResponse(request, { success: false, error: 'Classroom title is required' }, 400);
+          }
+          const id = String(d.id || d.classroomId || `cls_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 6)}`);
+          const code = String(d.code || d.classroomCode || `CLS-${Math.floor(1000 + Math.random() * 9000)}`).toUpperCase();
+          const payload = {
+            ...d,
+            id,
+            classroomId: id,
+            code,
+            classroomCode: code,
+            staffEmail: d.staffEmail || d.hostEmail || authCtx.email,
+            hostEmail: d.hostEmail || d.staffEmail || authCtx.email,
+            status: d.status || 'scheduled',
+            isDeleted: Boolean(d.isDeleted),
+            updatedAt: new Date().toISOString()
+          };
+          const saved = await upsertDocD1(env.DB, `classrooms/${id}`, payload, true);
+          return jsonResponse(request, { success: true, classroom: normalizeClassroomRecord(saved || payload) });
+        }
+
+        // 4. POST /api/classrooms/sync (batch upsert)
+        if (request.method === 'POST' && url.pathname === '/api/classrooms/sync') {
+          const authCtx = await resolveWorkerAuthContext(request, env);
+          if (!authCtx) {
+            return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+          }
+          if (!authCtx.isAdmin && authCtx.role !== 'staff') {
+            return jsonResponse(request, { success: false, error: 'Staff or Administrator role required.' }, 403);
+          }
+          const body: any = await request.json().catch(() => ({}));
+          const classrooms = Array.isArray(body.classrooms) ? body.classrooms : null;
+          if (!classrooms) {
+            return jsonResponse(request, { success: false, error: 'classrooms array is required' }, 400);
+          }
+          let count = 0;
+          for (const item of classrooms) {
+            if (!item || (!item.id && !item.classroomId && !item.code)) continue;
+            const norm = normalizeClassroomRecord(item);
+            if (!norm || isSimulationClassroomRecord(norm)) continue;
+            await upsertDocD1(env.DB, `classrooms/${norm.id}`, norm, true);
+            count++;
+          }
+          const all = await loadAllNormalizedD1Classrooms(false);
+          return jsonResponse(request, { success: true, count, classrooms: all });
+        }
+
+        // Sub-path parsing for /api/classrooms/:idOrCode/...
+        const restPath = url.pathname.slice('/api/classrooms/'.length);
+        const segments = restPath.split('/').filter(Boolean).map((s) => decodeURIComponent(s));
+        const idOrCode = (segments[0] || '').trim();
+        const sub1 = segments[1] || '';
+        const sub2 = segments[2] || '';
+        const sub3 = segments[3] || '';
+
+        if (!idOrCode) {
+          return jsonResponse(request, { success: false, error: 'Classroom identifier required.' }, 400);
+        }
+
+        // 5. GET /api/classrooms/:idOrCode/live (Durable Object WebSocket)
+        if (sub1 === 'live') {
           if (!env.CLASSROOM_ROOM) {
             return jsonResponse(request, { error: 'Durable Objects not enabled in this environment' }, 501);
           }
-          const roomId = idOrCode.replace('/live', '');
+          const existing = await findNormalizedD1Classroom(idOrCode);
+          const roomId = existing?.id || idOrCode;
           const doId = env.CLASSROOM_ROOM.idFromName(roomId);
           return env.CLASSROOM_ROOM.get(doId).fetch(request);
         }
 
-        const tomb = await env.DB.prepare('SELECT * FROM classroom_tombstones WHERE classroom_id = ? OR classroom_code = ?')
-          .bind(idOrCode, idOrCode.toUpperCase())
-          .first();
-        if (tomb) return jsonResponse(request, { success: true, isDeleted: true, tombstone: tomb });
+        // 6. GET /api/classrooms/:idOrCode/validate
+        if (request.method === 'GET' && sub1 === 'validate') {
+          const authCtx = await resolveWorkerAuthContext(request, env).catch(() => null);
+          const match = await findNormalizedD1Classroom(idOrCode);
+          const tomb = !match ? await checkTombstoneD1(idOrCode) : null;
+          const isDeleted = Boolean(match?.isDeleted || match?.status === 'deleted' || tomb);
+          const access = checkClassroomJoinAccess({
+            classroom: match,
+            isDeleted,
+            user: authCtx
+              ? {
+                  uid: authCtx.uid,
+                  email: authCtx.email,
+                  role: authCtx.role,
+                  schoolId: authCtx.schoolId,
+                  isAdmin: authCtx.isAdmin || authCtx.isSuperAdmin
+                }
+              : null
+          });
+          const activeCount = match ? (await getRoomParticipantsD1(match.id)).length : 0;
+          return jsonResponse(
+            request,
+            {
+              success: Boolean(match) && !isDeleted,
+              valid: access.allowed,
+              state: access.state,
+              isDeleted,
+              reason: access.reason,
+              classroom: match && !isDeleted ? { ...match, connectedCount: activeCount } : null,
+              realtimeConfigured: cfRealtimeConfig.configured
+            },
+            match || isDeleted ? 200 : 404
+          );
+        }
 
-        const cls = await env.DB.prepare('SELECT * FROM classrooms WHERE id = ? OR code = ?')
-          .bind(idOrCode, idOrCode.toUpperCase())
-          .first<any>();
-        if (cls) {
-          if (cls.is_deleted === 1 || cls.status === 'deleted') {
-            return jsonResponse(request, { success: true, isDeleted: true, classroom: cls });
+        // 7. Participants presence: GET/POST /api/classrooms/:id/participants & DELETE .../participants/:pid
+        if (sub1 === 'participants') {
+          const existing = await findNormalizedD1Classroom(idOrCode);
+          const roomId = existing?.id || idOrCode;
+
+          if (request.method === 'GET' && !sub2) {
+            const participants = await getRoomParticipantsD1(roomId);
+            return jsonResponse(request, { success: true, count: participants.length, participants });
           }
-          return jsonResponse(request, { success: true, isDeleted: false, classroom: cls });
-        }
-        return jsonResponse(request, { success: false, error: 'Classroom not found' }, 404);
-      }
 
-      if (request.method === 'POST' && url.pathname === '/api/classrooms') {
-        const authCtx = await resolveWorkerAuthContext(request, env);
-        if (!authCtx) {
-          return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
-        }
-        if (!authCtx.isAdmin && authCtx.role !== 'staff') {
-          return jsonResponse(request, { success: false, error: 'Staff or Administrator role required to manage classrooms.' }, 403);
-        }
-        const d: any = await request.json().catch(() => ({}));
-        const id = d.id || d.classroomId || 'cls_' + Math.random().toString(36).substring(2, 9);
-        const saved = await upsertDocD1(env.DB, `classrooms/${id}`, { ...d, id, hostEmail: d.hostEmail || authCtx.email }, true);
-        return jsonResponse(request, { success: true, classroom: saved });
-      }
+          if (request.method === 'POST' && !sub2) {
+            const participant: any = await request.json().catch(() => ({}));
+            if (!participant || !participant.id) {
+              return jsonResponse(request, { success: false, error: 'Participant id is required' }, 400);
+            }
+            await saveParticipantD1(roomId, participant);
+            const participants = await getRoomParticipantsD1(roomId);
+            return jsonResponse(request, { success: true, count: participants.length, participants });
+          }
 
-      if (request.method === 'DELETE' && url.pathname.startsWith('/api/classrooms/')) {
-        const authCtx = await resolveWorkerAuthContext(request, env);
-        if (!authCtx) {
-          return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+          if (request.method === 'DELETE' && sub2) {
+            await env.DB.prepare('DELETE FROM classroom_participants WHERE classroom_id = ? AND id = ?')
+              .bind(roomId, sub2)
+              .run()
+              .catch(() => {});
+            const participants = await getRoomParticipantsD1(roomId);
+            return jsonResponse(request, { success: true, count: participants.length });
+          }
         }
-        if (!authCtx.isAdmin && authCtx.role !== 'staff') {
-          return jsonResponse(request, { success: false, error: 'Staff or Administrator role required to delete classrooms.' }, 403);
+
+        // 8. Signals relay fallback via Durable Object
+        if (sub1 === 'signals') {
+          if (!env.CLASSROOM_ROOM) {
+            return jsonResponse(request, { success: true, signals: [] });
+          }
+          const existing = await findNormalizedD1Classroom(idOrCode);
+          const roomId = existing?.id || idOrCode;
+          const doId = env.CLASSROOM_ROOM.idFromName(roomId);
+          const stub = env.CLASSROOM_ROOM.get(doId);
+          if (request.method === 'GET') {
+            const forwardUrl = new URL(`https://classroom-do.internal/signals${url.search}`);
+            return stub.fetch(new Request(forwardUrl.toString(), { method: 'GET' }));
+          }
+          if (request.method === 'POST') {
+            const bodyText = await request.text();
+            return stub.fetch(
+              new Request('https://classroom-do.internal/broadcast-signal', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: bodyText
+              })
+            );
+          }
         }
-        const cId = decodeURIComponent(url.pathname.replace('/api/classrooms/', '')).trim();
-        const now = new Date().toISOString();
-        await env.DB.prepare(`UPDATE classrooms SET is_deleted = 1, status = 'deleted', deleted_at = ?, updated_at = ? WHERE id = ?`)
-          .bind(now, now, cId)
-          .run();
-        await env.DB.prepare(`INSERT OR REPLACE INTO classroom_tombstones (classroom_id, classroom_code, deleted_at, is_deleted) VALUES (?, ?, ?, 1)`)
-          .bind(cId, cId, now)
-          .run();
-        return jsonResponse(request, { success: true, message: 'Classroom tombstoned successfully' });
+
+        // 9. Classroom Materials: GET/POST /api/classrooms/:id/materials
+        if (sub1 === 'materials') {
+          const existing = await findNormalizedD1Classroom(idOrCode);
+          const roomId = existing?.id || idOrCode;
+          if (request.method === 'GET') {
+            const rows = await env.DB.prepare(
+              'SELECT * FROM classroom_materials WHERE classroom_id = ? ORDER BY uploaded_at DESC'
+            )
+              .bind(roomId)
+              .all<any>()
+              .catch(() => ({ results: [] }));
+            return jsonResponse(request, { success: true, materials: rows.results || [] });
+          }
+          if (request.method === 'POST') {
+            const authCtx = await resolveWorkerAuthContext(request, env);
+            if (!authCtx || (!authCtx.isAdmin && authCtx.role !== 'staff')) {
+              return jsonResponse(request, { success: false, error: 'Staff or Administrator role required.' }, 403);
+            }
+            const d: any = await request.json().catch(() => ({}));
+            const mId = String(d.id || `mat_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`);
+            const now = new Date().toISOString();
+            await env.DB.prepare(
+              `INSERT OR REPLACE INTO classroom_materials
+               (id, classroom_id, title, description, file_url, file_type, content, linked_exam_id, uploaded_by, uploaded_by_name, uploaded_at, metadata_json)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            )
+              .bind(
+                mId,
+                roomId,
+                String(d.title || 'Classroom Material'),
+                String(d.description || ''),
+                String(d.fileUrl || d.file_url || ''),
+                String(d.fileType || d.file_type || 'note'),
+                String(d.content || ''),
+                String(d.linkedExamId || d.linked_exam_id || ''),
+                authCtx.email || 'host',
+                String(d.uploadedByName || authCtx.email || 'Instructor'),
+                now,
+                JSON.stringify(d)
+              )
+              .run();
+            return jsonResponse(request, { success: true, material: { ...d, id: mId, classroomId: roomId, uploadedAt: now } });
+          }
+        }
+
+        // 10. CLOUDFLARE REALTIME SFU PROXY ROUTES (Backend-only secrets)
+        if (sub1 === 'realtime') {
+          if (request.method === 'GET' && sub2 === 'status') {
+            if (url.searchParams.get('verify') === 'true') {
+              if (!cfRealtimeConfig.configured) {
+                return jsonResponse(request, {
+                  success: true,
+                  provider: cfRealtimeConfig.provider,
+                  configured: false,
+                  liveVerified: false,
+                  diagnosticMessage: cfRealtimeConfig.diagnosticMessage
+                });
+              }
+              const probe = await cfSfuCreateSession(cfRealtimeConfig);
+              if (!probe.ok || !probe.data?.sessionId) {
+                return jsonResponse(
+                  request,
+                  {
+                    success: false,
+                    provider: cfRealtimeConfig.provider,
+                    configured: true,
+                    liveVerified: false,
+                    upstreamStatus: probe.status,
+                    diagnosticMessage: probe.error || 'Cloudflare Realtime credential check failed.'
+                  },
+                  probe.status === 401 || probe.status === 403 ? 502 : probe.status || 502
+                );
+              }
+              return jsonResponse(request, {
+                success: true,
+                provider: cfRealtimeConfig.provider,
+                configured: true,
+                liveVerified: true,
+                diagnosticMessage: 'Cloudflare Realtime SFU live handshake succeeded and API keys are active.'
+              });
+            }
+            return jsonResponse(request, {
+              success: true,
+              provider: cfRealtimeConfig.provider,
+              configured: cfRealtimeConfig.configured,
+              diagnosticMessage: cfRealtimeConfig.diagnosticMessage
+            });
+          }
+
+          if (request.method === 'POST' && sub2 === 'session') {
+            const existing = await findNormalizedD1Classroom(idOrCode);
+            const authCtx = await resolveWorkerAuthContext(request, env).catch(() => null);
+            const body: any = await request.json().catch(() => ({}));
+            const access = checkClassroomJoinAccess({
+              classroom: existing,
+              isDeleted: Boolean(existing?.isDeleted),
+              user: authCtx
+                ? {
+                    uid: authCtx.uid,
+                    email: authCtx.email,
+                    role: authCtx.role,
+                    schoolId: authCtx.schoolId,
+                    isAdmin: authCtx.isAdmin || authCtx.isSuperAdmin
+                  }
+                : { uid: String(body?.participantId || '') }
+            });
+            if (!access.allowed && access.state !== 'scheduled') {
+              return jsonResponse(
+                request,
+                { success: false, error: access.reason },
+                access.state === 'not_found' ? 404 : 403
+              );
+            }
+            if (!cfRealtimeConfig.configured) {
+              return jsonResponse(
+                request,
+                {
+                  success: false,
+                  code: 'REALTIME_NOT_CONFIGURED',
+                  provider: cfRealtimeConfig.provider,
+                  error: cfRealtimeConfig.diagnosticMessage
+                },
+                503
+              );
+            }
+            const created = await cfSfuCreateSession(cfRealtimeConfig);
+            if (!created.ok || !created.data?.sessionId) {
+              return jsonResponse(
+                request,
+                { success: false, error: created.error || 'Unable to create Cloudflare Realtime session.' },
+                created.status || 502
+              );
+            }
+            const participantId = String(body?.participantId || '').trim();
+            if (participantId && existing) {
+              await saveParticipantD1(existing.id, { id: participantId, sfuSessionId: created.data.sessionId });
+            }
+            return jsonResponse(request, {
+              success: true,
+              provider: cfRealtimeConfig.provider,
+              sessionId: created.data.sessionId
+            });
+          }
+
+          if (request.method === 'POST' && sub2 === 'publish') {
+            const existing = await findNormalizedD1Classroom(idOrCode);
+            if (!existing || existing.isDeleted || existing.status === 'deleted') {
+              return jsonResponse(request, { success: false, error: 'Classroom not found.' }, 404);
+            }
+            if (!cfRealtimeConfig.configured) {
+              return jsonResponse(
+                request,
+                { success: false, code: 'REALTIME_NOT_CONFIGURED', error: cfRealtimeConfig.diagnosticMessage },
+                503
+              );
+            }
+            const body: any = await request.json().catch(() => ({}));
+            const { sessionId, sessionDescription, tracks, participantId } = body || {};
+            if (!sessionId || !sessionDescription?.sdp || !Array.isArray(tracks) || tracks.length === 0) {
+              return jsonResponse(
+                request,
+                { success: false, error: 'sessionId, sessionDescription, and tracks are required.' },
+                400
+              );
+            }
+            const sanitizedTracks = tracks
+              .filter((t: any) => t && t.mid && t.trackName)
+              .map((t: any) => ({
+                location: 'local' as const,
+                mid: String(t.mid),
+                trackName: String(t.trackName)
+              }));
+            const sfuRes = await cfSfuNewTracks(cfRealtimeConfig, String(sessionId), {
+              sessionDescription: { type: 'offer', sdp: String(sessionDescription.sdp) },
+              tracks: sanitizedTracks
+            });
+            if (!sfuRes.ok) {
+              return jsonResponse(request, { success: false, error: sfuRes.error }, sfuRes.status || 502);
+            }
+            if (participantId) {
+              const currentList = await getRoomParticipantsD1(existing.id);
+              const current = currentList.find((p) => p.id === String(participantId));
+              const byName = new Map<string, any>();
+              (current?.publishedTracks || []).forEach((t: any) => byName.set(String(t.trackName), t));
+              const now = new Date().toISOString();
+              tracks.forEach((t: any) => {
+                if (!t?.mid || !t?.trackName) return;
+                byName.set(String(t.trackName), {
+                  mid: String(t.mid),
+                  trackName: String(t.trackName),
+                  kind: t.kind === 'audio' ? 'audio' : 'video',
+                  source: t.source === 'screen' ? 'screen' : t.kind === 'audio' ? 'microphone' : 'camera',
+                  enabled: t.enabled !== false,
+                  publishedAt: now
+                });
+              });
+              await saveParticipantD1(existing.id, {
+                ...(current || { id: String(participantId) }),
+                sfuSessionId: String(sessionId),
+                publishedTracks: Array.from(byName.values())
+              });
+            }
+            return jsonResponse(request, {
+              success: true,
+              sessionDescription: sfuRes.data?.sessionDescription,
+              tracks: sfuRes.data?.tracks || [],
+              requiresImmediateRenegotiation: Boolean(sfuRes.data?.requiresImmediateRenegotiation)
+            });
+          }
+
+          if (request.method === 'POST' && sub2 === 'subscribe') {
+            const existing = await findNormalizedD1Classroom(idOrCode);
+            if (!existing || existing.isDeleted || existing.status === 'deleted') {
+              return jsonResponse(request, { success: false, error: 'Classroom not found.' }, 404);
+            }
+            if (!cfRealtimeConfig.configured) {
+              return jsonResponse(
+                request,
+                { success: false, code: 'REALTIME_NOT_CONFIGURED', error: cfRealtimeConfig.diagnosticMessage },
+                503
+              );
+            }
+            const body: any = await request.json().catch(() => ({}));
+            const { sessionId, tracks } = body || {};
+            if (!sessionId || !Array.isArray(tracks) || tracks.length === 0) {
+              return jsonResponse(request, { success: false, error: 'sessionId and remote tracks are required.' }, 400);
+            }
+            const sanitizedTracks = tracks
+              .filter((t: any) => t && t.sessionId && t.trackName)
+              .map((t: any) => ({
+                location: 'remote' as const,
+                sessionId: String(t.sessionId),
+                trackName: String(t.trackName)
+              }));
+            const sfuRes = await cfSfuNewTracks(cfRealtimeConfig, String(sessionId), { tracks: sanitizedTracks });
+            if (!sfuRes.ok) {
+              return jsonResponse(request, { success: false, error: sfuRes.error }, sfuRes.status || 502);
+            }
+            return jsonResponse(request, {
+              success: true,
+              sessionDescription: sfuRes.data?.sessionDescription,
+              tracks: sfuRes.data?.tracks || [],
+              requiresImmediateRenegotiation: Boolean(sfuRes.data?.requiresImmediateRenegotiation)
+            });
+          }
+
+          if (request.method === 'PUT' && sub2 === 'renegotiate') {
+            if (!cfRealtimeConfig.configured) {
+              return jsonResponse(
+                request,
+                { success: false, code: 'REALTIME_NOT_CONFIGURED', error: cfRealtimeConfig.diagnosticMessage },
+                503
+              );
+            }
+            const body: any = await request.json().catch(() => ({}));
+            const { sessionId, sessionDescription } = body || {};
+            if (!sessionId || !sessionDescription?.sdp || !sessionDescription?.type) {
+              return jsonResponse(
+                request,
+                { success: false, error: 'sessionId and sessionDescription are required.' },
+                400
+              );
+            }
+            const sfuRes = await cfSfuRenegotiate(cfRealtimeConfig, String(sessionId), {
+              type: sessionDescription.type === 'offer' ? 'offer' : 'answer',
+              sdp: String(sessionDescription.sdp)
+            });
+            if (!sfuRes.ok) {
+              return jsonResponse(request, { success: false, error: sfuRes.error }, sfuRes.status || 502);
+            }
+            return jsonResponse(request, { success: true, data: sfuRes.data });
+          }
+
+          if (request.method === 'PUT' && sub2 === 'tracks' && sub3 === 'close') {
+            const existing = await findNormalizedD1Classroom(idOrCode);
+            if (!cfRealtimeConfig.configured) {
+              return jsonResponse(
+                request,
+                { success: false, code: 'REALTIME_NOT_CONFIGURED', error: cfRealtimeConfig.diagnosticMessage },
+                503
+              );
+            }
+            const body: any = await request.json().catch(() => ({}));
+            const { sessionId, tracks, participantId, trackNames } = body || {};
+            if (!sessionId || !Array.isArray(tracks) || tracks.length === 0) {
+              return jsonResponse(request, { success: false, error: 'sessionId and tracks mids are required.' }, 400);
+            }
+            const mids = tracks.filter((t: any) => t && t.mid).map((t: any) => ({ mid: String(t.mid) }));
+            const sfuRes = await cfSfuCloseTracks(cfRealtimeConfig, String(sessionId), mids, true);
+            if (participantId && existing && Array.isArray(trackNames)) {
+              const currentList = await getRoomParticipantsD1(existing.id);
+              const current = currentList.find((p) => p.id === String(participantId));
+              if (current && Array.isArray(current.publishedTracks)) {
+                const drop = new Set(trackNames.map(String));
+                await saveParticipantD1(existing.id, {
+                  ...current,
+                  publishedTracks: current.publishedTracks.filter((t: any) => !drop.has(String(t.trackName)))
+                });
+              }
+            }
+            if (!sfuRes.ok) {
+              return jsonResponse(request, { success: false, error: sfuRes.error }, sfuRes.status || 502);
+            }
+            return jsonResponse(request, { success: true, data: sfuRes.data });
+          }
+
+          return jsonResponse(request, { success: false, error: 'Realtime route not found.' }, 404);
+        }
+
+        // 11. GET /api/classrooms/:idOrCode (Normalized lookup)
+        if (request.method === 'GET' && !sub1) {
+          const match = await findNormalizedD1Classroom(idOrCode);
+          if (match) {
+            if (match.isDeleted || match.status === 'deleted') {
+              return jsonResponse(request, { success: true, isDeleted: true, classroom: match });
+            }
+            const activeCount = (await getRoomParticipantsD1(match.id)).length;
+            return jsonResponse(request, {
+              success: true,
+              isDeleted: false,
+              classroom: { ...match, connectedCount: activeCount }
+            });
+          }
+          const tomb = await checkTombstoneD1(idOrCode);
+          if (tomb) {
+            return jsonResponse(request, { success: true, isDeleted: true, tombstone: tomb });
+          }
+          return jsonResponse(request, { success: false, error: 'Classroom not found' }, 404);
+        }
+
+        // 12. PATCH /api/classrooms/:id (Status, lock, notes, etc.)
+        if (request.method === 'PATCH' && !sub1) {
+          const authCtx = await resolveWorkerAuthContext(request, env);
+          if (!authCtx) {
+            return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+          }
+          if (!authCtx.isAdmin && authCtx.role !== 'staff') {
+            return jsonResponse(request, { success: false, error: 'Staff or Administrator role required.' }, 403);
+          }
+          const existing = await findNormalizedD1Classroom(idOrCode);
+          if (!existing) {
+            return jsonResponse(request, { success: false, error: 'Classroom not found' }, 404);
+          }
+          const updates: any = await request.json().catch(() => ({}));
+          const now = new Date().toISOString();
+          const nextStatus = updates.status ? String(updates.status).toLowerCase() : existing.status;
+          const enriched: any = {
+            ...existing,
+            ...updates,
+            id: existing.id,
+            status: nextStatus,
+            updatedAt: now
+          };
+          if (nextStatus === 'live' && !enriched.actualStartTime) {
+            enriched.actualStartTime = now;
+            enriched.startedAt = now;
+          }
+          if (nextStatus === 'ended') {
+            enriched.actualEndTime = enriched.actualEndTime || now;
+            enriched.endedAt = enriched.endedAt || now;
+          }
+          const saved = await upsertDocD1(env.DB, `classrooms/${existing.id}`, enriched, true);
+          return jsonResponse(request, { success: true, classroom: normalizeClassroomRecord(saved || enriched) });
+        }
+
+        // 13. DELETE /api/classrooms/:id (Tombstone + participant cleanup)
+        if (request.method === 'DELETE' && !sub1) {
+          const authCtx = await resolveWorkerAuthContext(request, env);
+          if (!authCtx) {
+            return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+          }
+          if (!authCtx.isAdmin && authCtx.role !== 'staff') {
+            return jsonResponse(request, { success: false, error: 'Staff or Administrator role required to delete classrooms.' }, 403);
+          }
+          const existing = await findNormalizedD1Classroom(idOrCode);
+          const targetId = existing?.id || idOrCode;
+          const targetCode = existing?.code || idOrCode.toUpperCase();
+          const now = new Date().toISOString();
+          await env.DB.prepare(
+            `UPDATE classrooms SET is_deleted = 1, status = 'deleted', deleted_at = ?, deleted_by = ?, updated_at = ? WHERE id = ?`
+          )
+            .bind(now, authCtx.email || 'admin', now, targetId)
+            .run()
+            .catch(() => {});
+          await env.DB.prepare(
+            `INSERT OR REPLACE INTO classroom_tombstones (classroom_id, classroom_code, title, deleted_at, deleted_by, is_deleted)
+             VALUES (?, ?, ?, ?, ?, 1)`
+          )
+            .bind(targetId, targetCode, existing?.title || '', now, authCtx.email || 'admin')
+            .run()
+            .catch(() => {});
+          await env.DB.prepare('DELETE FROM classroom_participants WHERE classroom_id = ?')
+            .bind(targetId)
+            .run()
+            .catch(() => {});
+          return jsonResponse(request, { success: true, message: 'Classroom deleted successfully' });
+        }
+
+        return jsonResponse(request, { success: false, error: 'Classroom route not found.' }, 404);
       }
 
       // -------------------------------------------------------------

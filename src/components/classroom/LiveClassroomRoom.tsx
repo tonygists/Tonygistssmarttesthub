@@ -66,87 +66,18 @@ import {
   ClassroomMaterial 
 } from '../../types';
 import { getStoredClassrooms, updateClassroomFields } from '../../services/classroomStorage';
+import {
+  CloudflareRealtimeSessionClient,
+  type RealtimeConnectionStatus
+} from '../../services/cloudflareRealtimeClient';
+import type {
+  ClassroomParticipantRecord,
+  PublishedTrackDescriptor
+} from '../../utils/classroomHelpers';
 import { ClassroomWhiteboard } from './ClassroomWhiteboard';
 import { ClassroomLiveNotes } from './ClassroomLiveNotes';
 import { ClassroomNoteViewerModal } from './ClassroomNoteViewerModal';
 import { jsPDF } from 'jspdf';
-
-// Fallback synthetic stream generator so WebRTC mesh peer connections can exchange tracks even without physical webcam/mic
-const createSyntheticStream = (name: string, isHost: boolean): MediaStream => {
-  const canvas = document.createElement('canvas');
-  canvas.width = 640;
-  canvas.height = 480;
-  const ctx = canvas.getContext('2d');
-  
-  let frame = 0;
-  const render = () => {
-    if (!ctx) return;
-    frame++;
-    ctx.fillStyle = isHost ? '#1e1b4b' : '#0f172a';
-    ctx.fillRect(0, 0, canvas.width, canvas.height);
-
-    // Subtle animated halo
-    const pulse = Math.sin(frame * 0.05) * 6;
-    ctx.beginPath();
-    ctx.arc(320, 210, 75 + pulse, 0, Math.PI * 2);
-    ctx.fillStyle = isHost ? 'rgba(99, 102, 241, 0.15)' : 'rgba(16, 185, 129, 0.15)';
-    ctx.fill();
-
-    // Center avatar circle
-    ctx.beginPath();
-    ctx.arc(320, 210, 70, 0, Math.PI * 2);
-    ctx.fillStyle = isHost ? '#4f46e5' : '#059669';
-    ctx.fill();
-    ctx.strokeStyle = isHost ? '#818cf8' : '#34d399';
-    ctx.lineWidth = 4;
-    ctx.stroke();
-
-    // Initial letter
-    ctx.fillStyle = '#ffffff';
-    ctx.font = 'bold 54px sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText((name || 'U').charAt(0).toUpperCase(), 320, 210);
-
-    // Name text
-    ctx.fillStyle = '#f8fafc';
-    ctx.font = 'bold 20px sans-serif';
-    ctx.fillText(name || 'Classroom Participant', 320, 320);
-
-    // Subtitle badge
-    ctx.fillStyle = isHost ? '#a5b4fc' : '#6ee7b7';
-    ctx.font = 'bold 12px monospace';
-    ctx.fillText(isHost ? '● LEAD INSTRUCTOR (HOST)' : '● ACTIVE PARTICIPANT', 320, 350);
-  };
-
-  render();
-  const animInterval = setInterval(render, 500);
-
-  const canvasStream = (canvas as any).captureStream ? (canvas as any).captureStream(12) : new MediaStream();
-  const videoTrack = canvasStream.getVideoTracks()[0];
-
-  // Audio track carrier so WebRTC audio channel is live
-  let audioTrack: MediaStreamTrack | null = null;
-  try {
-    const AudioContextClass = window.AudioContext || (window as any).webkitAudioContext;
-    if (AudioContextClass) {
-      const audioCtx = new AudioContextClass();
-      const dest = audioCtx.createMediaStreamDestination();
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      gain.gain.value = 0.0001; // subtle carrier
-      osc.connect(gain);
-      gain.connect(dest);
-      osc.start();
-      audioTrack = dest.stream.getAudioTracks()[0];
-    }
-  } catch (e) {}
-
-  const tracks = [videoTrack, audioTrack].filter(Boolean) as MediaStreamTrack[];
-  const finalStream = new MediaStream(tracks);
-  (finalStream as any)._cleanup = () => clearInterval(animInterval);
-  return finalStream;
-};
 
 const RemoteVideoTile: React.FC<{
   stream?: MediaStream | null;
@@ -222,8 +153,8 @@ const RemoteVideoTile: React.FC<{
             </span>
           </div>
           {participant.isVideoOn && !hasVideoTrack && (
-            <span className="text-[10px] text-emerald-400 font-medium animate-pulse">
-              Connecting video stream...
+            <span className="text-[10px] text-slate-400 font-medium">
+              Waiting for live video stream
             </span>
           )}
         </div>
@@ -341,15 +272,29 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const screenStreamRef = useRef<MediaStream | null>(null);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
 
-  // Cross-tab and WebRTC mesh channels
+  // Cross-tab presence channel
   const presenceChannelRef = useRef<BroadcastChannel | null>(null);
-  const signalChannelRef = useRef<BroadcastChannel | null>(null);
-  const processedSignalsRef = useRef<Set<string>>(new Set());
 
-  // Real-time WebRTC Peer Connection State
+  // Cloudflare Realtime SFU State (Zero third-party TURN, zero fake streams)
+  const [realtimeStatus, setRealtimeStatus] = useState<RealtimeConnectionStatus>('checking');
+  const [realtimeStatusMessage, setRealtimeStatusMessage] = useState<string>('Checking Cloudflare Realtime...');
+  const [mediaNotice, setMediaNotice] = useState<string>('');
+  const [hasLocalAudio, setHasLocalAudio] = useState(false);
+  const [hasLocalVideo, setHasLocalVideo] = useState(false);
+  const [audioDevices, setAudioDevices] = useState<MediaDeviceInfo[]>([]);
+  const [videoDevices, setVideoDevices] = useState<MediaDeviceInfo[]>([]);
+  const [selectedAudioDeviceId, setSelectedAudioDeviceId] = useState('');
+  const [selectedVideoDeviceId, setSelectedVideoDeviceId] = useState('');
+  const [showDeviceMenu, setShowDeviceMenu] = useState(false);
+
   const [remoteStreams, setRemoteStreams] = useState<{ [peerId: string]: MediaStream }>({});
-  const peerConnectionsRef = useRef<{ [peerId: string]: RTCPeerConnection }>({});
-  const pendingCandidatesRef = useRef<{ [peerId: string]: RTCIceCandidateInit[] }>({});
+  const [remoteScreenStream, setRemoteScreenStream] = useState<MediaStream | null>(null);
+  const [remoteScreenOwnerId, setRemoteScreenOwnerId] = useState<string | null>(null);
+  const remoteScreenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const realtimeClientRef = useRef<CloudflareRealtimeSessionClient | null>(null);
+  const sfuSessionIdRef = useRef<string | null>(null);
+  const publishedTracksRef = useRef<PublishedTrackDescriptor[]>([]);
+  const audioAnalysersRef = useRef<Map<string, { ctx: AudioContext; analyser: AnalyserNode }>>(new Map());
 
   const isTeacher = 
     currentUser.role === 'staff' || 
@@ -483,7 +428,7 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     // 2a. Register into Cloud Firestore
     setDoc(participantRef, participantData, { merge: true }).catch(err => console.error('Participant register error:', err));
 
-    // 2b. Register with Server API
+    // 2b. Register with Server API (including Cloudflare Realtime SFU session & published tracks)
     const syncWithServerParticipants = async () => {
       try {
         await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/participants`, {
@@ -494,12 +439,16 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
             isHandRaised,
             isAudioMuted: isMuted,
             isVideoOn,
-            isScreenSharing
+            isScreenSharing,
+            sfuSessionId: sfuSessionIdRef.current || undefined,
+            publishedTracks: publishedTracksRef.current
           })
         });
 
         // Fetch authoritative participant list from server
-        const pRes = await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/participants`);
+        const pRes = await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/participants`, {
+          cache: 'no-store'
+        });
         if (pRes.ok) {
           const pData = await pRes.json();
           if (pData?.success && Array.isArray(pData.participants)) {
@@ -511,9 +460,13 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               });
               return Array.from(map.values());
             });
+            // Subscribe to any newly advertised Cloudflare Realtime SFU remote tracks
+            realtimeClientRef.current?.syncRemoteSubscriptions(
+              pData.participants as ClassroomParticipantRecord[]
+            ).catch(() => {});
           }
         }
-      } catch (e) {
+      } catch {
         // silent fallback
       }
     };
@@ -862,371 +815,350 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     });
   }, [classroom, participants, currentUser, isTeacher, isHandRaised, isMuted, isVideoOn, isScreenSharing, myParticipantId, classroomId]);
 
-  // 4. Initialize Local AV Stream (Camera & Mic) with fallback
+  // Helper: Refresh available cameras and microphones
+  const refreshMediaDevices = async () => {
+    try {
+      if (!navigator.mediaDevices?.enumerateDevices) return;
+      const devices = await navigator.mediaDevices.enumerateDevices();
+      const mics = devices.filter((d) => d.kind === 'audioinput');
+      const cams = devices.filter((d) => d.kind === 'videoinput');
+      setAudioDevices(mics);
+      setVideoDevices(cams);
+      setSelectedAudioDeviceId((prev) => prev || mics[0]?.deviceId || '');
+      setSelectedVideoDeviceId((prev) => prev || cams[0]?.deviceId || '');
+    } catch {
+      // Ignore if enumerateDevices is blocked
+    }
+  };
+
+  // Helper: Broadcast current published SFU tracks into presence immediately
+  const pushPresenceNow = async (overrides?: Partial<ClassroomParticipant> & { sfuSessionId?: string | null; publishedTracks?: PublishedTrackDescriptor[] }) => {
+    try {
+      await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/participants`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: myParticipantId,
+          classroomId,
+          userId: currentUser.uid || myParticipantId,
+          userName: currentUser.fullName || currentUser.name || currentUser.email,
+          userEmail: currentUser.email,
+          userRole: isTeacher ? 'teacher' : (currentUser.role === 'admin' ? 'admin' : 'student'),
+          isAudioMuted: isMuted,
+          isVideoOn,
+          isHandRaised,
+          isScreenSharing,
+          status: 'online',
+          sfuSessionId: sfuSessionIdRef.current || undefined,
+          publishedTracks: publishedTracksRef.current,
+          ...overrides
+        })
+      });
+    } catch {
+      // silent
+    }
+  };
+
+  // 4. Initialize Real Local Media (Camera & Mic) + Cloudflare Realtime SFU Client
   useEffect(() => {
     let mounted = true;
-    const startMedia = async () => {
-      let stream: MediaStream | null = null;
-      try {
-        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: true,
-            audio: true
-          });
+
+    const client = new CloudflareRealtimeSessionClient({
+      classroomId,
+      participantId: myParticipantId,
+      onStatus: (status, message) => {
+        if (!mounted) return;
+        setRealtimeStatus(status);
+        setRealtimeStatusMessage(message || '');
+      },
+      onPublishedChanged: (sessionId, tracks) => {
+        sfuSessionIdRef.current = sessionId;
+        publishedTracksRef.current = tracks;
+        void pushPresenceNow({ sfuSessionId: sessionId, publishedTracks: tracks });
+      },
+      onRemoteTrack: (evt) => {
+        if (!mounted) return;
+        if (evt.source === 'screen') {
+          const sStream = new MediaStream([evt.track]);
+          setRemoteScreenStream(sStream);
+          setRemoteScreenOwnerId(evt.participantId);
+          return;
         }
-      } catch (err) {
-        console.warn('Physical camera / mic access unavailable or denied, initializing stream carrier:', err);
+        setRemoteStreams((prev) => {
+          const existing = prev[evt.participantId];
+          const nextTracks = existing
+            ? existing.getTracks().filter((t) => t.kind !== evt.kind)
+            : [];
+          nextTracks.push(evt.track);
+          return {
+            ...prev,
+            [evt.participantId]: new MediaStream(nextTracks)
+          };
+        });
+      },
+      onRemoteTrackEnded: (participantId, source) => {
+        if (!mounted) return;
+        if (source === 'screen') {
+          setRemoteScreenOwnerId((prev) => {
+            if (prev === participantId) {
+              setRemoteScreenStream(null);
+              return null;
+            }
+            return prev;
+          });
+          return;
+        }
+        setRemoteStreams((prev) => {
+          const existing = prev[participantId];
+          if (!existing) return prev;
+          const remaining = existing.getTracks().filter((t) =>
+            source === 'microphone' ? t.kind !== 'audio' : t.kind !== 'video'
+          );
+          if (remaining.length === 0) {
+            const copy = { ...prev };
+            delete copy[participantId];
+            return copy;
+          }
+          return { ...prev, [participantId]: new MediaStream(remaining) };
+        });
+      }
+    });
+
+    realtimeClientRef.current = client;
+
+    const acquireAndConnect = async () => {
+      // Acquire real camera/mic with graceful audio-only -> listen-only fallback (NEVER fake streams)
+      let stream: MediaStream | null = null;
+      if (navigator.mediaDevices?.getUserMedia) {
+        try {
+          stream = await navigator.mediaDevices.getUserMedia({ video: true, audio: true });
+          if (mounted) setMediaNotice('');
+        } catch (avErr: any) {
+          try {
+            stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
+            if (mounted) {
+              setIsVideoOn(false);
+              setMediaNotice('Camera unavailable or denied. Joined with live microphone audio only.');
+            }
+          } catch (audioErr: any) {
+            if (mounted) {
+              setIsMuted(true);
+              setIsVideoOn(false);
+              setMediaNotice(
+                audioErr?.name === 'NotAllowedError'
+                  ? 'Camera and microphone permissions were denied. You are in listen-only mode — allow permissions in your browser to speak.'
+                  : 'No camera or microphone detected. You are in listen-only mode.'
+              );
+            }
+          }
+        }
+      } else if (mounted) {
+        setIsMuted(true);
+        setIsVideoOn(false);
+        setMediaNotice('This browser does not support camera/microphone capture. Joined in listen-only mode.');
       }
 
-      if (!stream) {
-        stream = createSyntheticStream(
-          currentUser.fullName || currentUser.name || currentUser.email,
-          isTeacher
-        );
+      if (!mounted) {
+        stream?.getTracks().forEach((t) => t.stop());
+        return;
       }
 
-      if (mounted && stream) {
+      if (stream) {
         mediaStreamRef.current = stream;
+        setHasLocalAudio(stream.getAudioTracks().length > 0);
+        setHasLocalVideo(stream.getVideoTracks().length > 0);
         if (localVideoRef.current) {
           localVideoRef.current.srcObject = stream;
         }
-        (Object.values(peerConnectionsRef.current) as RTCPeerConnection[]).forEach((pc) => {
-          stream!.getTracks().forEach((track) => {
-            try {
-              pc.addTrack(track, stream!);
-            } catch (e) {}
-          });
+      }
+
+      void refreshMediaDevices();
+
+      const connected = await client.connect();
+      if (connected && stream && mounted) {
+        await client.publishLocalStream(stream).catch((pubErr) => {
+          console.warn('Cloudflare Realtime publish warning:', pubErr);
         });
+      }
+      if (connected && mounted && participants.length > 0) {
+        await client.syncRemoteSubscriptions(participants as ClassroomParticipantRecord[]).catch(() => {});
       }
     };
 
-    startMedia();
+    void acquireAndConnect();
 
     return () => {
       mounted = false;
+      client.close();
+      realtimeClientRef.current = null;
+      sfuSessionIdRef.current = null;
+      publishedTracksRef.current = [];
       if (mediaStreamRef.current) {
-        mediaStreamRef.current.getTracks().forEach(track => track.stop());
+        mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
       }
       if (screenStreamRef.current) {
-        screenStreamRef.current.getTracks().forEach(track => track.stop());
+        screenStreamRef.current.getTracks().forEach((track) => track.stop());
+        screenStreamRef.current = null;
       }
-      (Object.values(peerConnectionsRef.current) as RTCPeerConnection[]).forEach((pc) => {
-        try { pc.close(); } catch (e) {}
+      audioAnalysersRef.current.forEach(({ ctx }) => {
+        ctx.close().catch(() => {});
       });
-      peerConnectionsRef.current = {};
+      audioAnalysersRef.current.clear();
     };
-  }, []);
+  }, [classroomId, myParticipantId]);
 
-  // Ensure local video element source stays bound when mounted or video toggled
+  // Keep remote subscriptions synced whenever participant list updates
+  useEffect(() => {
+    if (!realtimeClientRef.current || realtimeStatus !== 'connected') return;
+    realtimeClientRef.current
+      .syncRemoteSubscriptions(participants as ClassroomParticipantRecord[])
+      .catch(() => {});
+  }, [participants, realtimeStatus]);
+
+  // Bind local & remote screen share video elements
   useEffect(() => {
     if (localVideoRef.current && mediaStreamRef.current) {
       localVideoRef.current.srcObject = mediaStreamRef.current;
     }
-  }, [isVideoOn, stageMode, isTeacher]);
+  }, [isVideoOn, stageMode, isTeacher, hasLocalVideo]);
 
-  // 5. Multi-Channel WebRTC Signaling Helper
-  const sendRoomSignal = (signalData: {
-    senderId: string;
-    receiverId: string;
-    type: 'offer' | 'answer' | 'candidate';
-    sdp?: string;
-    candidate?: string;
-    createdAt?: number;
-  }) => {
-    const fullSig = {
-      id: `sig_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`,
-      createdAt: Date.now(),
-      ...signalData
-    };
+  useEffect(() => {
+    if (remoteScreenVideoRef.current && remoteScreenStream) {
+      remoteScreenVideoRef.current.srcObject = remoteScreenStream;
+      remoteScreenVideoRef.current.play().catch(() => {});
+    }
+  }, [remoteScreenStream, stageMode]);
 
-    // 1. Cross-tab BroadcastChannel
+  // Active speaker indicator using Web Audio AnalyserNode
+  useEffect(() => {
+    const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+    if (!AudioCtx) return;
+
+    const timer = setInterval(() => {
+      let loudestId: string | null = null;
+      let loudestLevel = 22;
+
+      const checkStream = (id: string, stream: MediaStream | null | undefined) => {
+        if (!stream || stream.getAudioTracks().filter((t) => t.enabled && t.readyState === 'live').length === 0) return;
+        let entry = audioAnalysersRef.current.get(id);
+        if (!entry) {
+          try {
+            const ctx = new AudioCtx();
+            const source = ctx.createMediaStreamSource(stream);
+            const analyser = ctx.createAnalyser();
+            analyser.fftSize = 256;
+            source.connect(analyser);
+            entry = { ctx, analyser };
+            audioAnalysersRef.current.set(id, entry);
+          } catch {
+            return;
+          }
+        }
+        const data = new Uint8Array(entry.analyser.frequencyBinCount);
+        entry.analyser.getByteFrequencyData(data);
+        const avg = data.reduce((sum, v) => sum + v, 0) / (data.length || 1);
+        if (avg > loudestLevel) {
+          loudestLevel = avg;
+          loudestId = id;
+        }
+      };
+
+      if (!isMuted) checkStream(currentUser.uid || myParticipantId, mediaStreamRef.current);
+      (Object.entries(remoteStreams) as [string, MediaStream][]).forEach(([peerId, stream]) =>
+        checkStream(peerId, stream)
+      );
+
+      setSpeakingUserId(loudestId);
+    }, 350);
+
+    return () => clearInterval(timer);
+  }, [remoteStreams, isMuted, currentUser.uid, myParticipantId]);
+
+  // Device switching helpers (camera & microphone)
+  const switchAudioDevice = async (deviceId: string) => {
+    setSelectedAudioDeviceId(deviceId);
+    if (!navigator.mediaDevices?.getUserMedia) return;
     try {
-      signalChannelRef.current?.postMessage({
-        type: 'webrtc_signal',
-        signal: fullSig
-      });
-    } catch (e) {}
-
-    // 2. Server API In-Memory Relay
-    fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/signals`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(fullSig)
-    }).catch(() => {});
-
-    // 3. Firestore Document
-    addDoc(collection(db, 'classrooms', classroomId, 'signals'), fullSig).catch(() => {});
-  };
-
-  // 6. WebRTC Signal Processor with state guards and candidate queue
-  const processIncomingSignal = async (signal: any) => {
-    if (!signal || !signal.senderId || signal.senderId === myParticipantId) return;
-    if (signal.receiverId && signal.receiverId !== myParticipantId) return;
-
-    const sigKey = `${signal.senderId}_${signal.type}_${(signal.sdp || signal.candidate || '').substring(0, 35)}`;
-    if (processedSignalsRef.current.has(sigKey)) return;
-    processedSignalsRef.current.add(sigKey);
-
-    const senderId = signal.senderId;
-    let pc = peerConnectionsRef.current[senderId];
-
-    if (!pc) {
-      pc = new RTCPeerConnection({
-        iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
-          { urls: 'stun:stun1.l.google.com:19302' },
-          { urls: 'stun:stun2.l.google.com:19302' }
-        ]
-      });
-      peerConnectionsRef.current[senderId] = pc;
-
+      const next = await navigator.mediaDevices.getUserMedia({ audio: { deviceId: { exact: deviceId } }, video: false });
+      const newTrack = next.getAudioTracks()[0];
+      if (!newTrack) return;
+      newTrack.enabled = !isMuted;
       if (mediaStreamRef.current) {
-        mediaStreamRef.current.getTracks().forEach((track) => {
-          try { pc!.addTrack(track, mediaStreamRef.current!); } catch (e) {}
+        mediaStreamRef.current.getAudioTracks().forEach((t) => {
+          t.stop();
+          mediaStreamRef.current?.removeTrack(t);
         });
+        mediaStreamRef.current.addTrack(newTrack);
+      } else {
+        mediaStreamRef.current = new MediaStream([newTrack]);
       }
-
-      pc.ontrack = (event) => {
-        if (event.streams && event.streams[0]) {
-          setRemoteStreams((prev) => ({
-            ...prev,
-            [senderId]: event.streams[0]
-          }));
-        }
-      };
-
-      pc.onicecandidate = (event) => {
-        if (event.candidate) {
-          sendRoomSignal({
-            senderId: myParticipantId,
-            receiverId: senderId,
-            type: 'candidate',
-            candidate: JSON.stringify(event.candidate.toJSON())
-          });
-        }
-      };
-    }
-
-    if (signal.type === 'offer') {
-      try {
-        const desc = new RTCSessionDescription({ type: 'offer', sdp: signal.sdp });
-        if (pc.signalingState !== 'stable') {
-          await Promise.all([
-            pc.setLocalDescription({ type: 'rollback' }).catch(() => {}),
-            pc.setRemoteDescription(desc)
-          ]);
-        } else {
-          await pc.setRemoteDescription(desc);
-        }
-
-        const pending = pendingCandidatesRef.current[senderId] || [];
-        pending.forEach((cand) => pc!.addIceCandidate(cand).catch(() => {}));
-        pendingCandidatesRef.current[senderId] = [];
-
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-
-        sendRoomSignal({
-          senderId: myParticipantId,
-          receiverId: senderId,
-          type: 'answer',
-          sdp: pc.localDescription!.sdp
-        });
-      } catch (err) {
-        console.warn('Offer process error:', err);
-      }
-    } else if (signal.type === 'answer') {
-      try {
-        if (pc.signalingState === 'have-local-offer') {
-          const desc = new RTCSessionDescription({ type: 'answer', sdp: signal.sdp });
-          await pc.setRemoteDescription(desc);
-          const pending = pendingCandidatesRef.current[senderId] || [];
-          pending.forEach((cand) => pc!.addIceCandidate(cand).catch(() => {}));
-          pendingCandidatesRef.current[senderId] = [];
-        }
-      } catch (err) {
-        console.warn('Answer process error:', err);
-      }
-    } else if (signal.type === 'candidate') {
-      try {
-        const candObj = new RTCIceCandidate(typeof signal.candidate === 'string' ? JSON.parse(signal.candidate) : signal.candidate);
-        if (pc.remoteDescription && pc.remoteDescription.type) {
-          await pc.addIceCandidate(candObj).catch(() => {});
-        } else {
-          pendingCandidatesRef.current[senderId] = [
-            ...(pendingCandidatesRef.current[senderId] || []),
-            candObj
-          ];
-        }
-      } catch (e) {}
+      setHasLocalAudio(true);
+      await realtimeClientRef.current?.replaceLocalTrack('microphone', newTrack);
+    } catch (err) {
+      console.warn('Microphone switch failed:', err);
     }
   };
 
-  // 7. WebRTC Peer Connection Life Cycle Setup
-  useEffect(() => {
-    if (!classroomId || !myParticipantId) return;
-
-    // Initialize cross-tab BroadcastChannel for signal exchange
+  const switchVideoDevice = async (deviceId: string) => {
+    setSelectedVideoDeviceId(deviceId);
+    if (!navigator.mediaDevices?.getUserMedia) return;
     try {
-      const sigChan = new BroadcastChannel(`tg_room_signals_${classroomId}`);
-      signalChannelRef.current = sigChan;
-      sigChan.onmessage = (evt) => {
-        if (evt.data?.type === 'webrtc_signal') {
-          processIncomingSignal(evt.data.signal);
-        }
-      };
-    } catch (e) {}
-
-    const activePeers = displayedParticipants.filter(p => p.id !== myParticipantId && p.status !== 'left' && p.status !== 'kicked');
-
-    activePeers.forEach((peer) => {
-      const peerId = peer.id;
-
-      if (!peerConnectionsRef.current[peerId]) {
-        const pc = new RTCPeerConnection({
-          iceServers: [
-            { urls: 'stun:stun.l.google.com:19302' },
-            { urls: 'stun:stun1.l.google.com:19302' },
-            { urls: 'stun:stun2.l.google.com:19302' }
-          ]
+      const next = await navigator.mediaDevices.getUserMedia({ video: { deviceId: { exact: deviceId } }, audio: false });
+      const newTrack = next.getVideoTracks()[0];
+      if (!newTrack) return;
+      newTrack.enabled = isVideoOn;
+      if (mediaStreamRef.current) {
+        mediaStreamRef.current.getVideoTracks().forEach((t) => {
+          t.stop();
+          mediaStreamRef.current?.removeTrack(t);
         });
-
-        peerConnectionsRef.current[peerId] = pc;
-
-        if (mediaStreamRef.current) {
-          mediaStreamRef.current.getTracks().forEach((track) => {
-            try { pc.addTrack(track, mediaStreamRef.current!); } catch (e) {}
-          });
-        }
-
-        pc.ontrack = (event) => {
-          if (event.streams && event.streams[0]) {
-            setRemoteStreams((prev) => ({
-              ...prev,
-              [peerId]: event.streams[0]
-            }));
-          }
-        };
-
-        pc.onicecandidate = (event) => {
-          if (event.candidate) {
-            sendRoomSignal({
-              senderId: myParticipantId,
-              receiverId: peerId,
-              type: 'candidate',
-              candidate: JSON.stringify(event.candidate.toJSON())
-            });
-          }
-        };
-
-        if (myParticipantId < peerId) {
-          pc.createOffer({ offerToReceiveAudio: true, offerToReceiveVideo: true })
-            .then((offer) => pc.setLocalDescription(offer))
-            .then(() => {
-              sendRoomSignal({
-                senderId: myParticipantId,
-                receiverId: peerId,
-                type: 'offer',
-                sdp: pc.localDescription!.sdp
-              });
-            })
-            .catch((err) => console.warn('Create SDP offer error:', err));
-        }
+        mediaStreamRef.current.addTrack(newTrack);
+      } else {
+        mediaStreamRef.current = new MediaStream([newTrack]);
       }
-    });
+      setHasLocalVideo(true);
+      if (localVideoRef.current) localVideoRef.current.srcObject = mediaStreamRef.current;
+      await realtimeClientRef.current?.replaceLocalTrack('camera', newTrack);
+    } catch (err) {
+      console.warn('Camera switch failed:', err);
+    }
+  };
 
-    const activePeerIds = new Set(activePeers.map(p => p.id));
-    Object.keys(peerConnectionsRef.current).forEach((peerId) => {
-      if (!activePeerIds.has(peerId)) {
-        try { peerConnectionsRef.current[peerId].close(); } catch (e) {}
-        delete peerConnectionsRef.current[peerId];
-        delete pendingCandidatesRef.current[peerId];
-        setRemoteStreams((prev) => {
-          const copy = { ...prev };
-          delete copy[peerId];
-          return copy;
-        });
-      }
-    });
-
-    return () => {
-      try { signalChannelRef.current?.close(); } catch (e) {}
-    };
-  }, [displayedParticipants, classroomId, myParticipantId]);
-
-  // 8. Multi-Channel Signal Listeners (Firestore + Server API Polling)
-  useEffect(() => {
-    if (!classroomId || !myParticipantId) return;
-
-    // 8a. Firestore Realtime Signals
-    const qSignals = query(
-      collection(db, 'classrooms', classroomId, 'signals'),
-      where('receiverId', '==', myParticipantId)
-    );
-
-    const unsubSignals = onSnapshot(qSignals, (snap) => {
-      snap.docChanges().forEach((change) => {
-        if (change.type === 'added') {
-          processIncomingSignal(change.doc.data());
-        }
-      });
-    }, (err) => console.warn('Firestore signals error:', err));
-
-    // 8b. Server API Signals Fallback Polling
-    let lastSignalTime = 0;
-    const pollServerSignals = async () => {
-      try {
-        const res = await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/signals?receiverId=${encodeURIComponent(myParticipantId)}&since=${lastSignalTime}`);
-        if (res.ok) {
-          const data = await res.json();
-          if (data?.success && Array.isArray(data.signals)) {
-            data.signals.forEach((sig: any) => {
-              if (sig.createdAt && sig.createdAt > lastSignalTime) {
-                lastSignalTime = sig.createdAt;
-              }
-              processIncomingSignal(sig);
-            });
-          }
-        }
-      } catch (e) {}
-    };
-
-    pollServerSignals();
-    // Relaxed 20s backup interval for signal polling since Firestore onSnapshot is active
-    const sigPollInterval = setInterval(() => {
-      if (document.visibilityState === 'visible') {
-        pollServerSignals();
-      }
-    }, 20000);
-
-    return () => {
-      unsubSignals();
-      clearInterval(sigPollInterval);
-    };
-  }, [classroomId, myParticipantId]);
-
-  // Screen share handler
+  // Screen share handler (publishes dedicated `screen` track via Cloudflare Realtime SFU)
   const toggleScreenShare = async () => {
     if (isScreenSharing) {
       if (screenStreamRef.current) {
-        screenStreamRef.current.getTracks().forEach(track => track.stop());
+        screenStreamRef.current.getTracks().forEach((track) => track.stop());
         screenStreamRef.current = null;
       }
+      await realtimeClientRef.current?.unpublishSource('screen').catch(() => {});
       setIsScreenSharing(false);
+      void pushPresenceNow({ isScreenSharing: false });
     } else {
       try {
-        if (navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia) {
+        if (navigator.mediaDevices?.getDisplayMedia) {
           const screenStream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+          const screenTrack = screenStream.getVideoTracks()[0];
           screenStreamRef.current = screenStream;
           if (screenVideoRef.current) {
             screenVideoRef.current.srcObject = screenStream;
           }
           setIsScreenSharing(true);
-          screenStream.getVideoTracks()[0].onended = () => {
-            setIsScreenSharing(false);
-          };
+          if (screenTrack) {
+            await realtimeClientRef.current?.publishScreenTrack(screenTrack).catch((err) => {
+              console.warn('Cloudflare screen track publish warning:', err);
+            });
+            screenTrack.onended = () => {
+              screenStreamRef.current = null;
+              setIsScreenSharing(false);
+              void realtimeClientRef.current?.unpublishSource('screen').catch(() => {});
+              void pushPresenceNow({ isScreenSharing: false });
+            };
+          }
+          void pushPresenceNow({ isScreenSharing: true });
         } else {
-          alert('Screen sharing is not supported in this browser environment.');
+          setMediaNotice('Screen sharing is not supported in this browser.');
         }
       } catch (err) {
         console.warn('Screen share canceled or denied:', err);
@@ -1236,53 +1168,32 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
   // Toggle Mic
   const toggleMic = () => {
+    if (!hasLocalAudio) {
+      setMediaNotice('No active microphone found. Select a microphone in Device Settings or allow browser permission.');
+      return;
+    }
     const nextMuted = !isMuted;
     setIsMuted(nextMuted);
 
     if (mediaStreamRef.current) {
-      mediaStreamRef.current.getAudioTracks().forEach(track => {
+      mediaStreamRef.current.getAudioTracks().forEach((track) => {
         track.enabled = !nextMuted;
       });
     }
 
-    (Object.values(peerConnectionsRef.current) as RTCPeerConnection[]).forEach((pc) => {
-      pc.getSenders().forEach((sender) => {
-        if (sender.track && sender.track.kind === 'audio') {
-          sender.track.enabled = !nextMuted;
-        }
-      });
-    });
+    setParticipants((prev) =>
+      prev.map((p) => (p.id === myParticipantId || p.userId === currentUser.uid ? { ...p, isAudioMuted: nextMuted } : p))
+    );
 
-    // Immediately update local participant state
-    setParticipants(prev => prev.map(p => (p.id === myParticipantId || p.userId === currentUser.uid) ? { ...p, isAudioMuted: nextMuted } : p));
-
-    // Broadcast change across tabs
     try {
       presenceChannelRef.current?.postMessage({
         type: 'participant_media_updated',
         participantId: myParticipantId,
         isAudioMuted: nextMuted
       });
-    } catch (e) {}
+    } catch {}
 
-    // Update Server API
-    fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/participants`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        id: myParticipantId,
-        classroomId,
-        userId: currentUser.uid || myParticipantId,
-        userName: currentUser.fullName || currentUser.name || currentUser.email,
-        userEmail: currentUser.email,
-        userRole: isTeacher ? 'teacher' : (currentUser.role === 'admin' ? 'admin' : 'student'),
-        isAudioMuted: nextMuted,
-        isVideoOn,
-        isHandRaised,
-        isScreenSharing,
-        status: 'online'
-      })
-    }).catch(() => {});
+    void pushPresenceNow({ isAudioMuted: nextMuted });
 
     if (classroomId && myParticipantId) {
       const participantRef = doc(db, 'classrooms', classroomId, 'participants', myParticipantId);
@@ -1295,53 +1206,32 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
   // Toggle Video
   const toggleVideo = () => {
+    if (!hasLocalVideo) {
+      setMediaNotice('No active camera found. Select a camera in Device Settings or allow browser permission.');
+      return;
+    }
     const nextVideo = !isVideoOn;
     setIsVideoOn(nextVideo);
 
     if (mediaStreamRef.current) {
-      mediaStreamRef.current.getVideoTracks().forEach(track => {
+      mediaStreamRef.current.getVideoTracks().forEach((track) => {
         track.enabled = nextVideo;
       });
     }
 
-    (Object.values(peerConnectionsRef.current) as RTCPeerConnection[]).forEach((pc) => {
-      pc.getSenders().forEach((sender) => {
-        if (sender.track && sender.track.kind === 'video') {
-          sender.track.enabled = nextVideo;
-        }
-      });
-    });
+    setParticipants((prev) =>
+      prev.map((p) => (p.id === myParticipantId || p.userId === currentUser.uid ? { ...p, isVideoOn: nextVideo } : p))
+    );
 
-    // Immediately update local participant state
-    setParticipants(prev => prev.map(p => (p.id === myParticipantId || p.userId === currentUser.uid) ? { ...p, isVideoOn: nextVideo } : p));
-
-    // Broadcast change across tabs
     try {
       presenceChannelRef.current?.postMessage({
         type: 'participant_media_updated',
         participantId: myParticipantId,
         isVideoOn: nextVideo
       });
-    } catch (e) {}
+    } catch {}
 
-    // Update Server API
-    fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/participants`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        id: myParticipantId,
-        classroomId,
-        userId: currentUser.uid || myParticipantId,
-        userName: currentUser.fullName || currentUser.name || currentUser.email,
-        userEmail: currentUser.email,
-        userRole: isTeacher ? 'teacher' : (currentUser.role === 'admin' ? 'admin' : 'student'),
-        isAudioMuted: isMuted,
-        isVideoOn: nextVideo,
-        isHandRaised,
-        isScreenSharing,
-        status: 'online'
-      })
-    }).catch(() => {});
+    void pushPresenceNow({ isVideoOn: nextVideo });
 
     if (classroomId && myParticipantId) {
       const participantRef = doc(db, 'classrooms', classroomId, 'participants', myParticipantId);
@@ -1520,40 +1410,29 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     }).catch(err => console.error('Close poll error:', err));
   };
 
-  // Peer stream lookup helper
+  // Peer stream lookup helper (strictly isolated per participant — never falls back to another user's stream)
   const getPeerStream = (p: ClassroomParticipant): MediaStream | undefined => {
-    if (!p) return undefined;
+    if (!p || p.id === myParticipantId || (currentUser.uid && p.userId === currentUser.uid)) {
+      return undefined;
+    }
     if (remoteStreams[p.id]) return remoteStreams[p.id];
     if (p.userId && remoteStreams[p.userId]) return remoteStreams[p.userId];
 
     const pEmail = (p.userEmail || '').trim().toLowerCase();
     if (pEmail) {
       const emailKey = pEmail.replace(/[^a-zA-Z0-9_-]/g, '_');
-      for (const [peerKey, stream] of (Object.entries(remoteStreams) as [string, MediaStream][])) {
-        if (peerKey.toLowerCase().includes(emailKey)) {
+      for (const [peerKey, stream] of Object.entries(remoteStreams) as [string, MediaStream][]) {
+        if (peerKey.toLowerCase() === `p_${emailKey}` || peerKey.toLowerCase().includes(emailKey)) {
           return stream;
         }
       }
-      const matchPeer = displayedParticipants.find(dp => dp.userEmail?.toLowerCase() === pEmail);
+      const matchPeer = displayedParticipants.find(
+        (dp) => dp.id !== myParticipantId && dp.userEmail?.toLowerCase() === pEmail
+      );
       if (matchPeer) {
         if (remoteStreams[matchPeer.id]) return remoteStreams[matchPeer.id];
         if (matchPeer.userId && remoteStreams[matchPeer.userId]) return remoteStreams[matchPeer.userId];
       }
-    }
-
-    if (p.userRole === 'teacher') {
-      const teacherPeer = displayedParticipants.find(dp => dp.userRole === 'teacher' && dp.id !== myParticipantId);
-      if (teacherPeer) {
-        if (remoteStreams[teacherPeer.id]) return remoteStreams[teacherPeer.id];
-        if (teacherPeer.userId && remoteStreams[teacherPeer.userId]) return remoteStreams[teacherPeer.userId];
-      }
-      const firstRemote = (Object.values(remoteStreams) as MediaStream[])[0];
-      if (firstRemote && p.id !== myParticipantId) return firstRemote;
-    }
-
-    const all = Object.values(remoteStreams) as MediaStream[];
-    if (all.length > 0 && p.id !== myParticipantId && p.userId !== currentUser.uid) {
-      return all[0];
     }
     return undefined;
   };
@@ -2045,8 +1924,37 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
           </div>
         </div>
 
-        {/* Top Controls & Status */}
+        {/* Top Controls & Honest Cloudflare Realtime Status */}
         <div className="flex items-center space-x-1 sm:space-x-2 flex-shrink-0 ml-auto">
+          <span
+            title={realtimeStatusMessage || 'Cloudflare Realtime SFU'}
+            className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[10px] font-mono font-bold border ${
+              realtimeStatus === 'connected'
+                ? 'bg-emerald-950/80 border-emerald-700 text-emerald-300'
+                : realtimeStatus === 'reconnecting' || realtimeStatus === 'connecting' || realtimeStatus === 'checking'
+                ? 'bg-amber-950/80 border-amber-700 text-amber-300'
+                : 'bg-rose-950/80 border-rose-700 text-rose-300'
+            }`}
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${
+              realtimeStatus === 'connected'
+                ? 'bg-emerald-400'
+                : realtimeStatus === 'reconnecting' || realtimeStatus === 'connecting' || realtimeStatus === 'checking'
+                ? 'bg-amber-400 animate-pulse'
+                : 'bg-rose-400'
+            }`} />
+            <span>
+              {realtimeStatus === 'connected'
+                ? 'Cloudflare Realtime'
+                : realtimeStatus === 'not_configured'
+                ? 'Media Setup Needed'
+                : realtimeStatus === 'reconnecting'
+                ? 'Reconnecting...'
+                : realtimeStatus === 'connecting' || realtimeStatus === 'checking'
+                ? 'Connecting Media...'
+                : 'Media Offline'}
+            </span>
+          </span>
           {/* Stage View Switcher */}
           <div className="bg-slate-950 p-0.5 rounded-lg border border-slate-800 flex items-center text-[10px] sm:text-xs">
             <button
@@ -2122,6 +2030,34 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
           >
             Review Queue
           </button>
+        </div>
+      )}
+
+      {/* 2b. HONEST MEDIA / CLOUDFLARE REALTIME NOTICE BANNER */}
+      {(realtimeStatus === 'not_configured' || realtimeStatus === 'error' || mediaNotice) && (
+        <div className={`border-b px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs z-15 ${
+          realtimeStatus === 'not_configured' || realtimeStatus === 'error'
+            ? 'bg-rose-950/90 border-rose-800/80 text-rose-200'
+            : 'bg-amber-950/85 border-amber-800/70 text-amber-200'
+        }`}>
+          <div className="flex items-center gap-2 min-w-0">
+            <AlertTriangle className="w-4 h-4 shrink-0" />
+            <span className="truncate">
+              {realtimeStatus === 'not_configured' || realtimeStatus === 'error'
+                ? realtimeStatusMessage || 'Cloudflare Realtime credentials are not yet configured on this server.'
+                : mediaNotice}
+            </span>
+          </div>
+          {mediaNotice && realtimeStatus !== 'not_configured' && realtimeStatus !== 'error' && (
+            <button
+              type="button"
+              onClick={() => setMediaNotice('')}
+              className="p-1 hover:bg-white/10 rounded cursor-pointer"
+              title="Dismiss"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
         </div>
       )}
 
@@ -2220,18 +2156,23 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
           {stageMode !== 'whiteboard' && stageMode !== 'notes' && (
             <div className="flex-1 flex flex-col justify-center items-center gap-2 sm:gap-3 overflow-y-auto w-full">
               
-              {/* Screen Share Window (if active) */}
-              {isScreenSharing && (
+              {/* Screen Share Window (local OR remote participant via Cloudflare Realtime SFU) */}
+              {(isScreenSharing || remoteScreenStream) && (
                 <div className="w-full flex-1 max-h-[50vh] sm:max-h-[70vh] bg-slate-900 rounded-2xl border border-indigo-500/40 overflow-hidden relative shadow-2xl flex items-center justify-center">
                   <video
-                    ref={screenVideoRef}
+                    ref={isScreenSharing ? screenVideoRef : remoteScreenVideoRef}
                     autoPlay
                     playsInline
+                    muted={isScreenSharing}
                     className="w-full h-full object-contain"
                   />
                   <div className="absolute top-3 left-3 bg-indigo-900/90 backdrop-blur-md px-3 py-1 rounded-full text-xs font-bold text-indigo-200 flex items-center gap-2 border border-indigo-700">
                     <MonitorUp className="w-3.5 h-3.5 animate-pulse" />
-                    <span>Active Screen Share</span>
+                    <span>
+                      {isScreenSharing
+                        ? 'You are sharing your screen'
+                        : `${displayedParticipants.find((p) => p.id === remoteScreenOwnerId)?.userName || 'Presenter'} is sharing screen`}
+                    </span>
                   </div>
                 </div>
               )}
@@ -2313,11 +2254,12 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                 {/* 2. Other Participants Tiles */}
                 {displayedParticipants.filter(p => p.userRole !== 'teacher' && p.userId !== classroom?.staffId).map(p => {
                   const isSelf = p.id === myParticipantId || p.userId === currentUser.uid;
+                  const isSpeaking = speakingUserId === p.id || (p.userId && speakingUserId === p.userId);
 
                   return (
-                    <div key={p.id} className="bg-slate-900 rounded-2xl border border-slate-800 overflow-hidden relative shadow-md flex items-center justify-center w-full aspect-video sm:h-56">
+                    <div key={p.id} className={`bg-slate-900 rounded-2xl border ${isSpeaking ? 'border-emerald-500 ring-2 ring-emerald-500/30' : 'border-slate-800'} overflow-hidden relative shadow-md flex items-center justify-center w-full aspect-video sm:h-56`}>
                       {isSelf ? (
-                        isVideoOn ? (
+                        isVideoOn && hasLocalVideo ? (
                           <video
                             ref={localVideoRef}
                             autoPlay
@@ -2414,6 +2356,73 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                   <span className="hidden md:inline">{isScreenSharing ? 'Stop Share' : 'Share'}</span>
                 </button>
               )}
+
+              {/* Camera & Microphone Device Selector */}
+              <div className="relative shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void refreshMediaDevices();
+                    setShowDeviceMenu((prev) => !prev);
+                  }}
+                  className={`p-2.5 sm:p-3 rounded-xl transition cursor-pointer flex items-center gap-1 text-xs font-bold ${
+                    showDeviceMenu ? 'bg-indigo-600 text-white' : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                  }`}
+                  title="Camera & Microphone Settings"
+                >
+                  <Settings className="w-4 h-4" />
+                </button>
+
+                {showDeviceMenu && (
+                  <div className="fixed sm:absolute bottom-20 sm:bottom-14 left-4 right-4 sm:left-0 sm:right-auto sm:w-72 bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl p-4 space-y-3 z-50 text-left">
+                    <div className="flex items-center justify-between">
+                      <h4 className="text-xs font-bold text-white">Audio & Video Devices</h4>
+                      <button type="button" onClick={() => setShowDeviceMenu(false)} className="text-slate-400 hover:text-white cursor-pointer">
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[10px] font-bold uppercase text-slate-400">Microphone</label>
+                      <select
+                        value={selectedAudioDeviceId}
+                        onChange={(e) => void switchAudioDevice(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-100"
+                      >
+                        {audioDevices.length === 0 ? (
+                          <option value="">No microphone detected</option>
+                        ) : (
+                          audioDevices.map((d, idx) => (
+                            <option key={d.deviceId || idx} value={d.deviceId}>
+                              {d.label || `Microphone ${idx + 1}`}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-[10px] font-bold uppercase text-slate-400">Camera</label>
+                      <select
+                        value={selectedVideoDeviceId}
+                        onChange={(e) => void switchVideoDevice(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 rounded-lg px-2 py-1.5 text-xs text-slate-100"
+                      >
+                        {videoDevices.length === 0 ? (
+                          <option value="">No camera detected</option>
+                        ) : (
+                          videoDevices.map((d, idx) => (
+                            <option key={d.deviceId || idx} value={d.deviceId}>
+                              {d.label || `Camera ${idx + 1}`}
+                            </option>
+                          ))
+                        )}
+                      </select>
+                    </div>
+                    <p className="text-[10px] text-slate-400 font-mono">
+                      Media engine: Cloudflare Realtime SFU
+                    </p>
+                  </div>
+                )}
+              </div>
 
               {!isTeacher && (
                 <button

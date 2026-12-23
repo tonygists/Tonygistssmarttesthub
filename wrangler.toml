@@ -46,3 +46,5 @@ YOUR_APP_DOMAIN = "https://sth.tonygists.name.ng"
 # - PAYSTACK_SECRET_KEY
 # - PAYSTACK_PUBLIC_KEY
 # - SMTP_USER / SMTP_PASS / RESEND_API_KEY
+# - CLOUDFLARE_REALTIME_APP_ID (Cloudflare Realtime SFU App ID — backend only)
+# - CLOUDFLARE_REALTIME_APP_SECRET (Cloudflare Realtime SFU App Secret — backend only)

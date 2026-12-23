@@ -45,6 +45,19 @@ import {
   resolveAdminCountdownPermissions,
   normalizeHostname
 } from './src/utils/countdownServerHelpers';
+import {
+  normalizeClassroomRecord,
+  matchesClassroomIdentifier,
+  computeClassroomAnalytics,
+  checkClassroomJoinAccess,
+  deduplicateParticipants,
+  parseCloudflareRealtimeConfig,
+  cfSfuCreateSession,
+  cfSfuNewTracks,
+  cfSfuRenegotiate,
+  cfSfuCloseTracks,
+  isSimulationClassroomRecord
+} from './src/utils/classroomHelpers';
 import type {
   AttendancePermission,
   CountdownEvent,
@@ -2468,32 +2481,188 @@ function saveClassroomsToDisk(list: any[]) {
   }
 }
 
-// 1. GET ALL Classrooms (filtered for non-deleted by default)
+// Authoritative merged classroom reader (merges classrooms-db.json + dbDocs `classrooms/*`)
+function getAllNormalizedClassrooms(includeDeleted = false) {
+  const merged = new Map<string, any>();
+
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith('classrooms/') && v) {
+      const norm = normalizeClassroomRecord(v);
+      if (norm && !isSimulationClassroomRecord(norm)) {
+        merged.set(norm.id, norm);
+      }
+    }
+  }
+
+  for (const item of inMemoryClassrooms) {
+    const norm = normalizeClassroomRecord(item);
+    if (norm && !isSimulationClassroomRecord(norm)) {
+      const prev = merged.get(norm.id);
+      if (!prev || String(norm.updatedAt || '') >= String(prev.updatedAt || '')) {
+        merged.set(norm.id, prev ? { ...prev, ...norm } : norm);
+      }
+    }
+  }
+
+  const all = Array.from(merged.values());
+  return includeDeleted ? all : all.filter((c) => !c.isDeleted && c.status !== 'deleted');
+}
+
+function findNormalizedClassroom(rawKey: string) {
+  const all = getAllNormalizedClassrooms(true);
+  return all.find((c) => matchesClassroomIdentifier(c, rawKey)) || null;
+}
+
+function syncClassroomToStores(record: any) {
+  const norm = normalizeClassroomRecord(record);
+  if (!norm) return null;
+  const idx = inMemoryClassrooms.findIndex(
+    (c) => matchesClassroomIdentifier(c, norm.id) || matchesClassroomIdentifier(c, norm.code)
+  );
+  const next = [...inMemoryClassrooms];
+  if (idx >= 0) next[idx] = { ...next[idx], ...norm };
+  else next.unshift(norm);
+  saveClassroomsToDisk(next);
+  dbDocs.set(`classrooms/${norm.id}`, norm);
+  return norm;
+}
+
+// Simple per-client rate limiter for Cloudflare Realtime SFU proxy endpoints
+const sfRateBuckets = new Map<string, { count: number; resetAt: number }>();
+function allowRealtimeRequest(key: string, maxPerMin = 90): boolean {
+  const now = Date.now();
+  const bucket = sfRateBuckets.get(key);
+  if (!bucket || now > bucket.resetAt) {
+    sfRateBuckets.set(key, { count: 1, resetAt: now + 60_000 });
+    return true;
+  }
+  if (bucket.count >= maxPerMin) return false;
+  bucket.count++;
+  return true;
+}
+
+// Real-time room participants storage: classroomId -> Map of participantId -> participantData
+const roomParticipants = new Map<string, Map<string, any>>();
+
+function getActiveParticipantsForRoom(classroomId: string) {
+  const partsMap = roomParticipants.get(classroomId);
+  if (!partsMap) return [];
+  const rawList = Array.from(partsMap.values());
+  const deduped = deduplicateParticipants(rawList);
+  const keepIds = new Set(deduped.map((p) => p.id));
+  for (const pId of Array.from(partsMap.keys())) {
+    if (!keepIds.has(pId)) {
+      const p = partsMap.get(pId);
+      const lastMs = p?.lastSeenAt ? new Date(p.lastSeenAt).getTime() : 0;
+      if (Date.now() - lastMs > 45_000 || p?.status === 'left' || p?.status === 'kicked') {
+        partsMap.delete(pId);
+      }
+    }
+  }
+  return deduped;
+}
+
+function getParticipantCountMap(): Record<string, number> {
+  const counts: Record<string, number> = {};
+  for (const roomId of Array.from(roomParticipants.keys())) {
+    counts[roomId] = getActiveParticipantsForRoom(roomId).length;
+  }
+  return counts;
+}
+
+function getCfRealtimeConfig() {
+  return parseCloudflareRealtimeConfig({
+    CLOUDFLARE_REALTIME_APP_ID: process.env.CLOUDFLARE_REALTIME_APP_ID,
+    CLOUDFLARE_REALTIME_APP_SECRET: process.env.CLOUDFLARE_REALTIME_APP_SECRET
+  });
+}
+
+// 1. GET ALL Classrooms (normalized, filtered for non-deleted by default)
 app.get('/api/classrooms', (req, res) => {
   const includeDeleted = req.query.includeDeleted === 'true';
-  const list = inMemoryClassrooms.filter(c => includeDeleted || (!c.isDeleted && c.status !== 'deleted'));
-  res.json({ success: true, classrooms: list });
+  const list = getAllNormalizedClassrooms(includeDeleted);
+  const counts = getParticipantCountMap();
+  const enriched = list.map((c) => ({ ...c, connectedCount: counts[c.id] || 0 }));
+  res.json({ success: true, classrooms: enriched });
 });
 
-// 2. GET SINGLE Classroom by ID or Code
-app.get('/api/classrooms/:idOrCode', (req, res) => {
-  const rawKey = (req.params.idOrCode || '').trim();
-  const normalizedKey = rawKey.toLowerCase().replace(/[^a-z0-9]/g, '');
+// 1b. GET /api/classrooms/analytics (Authoritative Admin/Staff Live Classroom Counts)
+app.get('/api/classrooms/analytics', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs).catch(() => null);
+  const isSuper = Boolean(authCtx?.isSuperAdmin || authCtx?.isAdmin);
+  const schoolScope = isSuper ? String(req.query.schoolId || '').trim() : String(authCtx?.schoolId || '').trim();
 
-  const match = inMemoryClassrooms.find(c => {
-    const idClean = (c.id || c.classroomId || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    const codeClean = (c.code || c.classroomCode || '').toLowerCase().replace(/[^a-z0-9]/g, '');
-    return idClean === normalizedKey || codeClean === normalizedKey;
+  let list = getAllNormalizedClassrooms(false);
+  if (schoolScope && schoolScope !== 'all') {
+    list = list.filter((c) => c.schoolId === schoolScope);
+  }
+  const counts = getParticipantCountMap();
+  const analytics = computeClassroomAnalytics(list, counts);
+  return res.json({
+    success: true,
+    ...analytics,
+    realtimeConfigured: getCfRealtimeConfig().configured,
+    timestamp: new Date().toISOString()
   });
+});
+
+// 1c. GET /api/classrooms/:idOrCode/validate (Explicit validation contract for join links)
+app.get('/api/classrooms/:idOrCode/validate', async (req, res) => {
+  const rawKey = String(req.params.idOrCode || '').trim();
+  const authCtx = await verifyRequestAuth(req, dbDocs).catch(() => null);
+  const match = findNormalizedClassroom(rawKey);
+  const isDeleted = Boolean(
+    match?.isDeleted ||
+      match?.status === 'deleted' ||
+      dbDocs.has(`classroom_tombstones/${rawKey}`)
+  );
+
+  const access = checkClassroomJoinAccess({
+    classroom: match,
+    isDeleted,
+    user: authCtx
+      ? {
+          uid: authCtx.uid,
+          email: authCtx.email,
+          role: authCtx.role,
+          schoolId: authCtx.schoolId,
+          isAdmin: authCtx.isAdmin || authCtx.isSuperAdmin
+        }
+      : null
+  });
+
+  const activeCount = match ? getActiveParticipantsForRoom(match.id).length : 0;
+  return res.status(match || isDeleted ? 200 : 404).json({
+    success: Boolean(match) && !isDeleted,
+    valid: access.allowed,
+    state: access.state,
+    isDeleted,
+    reason: access.reason,
+    classroom: match && !isDeleted ? { ...match, connectedCount: activeCount } : null,
+    realtimeConfigured: getCfRealtimeConfig().configured
+  });
+});
+
+// 2. GET SINGLE Classroom by ID or Code (case-insensitive & hyphen-normalized)
+app.get('/api/classrooms/:idOrCode', (req, res) => {
+  const rawKey = String(req.params.idOrCode || '').trim();
+  const match = findNormalizedClassroom(rawKey);
 
   if (match) {
     if (match.isDeleted || match.status === 'deleted') {
       return res.json({ success: true, isDeleted: true, classroom: match });
     }
-    return res.json({ success: true, isDeleted: false, classroom: match });
+    return res.json({
+      success: true,
+      isDeleted: false,
+      classroom: { ...match, connectedCount: getActiveParticipantsForRoom(match.id).length }
+    });
   }
 
-  // Check if key is a valid format that was provisioned
+  if (dbDocs.has(`classroom_tombstones/${rawKey}`)) {
+    return res.json({ success: true, isDeleted: true, tombstone: dbDocs.get(`classroom_tombstones/${rawKey}`) });
+  }
+
   return res.status(404).json({ success: false, error: 'Classroom not found' });
 });
 
@@ -2511,37 +2680,23 @@ app.post('/api/classrooms', async (req, res) => {
     return res.status(400).json({ success: false, error: 'Classroom title is required' });
   }
 
-  const canonicalId = data.id || data.classroomId || ('cls_' + Math.random().toString(36).substring(2, 9));
-  const canonicalCode = data.code || data.classroomCode || ('CLS-' + Math.floor(1000 + Math.random() * 9000));
+  const canonicalId = String(data.id || data.classroomId || `cls_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 6)}`);
+  const canonicalCode = String(data.code || data.classroomCode || `CLS-${Math.floor(1000 + Math.random() * 9000)}`).toUpperCase();
 
-  const synchronized = {
+  const saved = syncClassroomToStores({
     ...data,
     id: canonicalId,
     classroomId: canonicalId,
     code: canonicalCode,
     classroomCode: canonicalCode,
-    hostEmail: data.hostEmail || authCtx.email,
+    staffEmail: data.staffEmail || data.hostEmail || authCtx.email,
+    hostEmail: data.hostEmail || data.staffEmail || authCtx.email,
     status: data.status || 'scheduled',
     isDeleted: Boolean(data.isDeleted),
     updatedAt: new Date().toISOString()
-  };
+  });
 
-  const existingIndex = inMemoryClassrooms.findIndex(c => 
-    c.id === canonicalId || 
-    c.classroomId === canonicalId ||
-    c.code === canonicalCode ||
-    c.classroomCode === canonicalCode
-  );
-
-  let updatedList = [...inMemoryClassrooms];
-  if (existingIndex >= 0) {
-    updatedList[existingIndex] = { ...updatedList[existingIndex], ...synchronized };
-  } else {
-    updatedList.unshift(synchronized);
-  }
-
-  saveClassroomsToDisk(updatedList);
-  return res.json({ success: true, classroom: synchronized });
+  return res.json({ success: true, classroom: saved });
 });
 
 // 4. POST / BATCH SYNC Classrooms from Host
@@ -2558,23 +2713,17 @@ app.post('/api/classrooms/sync', async (req, res) => {
     return res.status(400).json({ success: false, error: 'classrooms array is required' });
   }
 
-  let updatedList = [...inMemoryClassrooms];
+  let syncedCount = 0;
   for (const item of classrooms) {
-    if (!item.id && !item.classroomId) continue;
-    const cId = item.id || item.classroomId;
-    const idx = updatedList.findIndex(c => c.id === cId || c.classroomId === cId);
-    if (idx >= 0) {
-      updatedList[idx] = { ...updatedList[idx], ...item, updatedAt: item.updatedAt || new Date().toISOString() };
-    } else {
-      updatedList.push(item);
-    }
+    if (!item || (!item.id && !item.classroomId && !item.code)) continue;
+    const saved = syncClassroomToStores(item);
+    if (saved) syncedCount++;
   }
 
-  saveClassroomsToDisk(updatedList);
-  return res.json({ success: true, count: updatedList.length });
+  return res.json({ success: true, count: syncedCount, classrooms: getAllNormalizedClassrooms(false) });
 });
 
-// 5. PATCH Classroom fields (e.g. status: 'ended', isLocked: true, etc.)
+// 5. PATCH Classroom fields (e.g. status: 'live'|'ended', isLocked: true, etc.)
 app.patch('/api/classrooms/:id', async (req, res) => {
   const authCtx = await verifyRequestAuth(req, dbDocs);
   if (!authCtx) {
@@ -2584,22 +2733,32 @@ app.patch('/api/classrooms/:id', async (req, res) => {
     return res.status(403).json({ success: false, error: 'Staff or Administrator role required.' });
   }
   const cId = req.params.id;
-  const updates = req.body;
-
-  const idx = inMemoryClassrooms.findIndex(c => c.id === cId || c.classroomId === cId);
-  if (idx < 0) {
+  const updates = req.body || {};
+  const existing = findNormalizedClassroom(cId);
+  if (!existing) {
     return res.status(404).json({ success: false, error: 'Classroom not found' });
   }
 
-  const updatedList = [...inMemoryClassrooms];
-  updatedList[idx] = {
-    ...updatedList[idx],
+  const now = new Date().toISOString();
+  const nextStatus = updates.status ? String(updates.status).toLowerCase() : existing.status;
+  const enrichedUpdates: any = {
+    ...existing,
     ...updates,
-    updatedAt: new Date().toISOString()
+    id: existing.id,
+    status: nextStatus,
+    updatedAt: now
   };
+  if (nextStatus === 'live' && !enrichedUpdates.actualStartTime) {
+    enrichedUpdates.actualStartTime = now;
+    enrichedUpdates.startedAt = now;
+  }
+  if (nextStatus === 'ended') {
+    enrichedUpdates.actualEndTime = enrichedUpdates.actualEndTime || now;
+    enrichedUpdates.endedAt = enrichedUpdates.endedAt || now;
+  }
 
-  saveClassroomsToDisk(updatedList);
-  return res.json({ success: true, classroom: updatedList[idx] });
+  const saved = syncClassroomToStores(enrichedUpdates);
+  return res.json({ success: true, classroom: saved });
 });
 
 // 6. DELETE Classroom (mark tombstone)
@@ -2612,91 +2771,367 @@ app.delete('/api/classrooms/:id', async (req, res) => {
     return res.status(403).json({ success: false, error: 'Staff or Administrator role required.' });
   }
   const cId = req.params.id;
-  const idx = inMemoryClassrooms.findIndex(c => c.id === cId || c.classroomId === cId);
+  const existing = findNormalizedClassroom(cId);
+  const now = new Date().toISOString();
 
-  if (idx >= 0) {
-    const updatedList = [...inMemoryClassrooms];
-    updatedList[idx] = {
-      ...updatedList[idx],
+  if (existing) {
+    syncClassroomToStores({
+      ...existing,
       isDeleted: true,
       status: 'deleted',
-      deletedAt: new Date().toISOString(),
-      updatedAt: new Date().toISOString()
-    };
-    saveClassroomsToDisk(updatedList);
+      deletedAt: now,
+      deletedBy: authCtx.email,
+      updatedAt: now
+    });
+    dbDocs.set(`classroom_tombstones/${existing.id}`, {
+      id: existing.id,
+      classroomId: existing.id,
+      classroomCode: existing.code,
+      title: existing.title,
+      deletedAt: now,
+      deletedBy: authCtx.email,
+      isDeleted: true
+    });
   }
-
+  roomParticipants.delete(existing?.id || cId);
   return res.json({ success: true, message: 'Classroom deleted successfully' });
 });
 
-// Real-time room participants storage: classroomId -> Map of participantId -> participantData
-const roomParticipants = new Map<string, Map<string, any>>();
-
-// 7. GET /api/classrooms/:id/participants
+// 7. GET /api/classrooms/:id/participants (strictly deduplicated + fresh)
 app.get('/api/classrooms/:id/participants', (req, res) => {
-  const cId = req.params.id;
-  const partsMap = roomParticipants.get(cId) || new Map<string, any>();
-  const now = Date.now();
-  // Filter out any stale heartbeats older than 45 seconds
-  const activeList: any[] = [];
-  for (const [pId, p] of partsMap.entries()) {
-    const lastSeen = p.lastSeenAt ? new Date(p.lastSeenAt).getTime() : now;
-    if (now - lastSeen < 45000 && p.status !== 'left' && p.status !== 'kicked') {
-      activeList.push(p);
-    } else if (now - lastSeen >= 45000) {
-      partsMap.delete(pId);
-    }
-  }
-  return res.json({ success: true, participants: activeList });
+  const existing = findNormalizedClassroom(req.params.id);
+  const roomId = existing?.id || req.params.id;
+  const activeList = getActiveParticipantsForRoom(roomId);
+  return res.json({ success: true, count: activeList.length, participants: activeList });
 });
 
 // 8. POST /api/classrooms/:id/participants (Register / Heartbeat Presence)
-app.post('/api/classrooms/:id/participants', (req, res) => {
-  const cId = req.params.id;
+app.post('/api/classrooms/:id/participants', async (req, res) => {
+  const existing = findNormalizedClassroom(req.params.id);
+  const roomId = existing?.id || req.params.id;
   const participant = req.body;
   if (!participant || !participant.id) {
     return res.status(400).json({ success: false, error: 'Participant id is required' });
   }
 
-  if (!roomParticipants.has(cId)) {
-    roomParticipants.set(cId, new Map());
+  if (!roomParticipants.has(roomId)) {
+    roomParticipants.set(roomId, new Map());
   }
-  const partsMap = roomParticipants.get(cId)!;
+  const partsMap = roomParticipants.get(roomId)!;
 
-  // Strict deduplication by userEmail (normalized) or userId
-  const targetEmail = (participant.userEmail || '').trim().toLowerCase();
-  const targetUserId = participant.userId;
+  const targetEmail = String(participant.userEmail || '').trim().toLowerCase();
+  const targetUserId = String(participant.userId || '').trim();
 
+  let prevRecord: any = null;
   for (const [existingId, p] of partsMap.entries()) {
-    const existingEmail = (p.userEmail || '').trim().toLowerCase();
-    const existingUserId = p.userId;
-    const sameEmail = targetEmail && existingEmail && targetEmail === existingEmail;
-    const sameUserId = targetUserId && existingUserId && targetUserId === existingUserId;
+    const existingEmail = String(p.userEmail || '').trim().toLowerCase();
+    const existingUserId = String(p.userId || '').trim();
+    const sameEmail = Boolean(targetEmail && existingEmail && targetEmail === existingEmail);
+    const sameUserId = Boolean(targetUserId && existingUserId && targetUserId === existingUserId);
 
-    if (sameEmail || sameUserId) {
+    if (sameEmail || sameUserId || existingId === participant.id) {
+      prevRecord = prevRecord || p;
       if (existingId !== participant.id) {
         partsMap.delete(existingId);
       }
     }
   }
 
+  const now = new Date().toISOString();
   partsMap.set(participant.id, {
+    ...prevRecord,
     ...participant,
-    lastSeenAt: new Date().toISOString()
+    classroomId: roomId,
+    userEmail: targetEmail,
+    sfuSessionId: participant.sfuSessionId || prevRecord?.sfuSessionId,
+    publishedTracks: Array.isArray(participant.publishedTracks)
+      ? participant.publishedTracks
+      : prevRecord?.publishedTracks || [],
+    joinedAt: prevRecord?.joinedAt || participant.joinedAt || now,
+    lastSeenAt: now
   });
 
-  return res.json({ success: true, count: partsMap.size });
+  const activeList = getActiveParticipantsForRoom(roomId);
+  return res.json({ success: true, count: activeList.length, participants: activeList });
 });
 
 // 9. DELETE /api/classrooms/:id/participants/:participantId (Leave / disconnect)
 app.delete('/api/classrooms/:id/participants/:participantId', (req, res) => {
-  const cId = req.params.id;
+  const existing = findNormalizedClassroom(req.params.id);
+  const roomId = existing?.id || req.params.id;
   const pId = req.params.participantId;
-  const partsMap = roomParticipants.get(cId);
+  const partsMap = roomParticipants.get(roomId);
   if (partsMap) {
     partsMap.delete(pId);
   }
-  return res.json({ success: true });
+  return res.json({ success: true, count: getActiveParticipantsForRoom(roomId).length });
+});
+
+// 9b. CLOUDFLARE REALTIME SFU PROXY ROUTES (Backend-only secrets; zero third-party TURN)
+app.get('/api/classrooms/:id/realtime/status', async (req, res) => {
+  const cfg = getCfRealtimeConfig();
+  if (req.query.verify === 'true') {
+    const rateKey = `verify:${req.ip}`;
+    if (!allowRealtimeRequest(rateKey, 15)) {
+      return res.status(429).json({ success: false, error: 'Too many verification checks. Please wait a minute.' });
+    }
+    if (!cfg.configured) {
+      return res.json({
+        success: true,
+        provider: cfg.provider,
+        configured: false,
+        liveVerified: false,
+        diagnosticMessage: cfg.diagnosticMessage
+      });
+    }
+    const probe = await cfSfuCreateSession(cfg);
+    if (!probe.ok || !probe.data?.sessionId) {
+      return res.status(probe.status === 401 || probe.status === 403 ? 502 : probe.status || 502).json({
+        success: false,
+        provider: cfg.provider,
+        configured: true,
+        liveVerified: false,
+        upstreamStatus: probe.status,
+        diagnosticMessage: probe.error || 'Cloudflare Realtime credential check failed.'
+      });
+    }
+    return res.json({
+      success: true,
+      provider: cfg.provider,
+      configured: true,
+      liveVerified: true,
+      diagnosticMessage: 'Cloudflare Realtime SFU live handshake succeeded and API keys are active.'
+    });
+  }
+  return res.json({
+    success: true,
+    provider: cfg.provider,
+    configured: cfg.configured,
+    diagnosticMessage: cfg.diagnosticMessage
+  });
+});
+
+app.post('/api/classrooms/:id/realtime/session', async (req, res) => {
+  const rateKey = `sess:${req.ip}:${req.params.id}`;
+  if (!allowRealtimeRequest(rateKey, 60)) {
+    return res.status(429).json({ success: false, error: 'Too many session requests. Please wait a moment.' });
+  }
+  const existing = findNormalizedClassroom(req.params.id);
+  const authCtx = await verifyRequestAuth(req, dbDocs).catch(() => null);
+  const access = checkClassroomJoinAccess({
+    classroom: existing,
+    isDeleted: Boolean(existing?.isDeleted),
+    user: authCtx
+      ? {
+          uid: authCtx.uid,
+          email: authCtx.email,
+          role: authCtx.role,
+          schoolId: authCtx.schoolId,
+          isAdmin: authCtx.isAdmin || authCtx.isSuperAdmin
+        }
+      : { uid: String(req.body?.participantId || '') }
+  });
+  if (!access.allowed && access.state !== 'scheduled') {
+    return res.status(access.state === 'not_found' ? 404 : 403).json({ success: false, error: access.reason });
+  }
+
+  const cfg = getCfRealtimeConfig();
+  if (!cfg.configured) {
+    return res.status(503).json({
+      success: false,
+      code: 'REALTIME_NOT_CONFIGURED',
+      provider: cfg.provider,
+      error: cfg.diagnosticMessage
+    });
+  }
+
+  const created = await cfSfuCreateSession(cfg);
+  if (!created.ok || !created.data?.sessionId) {
+    return res.status(created.status || 502).json({
+      success: false,
+      error: created.error || 'Unable to create Cloudflare Realtime session.'
+    });
+  }
+
+  const roomId = existing!.id;
+  const participantId = String(req.body?.participantId || '').trim();
+  if (participantId) {
+    if (!roomParticipants.has(roomId)) roomParticipants.set(roomId, new Map());
+    const partsMap = roomParticipants.get(roomId)!;
+    const current = partsMap.get(participantId) || { id: participantId, classroomId: roomId };
+    partsMap.set(participantId, {
+      ...current,
+      sfuSessionId: created.data.sessionId,
+      lastSeenAt: new Date().toISOString()
+    });
+  }
+
+  return res.json({
+    success: true,
+    provider: cfg.provider,
+    sessionId: created.data.sessionId
+  });
+});
+
+app.post('/api/classrooms/:id/realtime/publish', async (req, res) => {
+  const rateKey = `pub:${req.ip}:${req.params.id}`;
+  if (!allowRealtimeRequest(rateKey, 90)) {
+    return res.status(429).json({ success: false, error: 'Rate limit exceeded.' });
+  }
+  const existing = findNormalizedClassroom(req.params.id);
+  if (!existing || existing.isDeleted || existing.status === 'deleted') {
+    return res.status(404).json({ success: false, error: 'Classroom not found.' });
+  }
+  const cfg = getCfRealtimeConfig();
+  if (!cfg.configured) {
+    return res.status(503).json({ success: false, code: 'REALTIME_NOT_CONFIGURED', error: cfg.diagnosticMessage });
+  }
+
+  const { sessionId, sessionDescription, tracks, participantId } = req.body || {};
+  if (!sessionId || !sessionDescription?.sdp || !Array.isArray(tracks) || tracks.length === 0) {
+    return res.status(400).json({ success: false, error: 'sessionId, sessionDescription, and tracks are required.' });
+  }
+
+  const sanitizedTracks = tracks
+    .filter((t: any) => t && t.mid && t.trackName)
+    .map((t: any) => ({
+      location: 'local' as const,
+      mid: String(t.mid),
+      trackName: String(t.trackName)
+    }));
+
+  const sfuRes = await cfSfuNewTracks(cfg, String(sessionId), {
+    sessionDescription: { type: 'offer', sdp: String(sessionDescription.sdp) },
+    tracks: sanitizedTracks
+  });
+  if (!sfuRes.ok) {
+    return res.status(sfuRes.status || 502).json({ success: false, error: sfuRes.error });
+  }
+
+  // Record published tracks in authoritative room presence
+  if (participantId) {
+    const roomId = existing.id;
+    if (!roomParticipants.has(roomId)) roomParticipants.set(roomId, new Map());
+    const partsMap = roomParticipants.get(roomId)!;
+    const current = partsMap.get(String(participantId)) || { id: String(participantId), classroomId: roomId };
+    const existingTracks: any[] = Array.isArray(current.publishedTracks) ? current.publishedTracks : [];
+    const now = new Date().toISOString();
+    const byName = new Map<string, any>();
+    existingTracks.forEach((t) => byName.set(t.trackName, t));
+    tracks.forEach((t: any) => {
+      if (!t?.mid || !t?.trackName) return;
+      byName.set(String(t.trackName), {
+        mid: String(t.mid),
+        trackName: String(t.trackName),
+        kind: t.kind === 'audio' ? 'audio' : 'video',
+        source: t.source === 'screen' ? 'screen' : t.kind === 'audio' ? 'microphone' : 'camera',
+        enabled: t.enabled !== false,
+        publishedAt: now
+      });
+    });
+    partsMap.set(String(participantId), {
+      ...current,
+      sfuSessionId: String(sessionId),
+      publishedTracks: Array.from(byName.values()),
+      lastSeenAt: now
+    });
+  }
+
+  return res.json({
+    success: true,
+    sessionDescription: sfuRes.data?.sessionDescription,
+    tracks: sfuRes.data?.tracks || [],
+    requiresImmediateRenegotiation: Boolean(sfuRes.data?.requiresImmediateRenegotiation)
+  });
+});
+
+app.post('/api/classrooms/:id/realtime/subscribe', async (req, res) => {
+  const rateKey = `sub:${req.ip}:${req.params.id}`;
+  if (!allowRealtimeRequest(rateKey, 120)) {
+    return res.status(429).json({ success: false, error: 'Rate limit exceeded.' });
+  }
+  const existing = findNormalizedClassroom(req.params.id);
+  if (!existing || existing.isDeleted || existing.status === 'deleted') {
+    return res.status(404).json({ success: false, error: 'Classroom not found.' });
+  }
+  const cfg = getCfRealtimeConfig();
+  if (!cfg.configured) {
+    return res.status(503).json({ success: false, code: 'REALTIME_NOT_CONFIGURED', error: cfg.diagnosticMessage });
+  }
+
+  const { sessionId, tracks } = req.body || {};
+  if (!sessionId || !Array.isArray(tracks) || tracks.length === 0) {
+    return res.status(400).json({ success: false, error: 'sessionId and remote tracks are required.' });
+  }
+
+  const sanitizedTracks = tracks
+    .filter((t: any) => t && t.sessionId && t.trackName)
+    .map((t: any) => ({
+      location: 'remote' as const,
+      sessionId: String(t.sessionId),
+      trackName: String(t.trackName)
+    }));
+
+  const sfuRes = await cfSfuNewTracks(cfg, String(sessionId), { tracks: sanitizedTracks });
+  if (!sfuRes.ok) {
+    return res.status(sfuRes.status || 502).json({ success: false, error: sfuRes.error });
+  }
+
+  return res.json({
+    success: true,
+    sessionDescription: sfuRes.data?.sessionDescription,
+    tracks: sfuRes.data?.tracks || [],
+    requiresImmediateRenegotiation: Boolean(sfuRes.data?.requiresImmediateRenegotiation)
+  });
+});
+
+app.put('/api/classrooms/:id/realtime/renegotiate', async (req, res) => {
+  const cfg = getCfRealtimeConfig();
+  if (!cfg.configured) {
+    return res.status(503).json({ success: false, code: 'REALTIME_NOT_CONFIGURED', error: cfg.diagnosticMessage });
+  }
+  const { sessionId, sessionDescription } = req.body || {};
+  if (!sessionId || !sessionDescription?.sdp || !sessionDescription?.type) {
+    return res.status(400).json({ success: false, error: 'sessionId and sessionDescription are required.' });
+  }
+  const sfuRes = await cfSfuRenegotiate(cfg, String(sessionId), {
+    type: sessionDescription.type === 'offer' ? 'offer' : 'answer',
+    sdp: String(sessionDescription.sdp)
+  });
+  if (!sfuRes.ok) {
+    return res.status(sfuRes.status || 502).json({ success: false, error: sfuRes.error });
+  }
+  return res.json({ success: true, data: sfuRes.data });
+});
+
+app.put('/api/classrooms/:id/realtime/tracks/close', async (req, res) => {
+  const existing = findNormalizedClassroom(req.params.id);
+  const cfg = getCfRealtimeConfig();
+  if (!cfg.configured) {
+    return res.status(503).json({ success: false, code: 'REALTIME_NOT_CONFIGURED', error: cfg.diagnosticMessage });
+  }
+  const { sessionId, tracks, participantId, trackNames } = req.body || {};
+  if (!sessionId || !Array.isArray(tracks) || tracks.length === 0) {
+    return res.status(400).json({ success: false, error: 'sessionId and tracks mids are required.' });
+  }
+  const mids = tracks.filter((t: any) => t && t.mid).map((t: any) => ({ mid: String(t.mid) }));
+  const sfuRes = await cfSfuCloseTracks(cfg, String(sessionId), mids, true);
+  if (participantId && existing && Array.isArray(trackNames)) {
+    const partsMap = roomParticipants.get(existing.id);
+    const current = partsMap?.get(String(participantId));
+    if (partsMap && current && Array.isArray(current.publishedTracks)) {
+      const drop = new Set(trackNames.map(String));
+      partsMap.set(String(participantId), {
+        ...current,
+        publishedTracks: current.publishedTracks.filter((t: any) => !drop.has(String(t.trackName))),
+        lastSeenAt: new Date().toISOString()
+      });
+    }
+  }
+  if (!sfuRes.ok) {
+    return res.status(sfuRes.status || 502).json({ success: false, error: sfuRes.error });
+  }
+  return res.json({ success: true, data: sfuRes.data });
 });
 
 // 10. WebRTC In-Memory Signal Relay

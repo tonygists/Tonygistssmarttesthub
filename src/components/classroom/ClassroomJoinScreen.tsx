@@ -19,7 +19,8 @@ import {
 } from 'lucide-react';
 import { doc, onSnapshot, db } from '../../firebase';
 import { LiveClassroom } from '../../types';
-import { findClassroomByIdOrCode } from '../../services/classroomStorage';
+import { validateClassroomLink } from '../../services/classroomStorage';
+import { isClassroomLiveStatus, isClassroomEndedStatus, isClassroomExpired } from '../../utils/classroomHelpers';
 import { LiveClassroomRoom } from './LiveClassroomRoom';
 import { navigateTo } from '../../utils/router';
 
@@ -48,6 +49,9 @@ export const ClassroomJoinScreen: React.FC<ClassroomJoinScreenProps> = ({
   const [classroom, setClassroom] = useState<LiveClassroom | null>(null);
   const [isDeleted, setIsDeleted] = useState(false);
   const [notFound, setNotFound] = useState(false);
+  const [networkError, setNetworkError] = useState(false);
+  const [statusReason, setStatusReason] = useState('');
+  const [validationState, setValidationState] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [isInsideRoom, setIsInsideRoom] = useState(false);
@@ -62,23 +66,38 @@ export const ClassroomJoinScreen: React.FC<ClassroomJoinScreenProps> = ({
   const [authError, setAuthError] = useState('');
   const [stableGuestUser, setStableGuestUser] = useState<any | null>(null);
 
-  // 1. Resolve Classroom from ID or Code (Single Source of Truth)
+  // 1. Resolve Classroom from ID or Code (Timeout-guarded validation — never hangs indefinitely)
   const resolveClassroom = async (lookupKey: string) => {
     setLoading(true);
     setAuthError('');
     setIsDeleted(false);
     setNotFound(false);
+    setNetworkError(false);
+    setStatusReason('');
 
     try {
-      const result = await findClassroomByIdOrCode(lookupKey);
-      if (result.isDeleted) {
+      const result = await validateClassroomLink(lookupKey, currentUser ? {
+        uid: currentUser.uid,
+        email: currentUser.email,
+        role: currentUser.role,
+        schoolId: currentUser.schoolId,
+        classLevel: currentUser.classLevel
+      } : null);
+
+      setValidationState(result.state);
+      setStatusReason(result.reason || '');
+
+      if (result.state === 'network_error' || result.networkError) {
+        setNetworkError(true);
+        setClassroom(null);
+      } else if (result.isDeleted || result.state === 'deleted') {
         setIsDeleted(true);
         setClassroom(null);
       } else if (result.classroom) {
         setClassroom(result.classroom);
         setIsDeleted(false);
         setNotFound(false);
-        // If loaded by code, update URL to canonical format /classroom/:id without page reload
+        setNetworkError(false);
         if (result.classroom.id && window.location.pathname !== `/classroom/${result.classroom.id}`) {
           window.history.replaceState({}, '', `/classroom/${result.classroom.id}`);
         }
@@ -87,8 +106,9 @@ export const ClassroomJoinScreen: React.FC<ClassroomJoinScreenProps> = ({
         setClassroom(null);
       }
     } catch (err) {
-      console.warn('Error resolving classroom:', err);
-      setNotFound(true);
+      console.warn('Error validating classroom:', err);
+      setNetworkError(true);
+      setStatusReason('Unable to validate this classroom link right now. Please retry.');
     } finally {
       setLoading(false);
       setIsRefreshing(false);
@@ -103,11 +123,14 @@ export const ClassroomJoinScreen: React.FC<ClassroomJoinScreenProps> = ({
 
   useEffect(() => {
     if (identifier) {
-      resolveClassroom(identifier);
+      void resolveClassroom(identifier);
+    } else {
+      setLoading(false);
+      setNotFound(true);
     }
   }, [identifier]);
 
-  // 2. Real-time Subscription to Classroom Document for Instant State Changes
+  // 2. Real-time Subscription to Classroom Document (no infinite refetch loop when doc is absent in Firestore)
   useEffect(() => {
     if (!classroom?.id) return;
 
@@ -118,11 +141,8 @@ export const ClassroomJoinScreen: React.FC<ClassroomJoinScreenProps> = ({
           setIsDeleted(true);
           setClassroom(null);
         } else {
-          setClassroom(cloudData);
+          setClassroom((prev) => (prev ? { ...prev, ...cloudData } : cloudData));
         }
-      } else {
-        // Document removed -> re-check tombstone / status
-        resolveClassroom(classroom.id);
       }
     }, (err) => {
       console.warn('Real-time classroom subscription warning:', err);
@@ -255,8 +275,53 @@ export const ClassroomJoinScreen: React.FC<ClassroomJoinScreenProps> = ({
       <div className="min-h-[70vh] flex items-center justify-center p-4">
         <div className="max-w-md w-full bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-4 shadow-sm">
           <div className="w-10 h-10 border-4 border-indigo-600 border-t-transparent rounded-full animate-spin mx-auto"></div>
-          <h2 className="text-sm font-bold text-slate-800">Resolving Live Classroom...</h2>
-          <p className="text-xs text-slate-400 font-mono">Verifying classroom ID and active credentials</p>
+          <h2 className="text-sm font-bold text-slate-800">Validating Virtual Classroom Link...</h2>
+          <p className="text-xs text-slate-400 font-mono">Checking classroom status and access permissions</p>
+        </div>
+      </div>
+    );
+  }
+
+  // NETWORK ERROR STATE (with Retry)
+  if (networkError) {
+    return (
+      <div className="min-h-[75vh] flex items-center justify-center p-4">
+        <div className="max-w-md w-full bg-white rounded-2xl border border-amber-200 p-8 text-center space-y-5 shadow-lg animate-fadeIn" id="classroom-network-error-state">
+          <div className="w-14 h-14 bg-amber-50 border border-amber-200 text-amber-600 rounded-2xl flex items-center justify-center mx-auto">
+            <AlertCircle className="w-7 h-7" />
+          </div>
+          <div className="space-y-2">
+            <span className="text-[10px] font-black font-mono px-2.5 py-0.5 rounded-full bg-amber-100 text-amber-800 uppercase tracking-wider">
+              Connection Interrupted
+            </span>
+            <h1 className="text-xl font-black text-slate-900 tracking-tight">Unable to Validate Classroom</h1>
+            <p className="text-xs text-slate-600 leading-relaxed">
+              {statusReason || 'The classroom server could not be reached right now. Please check your internet connection and retry.'}
+            </p>
+          </div>
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setIsRefreshing(true);
+                void resolveClassroom(identifier);
+              }}
+              className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-xs rounded-xl flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 ${isRefreshing ? 'animate-spin' : ''}`} />
+              <span>Retry</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                if (onBack) onBack();
+                else navigateTo('/');
+              }}
+              className="px-4 py-2.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-xs rounded-xl cursor-pointer"
+            >
+              Back
+            </button>
+          </div>
         </div>
       </div>
     );
@@ -375,8 +440,9 @@ export const ClassroomJoinScreen: React.FC<ClassroomJoinScreenProps> = ({
     );
   }
 
-  // STATE 3: ENDED CLASSROOM
-  if (classroom.status === 'ended' || classroom.status === 'cancelled') {
+  // STATE 3: ENDED / CANCELLED / EXPIRED CLASSROOM
+  const isExpired = validationState === 'expired' || isClassroomExpired(classroom as any);
+  if (isClassroomEndedStatus(classroom.status) || classroom.status === 'cancelled' || isExpired) {
     return (
       <div className="min-h-[75vh] flex items-center justify-center p-4">
         <div className="max-w-md w-full bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-5 shadow-lg animate-fadeIn" id="classroom-ended-state">
@@ -386,11 +452,18 @@ export const ClassroomJoinScreen: React.FC<ClassroomJoinScreenProps> = ({
 
           <div className="space-y-2">
             <span className="text-[10px] font-black font-mono px-2.5 py-0.5 rounded-full bg-slate-200 text-slate-700 uppercase tracking-wider">
-              Concluded Session
+              {classroom.status === 'cancelled' ? 'Cancelled Session' : isExpired ? 'Expired Link' : 'Concluded Session'}
             </span>
-            <h1 className="text-xl font-black text-slate-900 tracking-tight">Classroom Ended</h1>
+            <h1 className="text-xl font-black text-slate-900 tracking-tight">
+              {classroom.status === 'cancelled' ? 'Classroom Cancelled' : isExpired ? 'Classroom Link Expired' : 'Classroom Ended'}
+            </h1>
             <p className="text-xs text-slate-600 leading-relaxed">
-              This classroom has ended and is no longer accepting participants.
+              {statusReason ||
+                (classroom.status === 'cancelled'
+                  ? 'This classroom session has been cancelled.'
+                  : isExpired
+                  ? 'This classroom link has expired and can no longer be joined.'
+                  : 'This classroom has ended and is no longer accepting participants.')}
             </p>
           </div>
 
@@ -419,7 +492,7 @@ export const ClassroomJoinScreen: React.FC<ClassroomJoinScreenProps> = ({
   }
 
   // STATE 2: SCHEDULED / NOT STARTED CLASSROOM
-  const isLive = classroom.status === 'live' || classroom.status === 'active' || classroom.status === 'paused';
+  const isLive = isClassroomLiveStatus(classroom.status);
 
   if (!isLive) {
     return (

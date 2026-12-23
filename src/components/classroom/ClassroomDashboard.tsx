@@ -133,21 +133,22 @@ export const ClassroomDashboard: React.FC<ClassroomDashboardProps> = ({
     // Auto-sync all host classrooms to shared server API so students and public links have instant access
     syncAllLocalClassroomsToServer();
 
-    // Query server API for full synchronized list with client caching
-    fetchWithCache('/api/classrooms', undefined, 60000)
+    // Query live server API without stale 60s caching so teachers see status changes immediately
+    fetch('/api/classrooms', { cache: 'no-store' })
+      .then((res) => (res.ok ? res.json() : null))
       .then(data => {
-        if (data.success && Array.isArray(data.classrooms)) {
+        if (data?.success && Array.isArray(data.classrooms)) {
           const localStored = getStoredClassrooms();
           const mergedMap = new Map<string, LiveClassroom>();
           localStored.forEach(item => mergedMap.set(item.id, item));
           data.classrooms.forEach((item: LiveClassroom) => mergedMap.set(item.id, item));
           const combined = Array.from(mergedMap.values());
-          
-          const filtered = combined.filter(isLiveAndNotDeleted);
+
           try {
-            localStorage.setItem('tg_virtual_classrooms_v1', JSON.stringify(filtered));
+            localStorage.setItem('tg_virtual_classrooms_v1', JSON.stringify(combined));
           } catch (e) {}
 
+          const filtered = combined.filter(isLiveAndNotDeleted);
           filtered.sort((a, b) => (b.date + b.startTime).localeCompare(a.date + a.startTime));
           setClassrooms(filtered);
         }
@@ -171,19 +172,18 @@ export const ClassroomDashboard: React.FC<ClassroomDashboardProps> = ({
           allCloudCls.push(data);
         }
       });
-      
-      // Merge with local storage
+
       const localStored = getStoredClassrooms();
       const mergedMap = new Map<string, LiveClassroom>();
       localStored.forEach(item => mergedMap.set(item.id, item));
       allCloudCls.forEach(item => mergedMap.set(item.id, item));
       const combined = Array.from(mergedMap.values());
-      const filtered = combined.filter(isLiveAndNotDeleted);
-      
+
       try {
-        localStorage.setItem('tg_virtual_classrooms_v1', JSON.stringify(filtered));
+        localStorage.setItem('tg_virtual_classrooms_v1', JSON.stringify(combined));
       } catch (e) {}
 
+      const filtered = combined.filter(isLiveAndNotDeleted);
       filtered.sort((a, b) => (b.date + b.startTime).localeCompare(a.date + a.startTime));
       setClassrooms(filtered);
     }, (err) => {
