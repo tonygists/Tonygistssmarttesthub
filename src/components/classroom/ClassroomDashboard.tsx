@@ -24,8 +24,10 @@ import {
   Lock, 
   Unlock, 
   School,
-  AlertCircle
+  AlertCircle,
+  Film
 } from 'lucide-react';
+import { RecordingLibrary } from './RecordingLibrary';
 import { 
   collection, 
   doc, 
@@ -74,7 +76,7 @@ export const ClassroomDashboard: React.FC<ClassroomDashboardProps> = ({
   students = [],
   onEnterClassroom
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<'myClassrooms' | 'upcoming' | 'live' | 'past' | 'participants' | 'history'>('myClassrooms');
+  const [activeSubTab, setActiveSubTab] = useState<'myClassrooms' | 'upcoming' | 'live' | 'past' | 'participants' | 'history' | 'recordings'>('myClassrooms');
   const [classrooms, setClassrooms] = useState<LiveClassroom[]>([]);
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
@@ -539,8 +541,25 @@ export const ClassroomDashboard: React.FC<ClassroomDashboardProps> = ({
           <History className="w-3.5 h-3.5" />
           <span>Classroom History</span>
         </button>
+
+        <button
+          type="button"
+          onClick={() => setActiveSubTab('recordings')}
+          className={`px-4 py-2 rounded-lg transition-all cursor-pointer whitespace-nowrap flex items-center gap-1.5 ${
+            activeSubTab === 'recordings'
+              ? 'bg-indigo-600 text-white shadow-xs'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          <Film className="w-3.5 h-3.5" />
+          <span>Recordings</span>
+        </button>
       </div>
 
+      {activeSubTab === 'recordings' ? (
+        <RecordingLibrary hostEmail={staffUser.email} />
+      ) : (
+      <>
       {/* 4. SEARCH & FILTER BAR */}
       <div className="flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-3 bg-white p-3.5 rounded-xl border border-slate-200 shadow-2xs">
         <div className="flex items-center gap-2 flex-1 max-w-md">
@@ -729,6 +748,8 @@ export const ClassroomDashboard: React.FC<ClassroomDashboardProps> = ({
           </div>
         )}
       </div>
+      </>
+      )}
 
       {/* 6. CREATE / EDIT CLASSROOM MODAL */}
       {showCreateModal && (

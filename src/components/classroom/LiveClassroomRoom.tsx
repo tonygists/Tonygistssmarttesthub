@@ -40,7 +40,13 @@ import {
   Upload,
   Image as ImageIcon,
   FileDown,
-  Paperclip
+  Paperclip,
+  Bell,
+  Pin,
+  CornerDownRight,
+  CheckCircle2,
+  Loader2,
+  Send
 } from 'lucide-react';
 import { 
   collection, 
@@ -63,9 +69,12 @@ import {
   ClassroomMessage, 
   ClassroomQuestion, 
   ClassroomPoll, 
-  ClassroomMaterial 
+  ClassroomMaterial,
+  ClassroomNotification,
+  ClassroomRecording
 } from '../../types';
 import { getStoredClassrooms, updateClassroomFields } from '../../services/classroomStorage';
+import { getAuthHeaders } from '../../services/firestore-adapter';
 import {
   CloudflareRealtimeSessionClient,
   type RealtimeConnectionStatus
@@ -188,13 +197,139 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const isScreenSharingRef = useRef(isScreenSharing);
   const mediaRecorderRef = useRef<MediaRecorder | null>(null);
   const recordedChunksRef = useRef<Blob[]>([]);
+  const whiteboardCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const compositorRafRef = useRef<number | null>(null);
+  const compositorAudioCtxRef = useRef<AudioContext | null>(null);
+  const stageModeRef = useRef(stageMode);
   const [isRecording, setIsRecording] = useState(false);
+  const [activeRecordingId, setActiveRecordingId] = useState<string | null>(null);
+  const [recordingStartedAt, setRecordingStartedAt] = useState<string | null>(null);
+  const [recordingElapsedSec, setRecordingElapsedSec] = useState(0);
+  const [recordingUploadState, setRecordingUploadState] = useState<'idle' | 'uploading' | 'processing' | 'ready' | 'error'>('idle');
+  const [recordingStatusMsg, setRecordingStatusMsg] = useState('');
+  const [readyRecordingPrompt, setReadyRecordingPrompt] = useState<{
+    recording: ClassroomRecording;
+    downloadUrl: string;
+    fileName: string;
+    isMp4Ready: boolean;
+  } | null>(null);
+
+  // Enhanced Q&A threading & official answer state
+  const [serverQuestionsMap, setServerQuestionsMap] = useState<Map<string, ClassroomQuestion>>(new Map());
+  const [replyingToQId, setReplyingToQId] = useState<string | null>(null);
+  const [replyDraft, setReplyDraft] = useState('');
+  const [answeringQId, setAnsweringQId] = useState<string | null>(null);
+  const [answerDraft, setAnswerDraft] = useState('');
+  const [unreadQaCount, setUnreadQaCount] = useState(0);
+  const activeTabRef = useRef(activeTab);
+
+  // Real-time notification popup queue (deduplicated per client)
+  const [liveToast, setLiveToast] = useState<ClassroomNotification | null>(null);
+  const seenNotificationIdsRef = useRef<Set<string>>(new Set());
+  const notificationsHydratedRef = useRef(false);
+  const liveToastTimerRef = useRef<number | null>(null);
 
   useEffect(() => { isMutedRef.current = isMuted; }, [isMuted]);
   useEffect(() => { isVideoOnRef.current = isVideoOn; }, [isVideoOn]);
   useEffect(() => { isHandRaisedRef.current = isHandRaised; }, [isHandRaised]);
   useEffect(() => { isScreenSharingRef.current = isScreenSharing; }, [isScreenSharing]);
   useEffect(() => { participantsRef.current = participants; }, [participants]);
+  useEffect(() => { stageModeRef.current = stageMode; }, [stageMode]);
+  useEffect(() => {
+    activeTabRef.current = activeTab;
+    if (activeTab === 'qa') setUnreadQaCount(0);
+  }, [activeTab]);
+
+  // Format elapsed seconds as HH:MM:SS
+  const formatRecTimer = (secs: number) => {
+    const s = Math.max(0, Math.floor(secs || 0));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    return [h, m, r].map((n) => String(n).padStart(2, '0')).join(':');
+  };
+
+  // Authoritative timestamp-based live recording timer (accurate across tab switches)
+  useEffect(() => {
+    const effectiveStart = recordingStartedAt || (classroom?.isRecording ? classroom?.activeRecordingStartedAt : null);
+    if (!effectiveStart || (!isRecording && !classroom?.isRecording)) {
+      if (!isRecording) setRecordingElapsedSec(0);
+      return;
+    }
+    const startMs = new Date(effectiveStart).getTime();
+    if (!Number.isFinite(startMs)) return;
+    const tick = () => setRecordingElapsedSec(Math.max(0, Math.floor((Date.now() - startMs) / 1000)));
+    tick();
+    const id = window.setInterval(tick, 500);
+    return () => window.clearInterval(id);
+  }, [isRecording, recordingStartedAt, classroom?.isRecording, classroom?.activeRecordingStartedAt]);
+
+  // Hydrate & poll Q&A threads (with replies & official answers) + real-time classroom notifications
+  const fetchQuestionsAndNotifications = React.useCallback(async () => {
+    if (!classroomId) return;
+    try {
+      const qRes = await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/questions`);
+      if (qRes.ok) {
+        const qData = await qRes.json();
+        if (Array.isArray(qData?.questions)) {
+          const nextMap = new Map<string, ClassroomQuestion>();
+          qData.questions.forEach((item: any) => {
+            if (item && item.id) {
+              nextMap.set(item.id, {
+                ...item,
+                questionText: item.questionText || item.text || '',
+                replies: Array.isArray(item.replies) ? item.replies : []
+              });
+            }
+          });
+          setServerQuestionsMap(nextMap);
+        }
+      }
+    } catch {}
+
+    try {
+      const nRes = await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/notifications`);
+      if (!nRes.ok) return;
+      const nData = await nRes.json();
+      const items: ClassroomNotification[] = Array.isArray(nData?.notifications) ? nData.notifications : [];
+      if (!notificationsHydratedRef.current) {
+        // Seed existing IDs on first load so reconnecting users do not get flooded with old popups
+        items.forEach((n) => seenNotificationIdsRef.current.add(n.id));
+        notificationsHydratedRef.current = true;
+        return;
+      }
+      const newestUnseen = items
+        .slice()
+        .reverse()
+        .filter((n) => n && n.id && !seenNotificationIdsRef.current.has(n.id));
+      for (const n of newestUnseen) {
+        seenNotificationIdsRef.current.add(n.id);
+        if (n.type === 'new_question' && activeTabRef.current !== 'qa') {
+          setUnreadQaCount((c) => c + 1);
+        }
+        // Do not toast a user's own question back to them
+        if (n.actorId && n.actorId === currentUser.uid && (n.type === 'new_question' || n.type === 'new_reply')) {
+          continue;
+        }
+        setLiveToast(n);
+        if (liveToastTimerRef.current) window.clearTimeout(liveToastTimerRef.current);
+        liveToastTimerRef.current = window.setTimeout(() => setLiveToast(null), 6500);
+      }
+    } catch {}
+  }, [classroomId, currentUser.uid]);
+
+  useEffect(() => {
+    notificationsHydratedRef.current = false;
+    seenNotificationIdsRef.current.clear();
+    void fetchQuestionsAndNotifications();
+    const id = window.setInterval(() => {
+      void fetchQuestionsAndNotifications();
+    }, 4000);
+    return () => {
+      window.clearInterval(id);
+      if (liveToastTimerRef.current) window.clearTimeout(liveToastTimerRef.current);
+    };
+  }, [fetchQuestionsAndNotifications]);
 
   // Merge server API and Firestore participants without ever letting Firestore wipe out SFU tracks
   const mergeAndSetParticipants = React.useCallback(() => {
@@ -1199,57 +1334,270 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     }
   };
 
-  // Real local recording toggle (records screen share or camera + mic to downloadable WebM)
-  const toggleRecording = () => {
-    if (isRecording && mediaRecorderRef.current) {
+  // Composite recording pipeline: captures video gallery / screen share / live whiteboard + mixed audio -> R2 + FFmpeg MP4
+  const cleanupCompositor = () => {
+    if (compositorRafRef.current) {
+      cancelAnimationFrame(compositorRafRef.current);
+      compositorRafRef.current = null;
+    }
+    if (compositorAudioCtxRef.current) {
+      compositorAudioCtxRef.current.close().catch(() => {});
+      compositorAudioCtxRef.current = null;
+    }
+  };
+
+  const uploadRecordingBlob = async (
+    blob: Blob,
+    recId: string | null,
+    startedAtIso: string,
+    durationSec: number,
+    mimeType: string
+  ) => {
+    setRecordingUploadState('uploading');
+    setRecordingStatusMsg('Uploading recording to Cloudflare R2 and converting to MP4...');
+    try {
+      const authHeaders = await getAuthHeaders(true);
+      const title = `${classroom?.title || 'Classroom'} — ${new Date(startedAtIso).toLocaleDateString()}`;
+      const res = await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/recordings/upload`, {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'Content-Type': mimeType.split(';')[0] || 'video/webm',
+          'x-source-mime': mimeType || 'video/webm',
+          'x-recording-id': recId || '',
+          'x-started-at': startedAtIso,
+          'x-duration-seconds': String(Math.max(0, Math.round(durationSec))),
+          'x-recording-title': encodeURIComponent(title)
+        },
+        body: blob
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data?.success || !data?.recording) {
+        throw new Error(data?.error || 'Recording upload failed.');
+      }
+      const savedRec: ClassroomRecording = data.recording;
+      const isMp4Ready = Boolean(savedRec.downloadReady && savedRec.processingStatus === 'ready');
+      setRecordingUploadState(isMp4Ready ? 'ready' : 'processing');
+      setRecordingStatusMsg(
+        isMp4Ready
+          ? 'MP4 recording saved to Cloudflare R2 and ready to download!'
+          : data?.warning || savedRec.processingError || 'Raw recording saved to Cloudflare R2 (pending MP4 conversion).'
+      );
+      if (savedRec.id) {
+        try {
+          const accessRes = await fetch(`/api/recordings/${encodeURIComponent(savedRec.id)}/access`, {
+            headers: authHeaders
+          });
+          const accessData = await accessRes.json().catch(() => ({}));
+          if (accessRes.ok && accessData?.downloadUrl) {
+            setReadyRecordingPrompt({
+              recording: savedRec,
+              downloadUrl: accessData.downloadUrl,
+              fileName: accessData.fileName || `${savedRec.title.replace(/[^a-zA-Z0-9_-]+/g, '_')}.${isMp4Ready ? 'mp4' : 'webm'}`,
+              isMp4Ready
+            });
+          }
+        } catch {}
+      }
+    } catch (err: any) {
+      setRecordingUploadState('error');
+      setRecordingStatusMsg(err?.message || 'Could not upload recording to Cloudflare R2.');
+    }
+  };
+
+  const stopActiveRecording = async () => {
+    const recorder = mediaRecorderRef.current;
+    const recId = activeRecordingId;
+    const startedAtIso = recordingStartedAt || new Date().toISOString();
+    const startMs = new Date(startedAtIso).getTime();
+    const durationSec = Number.isFinite(startMs) ? Math.max(0, Math.round((Date.now() - startMs) / 1000)) : recordingElapsedSec;
+    setIsRecording(false);
+    setRecordingStartedAt(null);
+    setActiveRecordingId(null);
+
+    try {
+      const authHeaders = await getAuthHeaders(true);
+      await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/recordings/stop`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ recordingId: recId, durationSeconds: durationSec })
+      }).catch(() => {});
+    } catch {}
+
+    if (recorder && recorder.state !== 'inactive') {
       try {
-        mediaRecorderRef.current.stop();
-      } catch {}
-      setIsRecording(false);
+        recorder.stop();
+      } catch {
+        cleanupCompositor();
+      }
+    } else {
+      cleanupCompositor();
+    }
+  };
+
+  const toggleRecording = async () => {
+    if (isRecording) {
+      await stopActiveRecording();
       return;
     }
 
-    const recordStream = screenStreamRef.current || mediaStreamRef.current;
-    if (!recordStream || typeof MediaRecorder === 'undefined') {
-      setMediaNotice('Recording requires an active camera/screen stream in a supported browser.');
+    if (typeof MediaRecorder === 'undefined') {
+      setMediaNotice('Recording is not supported in this browser.');
       return;
+    }
+
+    const startNowIso = new Date().toISOString();
+    let recId: string | null = null;
+    try {
+      const authHeaders = await getAuthHeaders(true);
+      const startRes = await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/recordings/start`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: `${classroom?.title || 'Classroom'} — ${startNowIso.slice(0, 10)}` })
+      });
+      const startData = await startRes.json().catch(() => ({}));
+      if (startRes.ok && startData?.recording?.id) {
+        recId = startData.recording.id;
+        setActiveRecordingId(recId);
+        setRecordingStartedAt(startData.recording.startedAt || startNowIso);
+      } else {
+        setRecordingStartedAt(startNowIso);
+      }
+    } catch {
+      setRecordingStartedAt(startNowIso);
     }
 
     try {
-      const tracks = [...recordStream.getTracks()];
-      if (screenStreamRef.current && mediaStreamRef.current) {
-        mediaStreamRef.current.getAudioTracks().forEach((a) => {
-          if (!tracks.includes(a)) tracks.push(a);
-        });
+      // Build 1280x720 offscreen canvas compositing whiteboard annotations OR active video gallery / screen share
+      const canvas = document.createElement('canvas');
+      canvas.width = 1280;
+      canvas.height = 720;
+      const ctx = canvas.getContext('2d');
+
+      const drawFrame = () => {
+        if (ctx) {
+          ctx.fillStyle = '#090d16';
+          ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+          const wbCanvas = whiteboardCanvasRef.current;
+          if (stageModeRef.current === 'whiteboard' && wbCanvas && wbCanvas.width > 0 && wbCanvas.height > 0) {
+            ctx.drawImage(wbCanvas, 0, 0, canvas.width, canvas.height);
+            // Draw small instructor PIP in bottom-right corner if camera is active
+            if (localVideoRef.current && localVideoRef.current.readyState >= 2) {
+              ctx.save();
+              ctx.strokeStyle = '#6366f1';
+              ctx.lineWidth = 3;
+              ctx.fillStyle = '#0f172a';
+              ctx.fillRect(1020, 540, 236, 152);
+              ctx.drawImage(localVideoRef.current, 1020, 540, 236, 152);
+              ctx.strokeRect(1020, 540, 236, 152);
+              ctx.restore();
+            }
+          } else if (screenStreamRef.current && remoteScreenVideoRef.current && remoteScreenVideoRef.current.readyState >= 2) {
+            ctx.drawImage(remoteScreenVideoRef.current, 0, 0, canvas.width, canvas.height);
+          } else {
+            // Draw all visible <video> elements inside the classroom gallery container in a balanced grid
+            const videos = Array.from(document.querySelectorAll('#classroom-video-stage video')) as HTMLVideoElement[];
+            const readyVideos = videos.filter((v) => v.readyState >= 2 && v.videoWidth > 0);
+            if (readyVideos.length > 0) {
+              const cols = readyVideos.length === 1 ? 1 : readyVideos.length <= 4 ? 2 : 3;
+              const rows = Math.ceil(readyVideos.length / cols);
+              const pad = 10;
+              const cellW = (canvas.width - pad * (cols + 1)) / cols;
+              const cellH = (canvas.height - pad * (rows + 1)) / rows;
+              readyVideos.forEach((vid, i) => {
+                const c = i % cols;
+                const r = Math.floor(i / cols);
+                const dx = pad + c * (cellW + pad);
+                const dy = pad + r * (cellH + pad);
+                const ratio = Math.min(cellW / vid.videoWidth, cellH / vid.videoHeight);
+                const dw = vid.videoWidth * ratio;
+                const dh = vid.videoHeight * ratio;
+                ctx.fillStyle = '#111827';
+                ctx.fillRect(dx, dy, cellW, cellH);
+                ctx.drawImage(vid, dx + (cellW - dw) / 2, dy + (cellH - dh) / 2, dw, dh);
+              });
+            } else if (localVideoRef.current && localVideoRef.current.readyState >= 2) {
+              ctx.drawImage(localVideoRef.current, 0, 0, canvas.width, canvas.height);
+            } else {
+              ctx.fillStyle = '#e2e8f0';
+              ctx.font = 'bold 28px sans-serif';
+              ctx.textAlign = 'center';
+              ctx.fillText(classroom?.title || 'Tonygists Live Classroom', canvas.width / 2, canvas.height / 2);
+              ctx.textAlign = 'left';
+            }
+          }
+        }
+        compositorRafRef.current = requestAnimationFrame(drawFrame);
+      };
+      drawFrame();
+
+      const canvasStream = canvas.captureStream(20);
+      const outputTracks: MediaStreamTrack[] = [...canvasStream.getVideoTracks()];
+
+      // Mix local mic + all remote participant audio tracks via Web Audio destination
+      try {
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        const audioCtx = new AudioCtx();
+        compositorAudioCtxRef.current = audioCtx;
+        const dest = audioCtx.createMediaStreamDestination();
+        const addAudioStream = (stream?: MediaStream | null) => {
+          if (!stream || stream.getAudioTracks().length === 0) return;
+          try {
+            const src = audioCtx.createMediaStreamSource(stream);
+            src.connect(dest);
+          } catch {}
+        };
+        addAudioStream(mediaStreamRef.current);
+        addAudioStream(screenStreamRef.current);
+        (Object.values(remoteStreams) as MediaStream[]).forEach((rs) => addAudioStream(rs));
+        dest.stream.getAudioTracks().forEach((t) => outputTracks.push(t));
+      } catch {
+        // Fallback: attach local audio track directly if AudioContext fails
+        mediaStreamRef.current?.getAudioTracks().forEach((t) => outputTracks.push(t));
       }
-      const combined = new MediaStream(tracks);
-      const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
-        ? 'video/webm;codecs=vp9,opus'
-        : MediaRecorder.isTypeSupported('video/webm')
-        ? 'video/webm'
-        : '';
-      const recorder = mimeType ? new MediaRecorder(combined, { mimeType }) : new MediaRecorder(combined);
+
+      const combined = new MediaStream(outputTracks);
+      const preferredTypes = [
+        'video/mp4;codecs=avc1,mp4a.40.2',
+        'video/webm;codecs=vp9,opus',
+        'video/webm;codecs=vp8,opus',
+        'video/webm'
+      ];
+      const mimeType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || '';
+      const recorder = mimeType
+        ? new MediaRecorder(combined, { mimeType, videoBitsPerSecond: 1_800_000 })
+        : new MediaRecorder(combined);
+
+      const capturedStartIso = startNowIso;
+      const capturedRecId = recId;
       recordedChunksRef.current = [];
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) recordedChunksRef.current.push(ev.data);
       };
       recorder.onstop = () => {
-        const blob = new Blob(recordedChunksRef.current, { type: recorder.mimeType || 'video/webm' });
-        const url = URL.createObjectURL(blob);
-        const a = document.createElement('a');
-        a.href = url;
-        a.download = `Classroom_${classroom?.code || classroomId}_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.webm`;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(url), 4000);
-        setIsRecording(false);
+        cleanupCompositor();
+        const finalMime = recorder.mimeType || mimeType || 'video/webm';
+        const blob = new Blob(recordedChunksRef.current, { type: finalMime });
+        const endMs = Date.now();
+        const startMs = new Date(capturedStartIso).getTime();
+        const finalDur = Number.isFinite(startMs) ? Math.max(1, Math.round((endMs - startMs) / 1000)) : 0;
+        if (blob.size > 128) {
+          void uploadRecordingBlob(blob, capturedRecId, capturedStartIso, finalDur, finalMime);
+        } else {
+          setRecordingUploadState('error');
+          setRecordingStatusMsg('Recorded clip was empty. Please ensure camera, screen, or whiteboard is active.');
+        }
       };
+
       mediaRecorderRef.current = recorder;
       recorder.start(1000);
       setIsRecording(true);
+      setRecordingUploadState('idle');
+      setRecordingStatusMsg('');
     } catch (err) {
-      setMediaNotice('Unable to start recording in this browser.');
+      cleanupCompositor();
+      setMediaNotice('Unable to start composite recording in this browser.');
       setIsRecording(false);
     }
   };
@@ -1387,28 +1735,41 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     }
   };
 
-  // Post Question to Q&A
+  // Post Question to Q&A (syncs Firestore + backend API so real-time notifications trigger for everyone)
   const handleAskQuestion = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!newQuestionText.trim()) return;
+    const trimmed = newQuestionText.trim();
+    if (!trimmed) return;
 
     const myName = currentUser.fullName || currentUser.name || currentUser.email.split('@')[0];
+    const qId = 'q_' + Date.now() + '_' + Math.random().toString(36).substring(2, 7);
     const newQ: ClassroomQuestion = {
-      id: 'q_' + Math.random().toString(36).substring(2, 9),
+      id: qId,
       classroomId,
       studentId: currentUser.uid || myParticipantId,
       studentName: myName,
       studentEmail: currentUser.email,
-      questionText: newQuestionText.trim(),
+      questionText: trimmed,
       upvotes: 1,
       upvotedBy: [currentUser.uid || myParticipantId],
       isAnswered: false,
+      status: 'pending',
+      isPinned: false,
+      repliesCount: 0,
+      replies: [],
       createdAt: new Date().toISOString()
     };
 
     try {
-      await addDoc(collection(db, 'classrooms', classroomId, 'questions'), newQ);
+      setDoc(doc(db, 'classrooms', classroomId, 'questions', qId), newQ).catch(() => {});
+      const authHeaders = await getAuthHeaders(true).catch(() => ({}));
+      await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/questions`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: qId, text: trimmed, studentName: myName })
+      });
       setNewQuestionText('');
+      void fetchQuestionsAndNotifications();
     } catch (err) {
       console.error('Post question error:', err);
     }
@@ -1418,26 +1779,135 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
   const handleUpvoteQuestion = async (qItem: ClassroomQuestion) => {
     const myId = currentUser.uid || myParticipantId;
     const isUpvoted = qItem.upvotedBy?.includes(myId);
-    const updatedUpvotedBy = isUpvoted 
-      ? qItem.upvotedBy.filter(id => id !== myId)
+    const updatedUpvotedBy = isUpvoted
+      ? qItem.upvotedBy.filter((id) => id !== myId)
       : [...(qItem.upvotedBy || []), myId];
 
     const qRef = doc(db, 'classrooms', classroomId, 'questions', qItem.id);
     await updateDoc(qRef, {
       upvotes: updatedUpvotedBy.length,
       upvotedBy: updatedUpvotedBy
-    }).catch(err => console.error('Upvote error:', err));
+    }).catch(() => {});
   };
 
-  // Mark Question Answered
+  // Post Reply to a Question Thread
+  const handlePostReply = async (qId: string) => {
+    const text = replyDraft.trim();
+    if (!text) return;
+    const myName = currentUser.fullName || currentUser.name || currentUser.email.split('@')[0];
+    try {
+      const authHeaders = await getAuthHeaders(true).catch(() => ({}));
+      const res = await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/questions/${encodeURIComponent(qId)}/replies`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, authorName: myName })
+      });
+      if (res.ok) {
+        setReplyDraft('');
+        setReplyingToQId(null);
+        await fetchQuestionsAndNotifications();
+      }
+    } catch (err) {
+      console.error('Post reply error:', err);
+    }
+  };
+
+  // Submit Official Instructor Answer
+  const handleSubmitInstructorAnswer = async (qId: string) => {
+    if (!isTeacher) return;
+    const text = answerDraft.trim();
+    if (!text) return;
+    const myName = currentUser.fullName || currentUser.name || currentUser.email.split('@')[0];
+    try {
+      const authHeaders = await getAuthHeaders(true).catch(() => ({}));
+      const res = await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/questions/${encodeURIComponent(qId)}/answer`, {
+        method: 'POST',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ answer: text, authorName: myName })
+      });
+      if (res.ok) {
+        updateDoc(doc(db, 'classrooms', classroomId, 'questions', qId), {
+          isAnswered: true,
+          status: 'answered',
+          instructorAnswer: text,
+          instructorAnswerBy: myName,
+          instructorAnswerAt: new Date().toISOString()
+        }).catch(() => {});
+        setAnswerDraft('');
+        setAnsweringQId(null);
+        await fetchQuestionsAndNotifications();
+      }
+    } catch (err) {
+      console.error('Official answer error:', err);
+    }
+  };
+
+  // Moderate Question (Pin / Close / Reopen)
+  const handleModerateQuestion = async (qId: string, patch: { status?: 'pending' | 'answered' | 'closed'; isPinned?: boolean }) => {
+    if (!isTeacher) return;
+    try {
+      const authHeaders = await getAuthHeaders(true).catch(() => ({}));
+      await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/questions/${encodeURIComponent(qId)}`, {
+        method: 'PATCH',
+        headers: { ...authHeaders, 'Content-Type': 'application/json' },
+        body: JSON.stringify(patch)
+      });
+      updateDoc(doc(db, 'classrooms', classroomId, 'questions', qId), {
+        ...patch,
+        ...(patch.status === 'answered' ? { isAnswered: true } : patch.status === 'pending' ? { isAnswered: false } : {})
+      }).catch(() => {});
+      await fetchQuestionsAndNotifications();
+    } catch {}
+  };
+
+  // Delete Question (teacher/admin or original student author)
+  const handleDeleteQuestion = async (qId: string) => {
+    try {
+      const authHeaders = await getAuthHeaders(true).catch(() => ({}));
+      const res = await fetch(`/api/classrooms/${encodeURIComponent(classroomId)}/questions/${encodeURIComponent(qId)}`, {
+        method: 'DELETE',
+        headers: authHeaders
+      });
+      if (res.ok) {
+        deleteDoc(doc(db, 'classrooms', classroomId, 'questions', qId)).catch(() => {});
+        setQuestions((prev) => prev.filter((item) => item.id !== qId));
+        await fetchQuestionsAndNotifications();
+      }
+    } catch {}
+  };
+
+  // Mark Question Answered Toggle
   const handleMarkQuestionAnswered = async (qId: string, currentStatus: boolean) => {
     if (!isTeacher) return;
-    const qRef = doc(db, 'classrooms', classroomId, 'questions', qId);
-    await updateDoc(qRef, {
-      isAnswered: !currentStatus,
-      answeredAt: !currentStatus ? new Date().toISOString() : ''
-    }).catch(err => console.error('Answer question error:', err));
+    await handleModerateQuestion(qId, { status: currentStatus ? 'pending' : 'answered' });
   };
+
+  // Merged Q&A list combining Firestore real-time items with server threaded replies & official answers
+  const mergedQuestions = React.useMemo(() => {
+    const byId = new Map<string, ClassroomQuestion>();
+    for (const q of questions) {
+      byId.set(q.id, { ...q });
+    }
+    serverQuestionsMap.forEach((sq, id) => {
+      const existing = byId.get(id);
+      if (existing) {
+        byId.set(id, {
+          ...existing,
+          ...sq,
+          questionText: existing.questionText || sq.questionText,
+          upvotes: Math.max(existing.upvotes || 0, sq.upvotes || 0),
+          replies: sq.replies || existing.replies || [],
+          repliesCount: (sq.replies || existing.replies || []).length
+        });
+      } else {
+        byId.set(id, sq);
+      }
+    });
+    return Array.from(byId.values()).sort((a, b) => {
+      if (Boolean(a.isPinned) !== Boolean(b.isPinned)) return a.isPinned ? -1 : 1;
+      return (b.upvotes || 0) - (a.upvotes || 0);
+    });
+  }, [questions, serverQuestionsMap]);
 
   // Create Poll
   const handleCreatePoll = async (e: React.FormEvent) => {
@@ -1747,6 +2217,11 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
     if (!isTeacher || !classroom) return;
     if (!window.confirm('Are you sure you want to conclude and end this live classroom session for all participants?')) {
       return;
+    }
+
+    // Stop & finalize active recording asynchronously without blocking class termination
+    if (isRecording) {
+      void stopActiveRecording();
     }
 
     // Stop all local active media tracks
@@ -2153,8 +2628,102 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
       <div className="flex-1 flex overflow-hidden relative">
         
         {/* LEFT / CENTER: PRIMARY STAGE */}
-        <div className="flex-1 min-w-0 flex flex-col bg-slate-950 p-2 sm:p-3 overflow-hidden relative">
+        <div id="classroom-video-stage" className="flex-1 min-w-0 flex flex-col bg-slate-950 p-2 sm:p-3 overflow-hidden relative">
           
+          {/* Real-time Classroom Notification Toast Popup */}
+          {liveToast && (
+            <div className="absolute top-3 right-3 z-40 max-w-xs sm:max-w-sm w-[calc(100%-1.5rem)] bg-slate-900/95 border border-indigo-500/60 rounded-2xl shadow-2xl p-3.5 text-white backdrop-blur-md">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <div className="p-1.5 rounded-lg bg-indigo-600/25 text-indigo-300 shrink-0 mt-0.5">
+                    <Bell className="w-4 h-4" />
+                  </div>
+                  <div className="min-w-0">
+                    <p className="text-[10px] font-black uppercase tracking-wider text-indigo-300">{liveToast.title}</p>
+                    {liveToast.actorName && (
+                      <p className="text-[11px] font-semibold text-slate-200 truncate">{liveToast.actorName}</p>
+                    )}
+                    <p className="text-xs text-slate-300 line-clamp-2 mt-0.5">{liveToast.message}</p>
+                    {(liveToast.type === 'new_question' || liveToast.type === 'new_reply' || liveToast.type === 'instructor_answer') && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setActiveTab('qa');
+                          setUnreadQaCount(0);
+                          setLiveToast(null);
+                        }}
+                        className="mt-2 px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold cursor-pointer"
+                      >
+                        View Question
+                      </button>
+                    )}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setLiveToast(null)}
+                  className="text-slate-400 hover:text-white cursor-pointer p-0.5"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Recording Upload / Processing Status & Automatic MP4 Download Prompt */}
+          {(recordingUploadState !== 'idle' || readyRecordingPrompt) && isTeacher && (
+            <div className={`mb-2 px-3 py-2 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-2 z-30 ${
+              recordingUploadState === 'ready'
+                ? 'bg-emerald-950/90 border-emerald-700 text-emerald-100'
+                : recordingUploadState === 'error'
+                ? 'bg-rose-950/90 border-rose-700 text-rose-100'
+                : 'bg-indigo-950/90 border-indigo-700 text-indigo-100'
+            }`}>
+              <div className="flex items-center gap-2 min-w-0">
+                {recordingUploadState === 'uploading' || recordingUploadState === 'processing' ? (
+                  <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                ) : recordingUploadState === 'ready' ? (
+                  <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-4 h-4 text-rose-400 shrink-0" />
+                )}
+                <span className="break-words">{recordingStatusMsg || 'Recording ready.'}</span>
+              </div>
+              <div className="flex items-center gap-2 shrink-0">
+                {readyRecordingPrompt && (
+                  <a
+                    href={readyRecordingPrompt.downloadUrl}
+                    download={readyRecordingPrompt.fileName}
+                    className="px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-[11px] flex items-center gap-1"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Download {readyRecordingPrompt.isMp4Ready ? 'MP4' : 'Video'}
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRecordingUploadState('idle');
+                    setRecordingStatusMsg('');
+                    setReadyRecordingPrompt(null);
+                  }}
+                  className="p-1 hover:bg-white/10 rounded cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+          )}
+
+          {/* Student-visible Live Recording Indicator */}
+          {!isTeacher && classroom?.isRecording && (
+            <div className="mb-2 px-3 py-1.5 rounded-xl bg-rose-950/80 border border-rose-800/80 text-rose-100 text-[11px] font-semibold flex items-center gap-2 w-fit">
+              <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse" />
+              <span>Recording in progress</span>
+              <span className="font-mono text-rose-300">{formatRecTimer(recordingElapsedSec)}</span>
+            </div>
+          )}
+
           {/* A. STAGE: WHITEBOARD MODE */}
           {stageMode === 'whiteboard' && (
             <div className="flex-1 w-full h-full relative flex flex-col">
@@ -2163,7 +2732,35 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                   classroomId={classroomId}
                   isTeacher={isTeacher}
                   whiteboardData={classroom?.whiteboardData}
+                  allowStudentAnnotations={Boolean(classroom?.allowStudentAnnotations)}
+                  isLocked={Boolean(classroom?.isWhiteboardLocked)}
+                  currentUserId={currentUser.uid || myParticipantId}
+                  currentUserName={currentUser.fullName || currentUser.name || currentUser.email}
                   onSaveData={handleSaveWhiteboard}
+                  onCanvasReady={(c) => { whiteboardCanvasRef.current = c; }}
+                  getAuthHeaders={() => getAuthHeaders(true)}
+                  onToggleStudentAnnotations={async () => {
+                    const nextVal = !classroom?.allowStudentAnnotations;
+                    setClassroom((prev) => (prev ? { ...prev, allowStudentAnnotations: nextVal } : prev));
+                    await updateClassroomFields(classroomId, { allowStudentAnnotations: nextVal });
+                    const authHeaders = await getAuthHeaders(true).catch(() => ({}));
+                    fetch(`/api/classrooms/${encodeURIComponent(classroomId)}`, {
+                      method: 'PATCH',
+                      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ allowStudentAnnotations: nextVal })
+                    }).catch(() => {});
+                  }}
+                  onToggleLock={async () => {
+                    const nextVal = !classroom?.isWhiteboardLocked;
+                    setClassroom((prev) => (prev ? { ...prev, isWhiteboardLocked: nextVal } : prev));
+                    await updateClassroomFields(classroomId, { isWhiteboardLocked: nextVal });
+                    const authHeaders = await getAuthHeaders(true).catch(() => ({}));
+                    fetch(`/api/classrooms/${encodeURIComponent(classroomId)}`, {
+                      method: 'PATCH',
+                      headers: { ...authHeaders, 'Content-Type': 'application/json' },
+                      body: JSON.stringify({ isWhiteboardLocked: nextVal })
+                    }).catch(() => {});
+                  }}
                 />
               </div>
               {/* Active Participants AV Strip while on Whiteboard */}
@@ -2414,15 +3011,27 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                   <button
                     type="button"
                     onClick={toggleRecording}
-                    className={`px-2.5 py-2 font-bold text-[11px] sm:text-xs rounded-xl flex items-center gap-1 cursor-pointer transition shadow-xs whitespace-nowrap shrink-0 ${
+                    className={`px-2.5 py-2 font-bold text-[11px] sm:text-xs rounded-xl flex items-center gap-1.5 cursor-pointer transition shadow-xs whitespace-nowrap shrink-0 ${
                       isRecording
-                        ? 'bg-rose-600 hover:bg-rose-700 text-white animate-pulse'
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
                         : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
                     }`}
-                    title={isRecording ? 'Stop Recording & Download' : 'Record Classroom Session'}
+                    title={isRecording ? 'Stop Recording & Export MP4 to R2' : 'Record Classroom Session (MP4)'}
                   >
-                    <Radio className={`w-3.5 h-3.5 shrink-0 ${isRecording ? 'text-white' : 'text-rose-400'}`} />
-                    <span>{isRecording ? 'Stop Rec' : 'Record'}</span>
+                    {isRecording ? (
+                      <>
+                        <span className="w-2 h-2 rounded-full bg-white animate-ping shrink-0" />
+                        <span>Stop Rec</span>
+                        <span className="font-mono text-[10px] sm:text-[11px] bg-rose-800/80 px-1.5 py-0.5 rounded">
+                          {formatRecTimer(recordingElapsedSec)}
+                        </span>
+                      </>
+                    ) : (
+                      <>
+                        <Radio className="w-3.5 h-3.5 shrink-0 text-rose-400" />
+                        <span>Record</span>
+                      </>
+                    )}
                   </button>
 
                   {classroom?.status === 'live' ? (
@@ -2501,14 +3110,19 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
 
               <button
                 type="button"
-                onClick={() => setActiveTab(prev => prev === 'qa' ? null : 'qa')}
-                className={`p-2 rounded-xl transition cursor-pointer flex items-center gap-1 text-xs font-semibold shrink-0 whitespace-nowrap ${
+                onClick={() => { setActiveTab(prev => prev === 'qa' ? null : 'qa'); setUnreadQaCount(0); }}
+                className={`p-2 rounded-xl transition cursor-pointer relative flex items-center gap-1 text-xs font-semibold shrink-0 whitespace-nowrap ${
                   activeTab === 'qa' ? 'bg-indigo-600 text-white' : 'text-slate-400 hover:bg-slate-800 hover:text-white'
                 }`}
                 title="Q&A Questions"
               >
                 <HelpCircle className="w-4 h-4 shrink-0" />
                 <span className="text-[11px] sm:hidden">Q&A</span>
+                {unreadQaCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-rose-500 text-white text-[9px] font-black leading-tight">
+                    {unreadQaCount}
+                  </span>
+                )}
               </button>
 
               <button
@@ -2755,10 +3369,9 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
               </div>
             )}
 
-            {/* 3. Q&A QUESTIONS TAB */}
+            {/* 3. ENHANCED Q&A QUESTIONS TAB (Threaded Replies + Official Instructor Answer + Moderation) */}
             {activeTab === 'qa' && (
               <div className="space-y-4">
-                {/* Ask Form */}
                 <form onSubmit={handleAskQuestion} className="bg-slate-800/70 p-3 rounded-xl border border-slate-750 space-y-2">
                   <h3 className="text-xs font-bold text-slate-200">Ask a Question to the Instructor</h3>
                   <textarea
@@ -2777,27 +3390,51 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                   </button>
                 </form>
 
-                {/* Questions List */}
                 <div className="space-y-3">
-                  {questions.length === 0 ? (
+                  {mergedQuestions.length === 0 ? (
                     <div className="text-center py-16 text-slate-500 text-xs font-mono">
                       <HelpCircle className="w-8 h-8 mx-auto text-slate-600 mb-2 opacity-40" />
                       <span>No questions posted yet.</span>
                     </div>
                   ) : (
-                    questions.map((q) => {
-                      const isUpvoted = q.upvotedBy?.includes(currentUser.uid || myParticipantId);
+                    mergedQuestions.map((q) => {
+                      const myId = currentUser.uid || myParticipantId;
+                      const isUpvoted = q.upvotedBy?.includes(myId);
+                      const status = q.status || (q.isAnswered ? 'answered' : 'pending');
+                      const isClosed = status === 'closed';
+                      const canDelete = isTeacher || q.studentId === myId || (q.studentEmail && q.studentEmail.toLowerCase() === currentUser.email.toLowerCase());
+                      const replies = Array.isArray(q.replies) ? q.replies : [];
+
                       return (
-                        <div key={q.id} className={`p-3 rounded-xl border transition-all ${q.isAnswered ? 'bg-emerald-950/30 border-emerald-800/60' : 'bg-slate-800/70 border-slate-750'}`}>
+                        <div
+                          key={q.id}
+                          className={`p-3 rounded-xl border transition-all space-y-2.5 ${
+                            q.isPinned
+                              ? 'bg-indigo-950/35 border-indigo-500/60'
+                              : status === 'answered'
+                              ? 'bg-emerald-950/25 border-emerald-800/60'
+                              : isClosed
+                              ? 'bg-slate-900/60 border-slate-700 opacity-80'
+                              : 'bg-slate-800/70 border-slate-750'
+                          }`}
+                        >
                           <div className="flex justify-between items-start gap-2">
-                            <div>
-                              <p className="text-xs font-semibold text-slate-200">{q.questionText}</p>
-                              <p className="text-[10px] text-slate-400 font-mono mt-1">Asked by {q.studentName}</p>
+                            <div className="min-w-0">
+                              {q.isPinned && (
+                                <span className="inline-flex items-center gap-1 text-[9px] font-black uppercase text-indigo-300 mb-1">
+                                  <Pin className="w-2.5 h-2.5" /> Pinned
+                                </span>
+                              )}
+                              <p className="text-xs font-semibold text-slate-100 break-words">{q.questionText}</p>
+                              <p className="text-[10px] text-slate-400 font-mono mt-1">
+                                Asked by {q.studentName}
+                                {q.createdAt ? ` • ${new Date(q.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}` : ''}
+                              </p>
                             </div>
                             <button
                               type="button"
                               onClick={() => handleUpvoteQuestion(q)}
-                              className={`flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                              className={`flex items-center gap-1 px-2 py-1 rounded-lg text-xs font-bold transition cursor-pointer shrink-0 ${
                                 isUpvoted ? 'bg-indigo-600 text-white' : 'bg-slate-700 text-slate-300 hover:bg-slate-600'
                               }`}
                             >
@@ -2806,27 +3443,156 @@ export const LiveClassroomRoom: React.FC<LiveClassroomRoomProps> = ({
                             </button>
                           </div>
 
-                          {/* Teacher Answered Button */}
-                          <div className="flex items-center justify-between mt-3 pt-2 border-t border-slate-750 text-[10px]">
-                            {q.isAnswered ? (
-                              <span className="text-emerald-400 font-bold flex items-center gap-1">
-                                <Check className="w-3 h-3" />
-                                <span>Answered Live</span>
+                          {/* Official Instructor Answer Highlight */}
+                          {q.instructorAnswer && (
+                            <div className="bg-emerald-950/60 border border-emerald-700/70 rounded-lg p-2.5 space-y-1">
+                              <span className="text-[9px] font-black uppercase tracking-wider text-emerald-300 flex items-center gap-1">
+                                <CheckCircle2 className="w-3 h-3" /> Instructor Answer • {q.instructorAnswerBy || 'Instructor'}
                               </span>
-                            ) : (
-                              <span className="text-amber-400 font-medium">Pending Response</span>
-                            )}
+                              <p className="text-xs text-emerald-100 break-words">{q.instructorAnswer}</p>
+                            </div>
+                          )}
 
-                            {isTeacher && (
+                          {/* Chronological Threaded Replies */}
+                          {replies.length > 0 && (
+                            <div className="pl-2.5 border-l-2 border-slate-700 space-y-2">
+                              {replies.map((rep) => (
+                                <div key={rep.id} className="text-[11px] bg-slate-900/60 rounded-lg p-2">
+                                  <div className="flex items-center justify-between gap-2 mb-0.5">
+                                    <span className={`font-bold ${rep.isInstructorAnswer || rep.authorRole === 'teacher' || rep.authorRole === 'admin' ? 'text-emerald-300' : 'text-indigo-300'}`}>
+                                      {rep.authorName}
+                                      {rep.isInstructorAnswer && <span className="ml-1 text-[9px] bg-emerald-700/40 px-1 rounded">Official</span>}
+                                    </span>
+                                    <span className="text-[9px] text-slate-500 font-mono">
+                                      {rep.createdAt ? new Date(rep.createdAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : ''}
+                                    </span>
+                                  </div>
+                                  <p className="text-slate-200 break-words">{(rep as any).replyText || (rep as any).text}</p>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+
+                          {/* Action Bar */}
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-750 text-[10px]">
+                            <span className={`font-bold flex items-center gap-1 ${
+                              status === 'answered' ? 'text-emerald-400' : isClosed ? 'text-slate-400' : 'text-amber-400'
+                            }`}>
+                              {status === 'answered' ? (
+                                <><Check className="w-3 h-3" /> Answered</>
+                              ) : isClosed ? (
+                                <>Closed</>
+                              ) : (
+                                <>Pending Response</>
+                              )}
+                            </span>
+
+                            <div className="flex flex-wrap items-center gap-2">
+                              {!isClosed && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setReplyingToQId(replyingToQId === q.id ? null : q.id);
+                                    setAnsweringQId(null);
+                                  }}
+                                  className="text-slate-300 hover:text-white font-semibold flex items-center gap-0.5 cursor-pointer"
+                                >
+                                  <CornerDownRight className="w-3 h-3" /> Reply
+                                </button>
+                              )}
+
+                              {isTeacher && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setAnsweringQId(answeringQId === q.id ? null : q.id);
+                                      setReplyingToQId(null);
+                                    }}
+                                    className="text-emerald-300 hover:text-emerald-200 font-bold cursor-pointer"
+                                  >
+                                    Answer
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleModerateQuestion(q.id, { isPinned: !q.isPinned })}
+                                    className="text-indigo-300 hover:text-indigo-200 cursor-pointer"
+                                    title={q.isPinned ? 'Unpin' : 'Pin'}
+                                  >
+                                    <Pin className="w-3 h-3" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleModerateQuestion(q.id, { status: isClosed ? 'pending' : 'closed' })}
+                                    className="text-amber-300 hover:text-amber-200 font-semibold cursor-pointer"
+                                  >
+                                    {isClosed ? 'Reopen' : 'Close'}
+                                  </button>
+                                </>
+                              )}
+
+                              {canDelete && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteQuestion(q.id)}
+                                  className="text-rose-400 hover:text-rose-300 cursor-pointer"
+                                  title="Delete Question"
+                                >
+                                  <Trash2 className="w-3 h-3" />
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Reply Input Box */}
+                          {replyingToQId === q.id && (
+                            <div className="flex items-center gap-1.5 pt-1">
+                              <input
+                                type="text"
+                                value={replyDraft}
+                                onChange={(e) => setReplyDraft(e.target.value)}
+                                onKeyDown={(e) => { if (e.key === 'Enter') void handlePostReply(q.id); }}
+                                placeholder="Write a reply..."
+                                className="flex-1 bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-[11px] text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                              />
                               <button
                                 type="button"
-                                onClick={() => handleMarkQuestionAnswered(q.id, q.isAnswered)}
-                                className="text-indigo-300 hover:text-indigo-200 font-bold cursor-pointer"
+                                onClick={() => void handlePostReply(q.id)}
+                                className="p-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg cursor-pointer"
                               >
-                                {q.isAnswered ? 'Mark Unanswered' : 'Mark as Answered ✓'}
+                                <Send className="w-3.5 h-3.5" />
                               </button>
-                            )}
-                          </div>
+                            </div>
+                          )}
+
+                          {/* Official Instructor Answer Input Box */}
+                          {isTeacher && answeringQId === q.id && (
+                            <div className="space-y-1.5 pt-1">
+                              <textarea
+                                rows={2}
+                                value={answerDraft}
+                                onChange={(e) => setAnswerDraft(e.target.value)}
+                                placeholder="Type official instructor answer..."
+                                className="w-full bg-slate-950 border border-emerald-700 rounded-lg p-2 text-[11px] text-white focus:outline-none focus:ring-1 focus:ring-emerald-500"
+                              />
+                              <div className="flex justify-end gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => setAnsweringQId(null)}
+                                  className="px-2.5 py-1 rounded-lg bg-slate-800 text-slate-300 text-[10px] font-semibold cursor-pointer"
+                                >
+                                  Cancel
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => void handleSubmitInstructorAnswer(q.id)}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold cursor-pointer"
+                                >
+                                  Post Official Answer
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       );
                     })

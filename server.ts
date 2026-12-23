@@ -25,6 +25,20 @@ import {
 } from './src/services/r2-migration-engine';
 import { registerSchoolFeesRoutes } from './src/services/school-fees-service';
 import {
+  ensureRecordingTmpDir,
+  resolveSafeTmpPath,
+  sanitizeR2Key,
+  transcodeToMp4WithFfmpeg,
+  probeMediaFile,
+  isFfmpegAvailable,
+  registerStoredAsset,
+  enqueueR2DeletionJob,
+  processR2DeletionJob,
+  processAllDueDeletionJobs,
+  type AssetStoreLike,
+  type R2Ops
+} from './src/services/classroomMediaAndCleanup';
+import {
   verifyFirebaseBearerToken,
   verifyRequestAuth,
   issuePinSessionToken
@@ -2770,6 +2784,7 @@ app.delete('/api/classrooms/:id', async (req, res) => {
   const cId = req.params.id;
   const existing = findNormalizedClassroom(cId);
   const now = new Date().toISOString();
+  const targetRoomId = existing?.id || cId;
 
   if (existing) {
     syncClassroomToStores({
@@ -2790,8 +2805,66 @@ app.delete('/api/classrooms/:id', async (req, res) => {
       isDeleted: true
     });
   }
-  roomParticipants.delete(existing?.id || cId);
-  return res.json({ success: true, message: 'Classroom deleted successfully' });
+
+  // Enqueue verified R2 cleanup for all assets owned by this classroom (recordings, raw files, materials, whiteboard exports)
+  const deletionJobs: any[] = [];
+  for (const [key, docVal] of Array.from(dbDocs.entries())) {
+    if (key.startsWith('classroom_recordings/') && docVal?.classroomId === targetRoomId && !docVal.isDeleted) {
+      dbDocs.set(key, { ...docVal, isDeleted: true, deletedAt: now, deletedBy: authCtx.email, updatedAt: now });
+      if (docVal.r2ObjectKey) {
+        deletionJobs.push(enqueueR2DeletionJob(assetStoreAdapter, {
+          r2ObjectKey: docVal.r2ObjectKey,
+          r2Bucket: docVal.r2Bucket,
+          resourceType: 'recording',
+          resourceId: docVal.id,
+          classroomId: targetRoomId,
+          requestedBy: authCtx.email
+        }));
+      }
+      if (docVal.rawR2ObjectKey) {
+        deletionJobs.push(enqueueR2DeletionJob(assetStoreAdapter, {
+          r2ObjectKey: docVal.rawR2ObjectKey,
+          r2Bucket: docVal.r2Bucket,
+          resourceType: 'recording_raw',
+          resourceId: docVal.id,
+          classroomId: targetRoomId,
+          requestedBy: authCtx.email
+        }));
+      }
+    } else if (key.startsWith('classroom_materials/') && docVal?.classroomId === targetRoomId && !docVal.isDeleted) {
+      const mKey = sanitizeR2Key(docVal.r2ObjectKey || docVal.fileUrl || '');
+      dbDocs.set(key, { ...docVal, isDeleted: true, deletedAt: now, updatedAt: now });
+      if (mKey && !/^https?:\/\//i.test(mKey) && mKey !== '#') {
+        deletionJobs.push(enqueueR2DeletionJob(assetStoreAdapter, {
+          r2ObjectKey: mKey,
+          resourceType: 'classroom_material',
+          resourceId: docVal.id,
+          classroomId: targetRoomId,
+          requestedBy: authCtx.email
+        }));
+      }
+    } else if (key.startsWith('stored_assets/') && docVal?.classroomId === targetRoomId && docVal.deletionStatus === 'active') {
+      deletionJobs.push(enqueueR2DeletionJob(assetStoreAdapter, {
+        r2ObjectKey: docVal.r2ObjectKey,
+        r2Bucket: docVal.r2Bucket,
+        resourceType: docVal.assetType || 'classroom_asset',
+        resourceId: docVal.id,
+        classroomId: targetRoomId,
+        requestedBy: authCtx.email
+      }));
+    }
+  }
+
+  for (const job of deletionJobs) {
+    await processR2DeletionJob(assetStoreAdapter, job.id, r2OpsAdapter).catch(() => {});
+  }
+
+  roomParticipants.delete(targetRoomId);
+  return res.json({
+    success: true,
+    message: 'Classroom deleted and owned R2 cleanup queued.',
+    cleanupJobsQueued: deletionJobs.length
+  });
 });
 
 // 7. GET /api/classrooms/:id/participants (strictly deduplicated + fresh)
@@ -3129,6 +3202,924 @@ app.put('/api/classrooms/:id/realtime/tracks/close', async (req, res) => {
     return res.status(sfuRes.status || 502).json({ success: false, error: sfuRes.error });
   }
   return res.json({ success: true, data: sfuRes.data });
+});
+
+// =====================================================================
+// ASSET REGISTRY, DURABLE R2 DELETION QUEUE & RECORDING / Q&A / ANNOTATIONS
+// =====================================================================
+const assetStoreAdapter: AssetStoreLike = {
+  getDoc: (key: string) => dbDocs.get(key),
+  setDoc: (key: string, docVal: any) => {
+    dbDocs.set(key, docVal);
+  },
+  deleteDoc: (key: string) => {
+    dbDocs.delete(key);
+  },
+  listByPrefix: (prefix: string) => {
+    const out: Array<{ key: string; doc: any }> = [];
+    for (const [k, v] of dbDocs.entries()) {
+      if (k.startsWith(prefix)) out.push({ key: k, doc: v });
+    }
+    return out;
+  }
+};
+
+const r2OpsAdapter: R2Ops = {
+  isConfigured: () => isR2Configured(),
+  deleteObject: async (key: string) => deleteFromR2(key),
+  headObject: async (key: string) => {
+    const meta = await headR2Object(key);
+    return meta ? { key: meta.key, size: meta.size } : null;
+  }
+};
+
+// Background retry loop for any failed or pending R2 deletion jobs
+const r2CleanupTimer = setInterval(() => {
+  processAllDueDeletionJobs(assetStoreAdapter, r2OpsAdapter).catch(() => {});
+}, 30_000);
+if (typeof r2CleanupTimer.unref === 'function') r2CleanupTimer.unref();
+
+function canManageClassroomRecord(authCtx: any, classroom: any, recordHostEmail?: string): boolean {
+  if (!authCtx) return false;
+  if (authCtx.isAdmin || authCtx.isSuperAdmin) return true;
+  const email = String(authCtx.email || '').trim().toLowerCase();
+  if (recordHostEmail && email && String(recordHostEmail).trim().toLowerCase() === email) return true;
+  if (classroom) {
+    if (classroom.staffEmail && email && String(classroom.staffEmail).trim().toLowerCase() === email) return true;
+    if (classroom.staffId && authCtx.uid && String(classroom.staffId) === String(authCtx.uid)) return true;
+    if (authCtx.role === 'staff' && classroom.schoolId && authCtx.schoolId && classroom.schoolId === authCtx.schoolId) return true;
+  }
+  return false;
+}
+
+function createClassroomNotificationInternal(params: {
+  classroomId: string;
+  type: string;
+  title: string;
+  actorName?: string;
+  actorId?: string;
+  message: string;
+  targetId?: string;
+  metadata?: Record<string, any>;
+}) {
+  const notif = {
+    id: `ntf_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+    classroomId: params.classroomId,
+    type: params.type,
+    title: params.title,
+    actorName: params.actorName || '',
+    actorId: params.actorId || '',
+    message: params.message,
+    targetId: params.targetId || '',
+    metadata: params.metadata || {},
+    createdAt: new Date().toISOString()
+  };
+  dbDocs.set(`classroom_notifications/${params.classroomId}__${notif.id}`, notif);
+  return notif;
+}
+
+// Helper: execute genuine FFmpeg MP4 transcode, validate with ffprobe, upload final MP4 to R2
+async function runRecordingMp4Pipeline(params: {
+  recordingId: string;
+  classroomId: string;
+  localInputPath: string;
+  sourceExt: string;
+  hostEmail: string;
+  hostUid?: string;
+}): Promise<{ ok: boolean; record: any; error?: string }> {
+  const recKey = `classroom_recordings/${params.recordingId}`;
+  const existing = dbDocs.get(recKey);
+  if (!existing) return { ok: false, record: null, error: 'Recording record not found.' };
+
+  const now = new Date().toISOString();
+  const outputMp4Key = `classrooms/${params.classroomId}/recordings/${params.recordingId}.mp4`;
+  const rawObjectKey = existing.rawR2ObjectKey || `classrooms/${params.classroomId}/recordings/raw/${params.recordingId}.${params.sourceExt || 'webm'}`;
+  const tmpOutputPath = resolveSafeTmpPath(`${params.recordingId}_final.mp4`);
+
+  dbDocs.set(recKey, {
+    ...existing,
+    processingStatus: 'processing',
+    processingError: undefined,
+    updatedAt: now
+  });
+
+  try {
+    const ffmpegReady = await isFfmpegAvailable();
+    if (!ffmpegReady) {
+      throw new Error('FFmpeg is not available on this server.');
+    }
+
+    const inputProbe = await probeMediaFile(params.localInputPath).catch(() => null);
+    let finalLocalPath = tmpOutputPath;
+    let finalProbe;
+
+    // Only skip transcode when input is already genuine H.264/AAC MP4
+    if (
+      inputProbe &&
+      inputProbe.isValidMp4 &&
+      (inputProbe.videoCodec === 'h264' || inputProbe.videoCodec === 'avc1') &&
+      (!inputProbe.audioCodec || inputProbe.audioCodec === 'aac')
+    ) {
+      finalLocalPath = params.localInputPath;
+      finalProbe = inputProbe;
+    } else {
+      finalProbe = await transcodeToMp4WithFfmpeg(params.localInputPath, tmpOutputPath);
+    }
+
+    const mp4Buffer = fs.readFileSync(finalLocalPath);
+    if (!isR2Configured()) {
+      throw new Error('Cloudflare R2 storage is not configured on this server.');
+    }
+
+    const uploadRes = await uploadToR2({
+      buffer: mp4Buffer,
+      key: outputMp4Key,
+      contentType: 'video/mp4',
+      fileName: `${params.recordingId}.mp4`,
+      uploadedBy: params.hostEmail,
+      metadata: {
+        'recording-id': params.recordingId,
+        'classroom-id': params.classroomId,
+        'video-codec': finalProbe.videoCodec || 'h264',
+        'audio-codec': finalProbe.audioCodec || 'none'
+      }
+    });
+
+    registerStoredAsset(assetStoreAdapter, {
+      r2ObjectKey: outputMp4Key,
+      r2Bucket: uploadRes.bucketName,
+      assetType: 'recording',
+      ownerId: params.hostUid,
+      ownerEmail: params.hostEmail,
+      classroomId: params.classroomId,
+      fileFormat: 'mp4',
+      contentType: 'video/mp4',
+      fileSizeBytes: mp4Buffer.length
+    });
+
+    // Compute authoritative duration (prefer server timestamps when longer or ffprobe reports 0)
+    const startedMs = existing.startedAt ? new Date(existing.startedAt).getTime() : 0;
+    const endedMs = existing.endedAt ? new Date(existing.endedAt).getTime() : Date.now();
+    const tsDuration = startedMs > 0 ? Math.max(0, Math.round((endedMs - startedMs) / 1000)) : 0;
+    const finalDuration = Math.max(finalProbe.durationSeconds || 0, existing.durationSeconds || 0, tsDuration);
+
+    // Clean up temporary raw R2 source after verified MP4 upload
+    let cleanedRawKey = existing.rawR2ObjectKey;
+    if (existing.rawR2ObjectKey && existing.rawR2ObjectKey !== outputMp4Key) {
+      const rawJob = enqueueR2DeletionJob(assetStoreAdapter, {
+        r2ObjectKey: existing.rawR2ObjectKey,
+        r2Bucket: uploadRes.bucketName,
+        resourceType: 'recording_raw',
+        resourceId: `${params.recordingId}_raw_cleanup`,
+        classroomId: params.classroomId,
+        requestedBy: params.hostEmail
+      });
+      await processR2DeletionJob(assetStoreAdapter, rawJob.id, r2OpsAdapter).catch(() => {});
+      cleanedRawKey = undefined;
+    }
+
+    const updatedRec = {
+      ...existing,
+      endedAt: existing.endedAt || new Date().toISOString(),
+      durationSeconds: finalDuration,
+      fileSizeBytes: mp4Buffer.length,
+      outputFormat: 'mp4',
+      videoCodec: finalProbe.videoCodec || 'h264',
+      audioCodec: finalProbe.audioCodec || '',
+      r2Bucket: uploadRes.bucketName,
+      r2ObjectKey: outputMp4Key,
+      rawR2ObjectKey: cleanedRawKey,
+      uploadStatus: 'uploaded',
+      processingStatus: 'ready',
+      processingError: undefined,
+      downloadReady: true,
+      updatedAt: new Date().toISOString()
+    };
+    dbDocs.set(recKey, updatedRec);
+
+    createClassroomNotificationInternal({
+      classroomId: params.classroomId,
+      type: 'recording_ready',
+      title: 'MP4 Recording Ready',
+      actorName: existing.hostName || params.hostEmail,
+      actorId: params.hostUid,
+      message: `"${String(existing.title || updatedRec.id)}" has been converted to MP4 and saved to your Recording Library.`,
+      targetId: updatedRec.id
+    });
+
+    return { ok: true, record: updatedRec };
+  } catch (err: any) {
+    const failedRec = {
+      ...existing,
+      rawR2ObjectKey: rawObjectKey,
+      processingStatus: 'failed',
+      processingError: err?.message || 'MP4 conversion failed.',
+      downloadReady: false,
+      updatedAt: new Date().toISOString()
+    };
+    dbDocs.set(recKey, failedRec);
+    return { ok: false, record: failedRec, error: failedRec.processingError };
+  } finally {
+    try { if (fs.existsSync(tmpOutputPath)) fs.unlinkSync(tmpOutputPath); } catch {}
+    try { if (fs.existsSync(params.localInputPath)) fs.unlinkSync(params.localInputPath); } catch {}
+  }
+}
+
+// 9a. Start Classroom Recording (Authoritative Server Timestamp)
+app.post('/api/classrooms/:id/recordings/start', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  const existingCls = findNormalizedClassroom(req.params.id);
+  if (!existingCls || existingCls.isDeleted) {
+    return res.status(404).json({ success: false, error: 'Classroom not found.' });
+  }
+  if (!canManageClassroomRecord(authCtx, existingCls)) {
+    return res.status(403).json({ success: false, error: 'Only the classroom host or administrator can start recording.' });
+  }
+
+  const now = new Date().toISOString();
+  const recordingId = `rec_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const title = String(req.body?.title || `${existingCls.title} — ${now.slice(0, 10)}`).trim();
+
+  const record = {
+    id: recordingId,
+    classroomId: existingCls.id,
+    classroomTitle: existingCls.title,
+    classroomCode: existingCls.code,
+    title,
+    hostUserId: authCtx.uid || '',
+    hostEmail: authCtx.email,
+    hostName: String((dbDocs.get(`users/${authCtx.uid}`)?.name) || existingCls.staffName || authCtx.email),
+    schoolId: existingCls.schoolId || authCtx.schoolId || '',
+    startedAt: now,
+    durationSeconds: 0,
+    fileSizeBytes: 0,
+    sourceFormat: 'webm',
+    outputFormat: 'mp4',
+    uploadStatus: 'recording',
+    processingStatus: 'pending',
+    downloadReady: false,
+    isDeleted: false,
+    createdAt: now,
+    updatedAt: now
+  };
+  dbDocs.set(`classroom_recordings/${recordingId}`, record);
+  syncClassroomToStores({
+    ...existingCls,
+    isRecording: true,
+    activeRecordingId: recordingId,
+    activeRecordingStartedAt: now,
+    updatedAt: now
+  });
+
+  createClassroomNotificationInternal({
+    classroomId: existingCls.id,
+    type: 'recording_started',
+    title: 'Recording Started',
+    actorName: record.hostName,
+    actorId: authCtx.uid,
+    message: `${record.hostName} started recording this classroom session.`,
+    targetId: recordingId
+  });
+
+  return res.status(201).json({ success: true, recording: record });
+});
+
+// 9b. Stop Classroom Recording (Freeze Authoritative Duration)
+app.post('/api/classrooms/:id/recordings/stop', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  if (!canManageClassroomRecord(authCtx, existingCls)) {
+    return res.status(403).json({ success: false, error: 'Only the classroom host or administrator can stop recording.' });
+  }
+
+  const recordingId = String(req.body?.recordingId || existingCls?.activeRecordingId || '').trim();
+  const recKey = `classroom_recordings/${recordingId}`;
+  const rec = recordingId ? dbDocs.get(recKey) : null;
+  const now = new Date().toISOString();
+
+  if (existingCls) {
+    syncClassroomToStores({
+      ...existingCls,
+      isRecording: false,
+      activeRecordingId: null,
+      activeRecordingStartedAt: null,
+      updatedAt: now
+    });
+  }
+
+  if (rec) {
+    const startMs = new Date(rec.startedAt).getTime();
+    const durationSeconds = Number.isFinite(startMs) ? Math.max(0, Math.round((Date.now() - startMs) / 1000)) : Number(req.body?.durationSeconds || 0);
+    const updated = {
+      ...rec,
+      endedAt: now,
+      durationSeconds,
+      uploadStatus: 'uploading',
+      processingStatus: 'pending',
+      updatedAt: now
+    };
+    dbDocs.set(recKey, updated);
+
+    createClassroomNotificationInternal({
+      classroomId: roomId,
+      type: 'recording_stopped',
+      title: 'Recording Stopped',
+      actorName: rec.hostName || authCtx.email,
+      actorId: authCtx.uid,
+      message: 'Recording stopped. Finalizing and converting video to MP4...',
+      targetId: recordingId
+    });
+
+    return res.json({ success: true, recording: updated });
+  }
+
+  return res.json({ success: true, recording: null });
+});
+
+// 9c. Upload Recorded Media -> Preserve Raw Source in R2 -> Genuine FFmpeg MP4 Transcode -> Upload MP4 to R2
+app.post('/api/classrooms/:id/recordings/upload', express.raw({ type: ['video/*', 'application/octet-stream'], limit: '200mb' }), async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  if (!canManageClassroomRecord(authCtx, existingCls)) {
+    return res.status(403).json({ success: false, error: 'Only the classroom host or administrator can upload recordings.' });
+  }
+
+  const now = new Date().toISOString();
+  let recordingId = String(req.headers['x-recording-id'] || (req.body && !Buffer.isBuffer(req.body) ? req.body.recordingId : '') || '').trim();
+  if (!recordingId) {
+    recordingId = `rec_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  }
+
+  const rawContentType = String(req.headers['x-source-mime'] || req.headers['content-type'] || 'video/webm').toLowerCase();
+  const sourceExt = rawContentType.includes('mp4') ? 'mp4' : rawContentType.includes('ogg') ? 'ogg' : 'webm';
+  let fileBuffer: Buffer;
+
+  if (Buffer.isBuffer(req.body) && req.body.length > 0) {
+    fileBuffer = req.body;
+  } else if (req.body && typeof req.body === 'object' && typeof req.body.fileData === 'string') {
+    const rawStr = req.body.fileData;
+    const base64Part = rawStr.includes(';base64,') ? rawStr.split(';base64,')[1] : rawStr;
+    fileBuffer = Buffer.from(base64Part, 'base64');
+  } else {
+    return res.status(400).json({ success: false, error: 'Recording video payload is required.' });
+  }
+
+  if (fileBuffer.length < 128) {
+    return res.status(400).json({ success: false, error: 'Recording file is empty or too small.' });
+  }
+
+  const recKey = `classroom_recordings/${recordingId}`;
+  const existingRec = dbDocs.get(recKey);
+  const startedAt = existingRec?.startedAt || String(req.headers['x-started-at'] || now);
+  const endedAt = existingRec?.endedAt || now;
+  const durationHeader = Number(req.headers['x-duration-seconds'] || 0);
+  const titleHeader = String(req.headers['x-recording-title'] || existingRec?.title || `${existingCls?.title || 'Classroom'} — ${now.slice(0, 10)}`);
+
+  const rawObjectKey = `classrooms/${roomId}/recordings/raw/${recordingId}.${sourceExt}`;
+  let rawStoredInR2 = false;
+  let r2Bucket = process.env.R2_BUCKET_NAME || '';
+
+  // Step 1: Preserve original raw source in Cloudflare R2 so failed conversions can always be retried
+  if (isR2Configured()) {
+    try {
+      const rawUp = await uploadToR2({
+        buffer: fileBuffer,
+        key: rawObjectKey,
+        contentType: rawContentType.split(';')[0] || 'video/webm',
+        fileName: `${recordingId}.${sourceExt}`,
+        uploadedBy: authCtx.email
+      });
+      rawStoredInR2 = true;
+      r2Bucket = rawUp.bucketName;
+      registerStoredAsset(assetStoreAdapter, {
+        r2ObjectKey: rawObjectKey,
+        r2Bucket: rawUp.bucketName,
+        assetType: 'recording_raw',
+        ownerId: authCtx.uid,
+        ownerEmail: authCtx.email,
+        classroomId: roomId,
+        fileFormat: sourceExt,
+        contentType: rawContentType.split(';')[0] || 'video/webm',
+        fileSizeBytes: fileBuffer.length
+      });
+    } catch (rawErr: any) {
+      console.warn('[RECORDING RAW R2 WARNING]', rawErr?.message);
+    }
+  }
+
+  const baseRecord = {
+    ...(existingRec || {}),
+    id: recordingId,
+    classroomId: roomId,
+    classroomTitle: existingCls?.title || existingRec?.classroomTitle || 'Virtual Classroom',
+    classroomCode: existingCls?.code || existingRec?.classroomCode || '',
+    title: decodeURIComponent(titleHeader),
+    hostUserId: authCtx.uid || existingRec?.hostUserId || '',
+    hostEmail: existingRec?.hostEmail || authCtx.email,
+    hostName: existingRec?.hostName || String((dbDocs.get(`users/${authCtx.uid}`)?.name) || authCtx.email),
+    schoolId: existingCls?.schoolId || authCtx.schoolId || '',
+    startedAt,
+    endedAt,
+    durationSeconds: Math.max(durationHeader || 0, existingRec?.durationSeconds || 0),
+    fileSizeBytes: fileBuffer.length,
+    sourceFormat: sourceExt,
+    outputFormat: 'mp4',
+    r2Bucket,
+    rawR2ObjectKey: rawStoredInR2 ? rawObjectKey : undefined,
+    uploadStatus: rawStoredInR2 ? 'uploaded' : 'uploading',
+    processingStatus: 'processing',
+    downloadReady: false,
+    isDeleted: false,
+    createdAt: existingRec?.createdAt || now,
+    updatedAt: now
+  };
+  dbDocs.set(recKey, baseRecord);
+
+  // Step 2: Save raw buffer safely to confined temp dir & transcode to genuine H.264/AAC MP4
+  const localInputPath = resolveSafeTmpPath(`${recordingId}_input.${sourceExt}`);
+  ensureRecordingTmpDir();
+  fs.writeFileSync(localInputPath, fileBuffer);
+
+  const pipeline = await runRecordingMp4Pipeline({
+    recordingId,
+    classroomId: roomId,
+    localInputPath,
+    sourceExt,
+    hostEmail: baseRecord.hostEmail,
+    hostUid: baseRecord.hostUserId
+  });
+
+  if (!pipeline.ok) {
+    return res.status(502).json({
+      success: false,
+      error: pipeline.error || 'Recording saved raw but MP4 conversion failed. You can retry processing.',
+      recording: pipeline.record
+    });
+  }
+
+  return res.json({ success: true, recording: pipeline.record });
+});
+
+// 9d. Retry Failed Recording Processing from Preserved Raw R2 Source
+app.post('/api/recordings/:id/retry', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  const rec = dbDocs.get(`classroom_recordings/${req.params.id}`);
+  if (!rec || rec.isDeleted) return res.status(404).json({ success: false, error: 'Recording not found.' });
+  const cls = findNormalizedClassroom(rec.classroomId);
+  if (!canManageClassroomRecord(authCtx, cls, rec.hostEmail)) {
+    return res.status(403).json({ success: false, error: 'Not authorized to manage this recording.' });
+  }
+  if (!rec.rawR2ObjectKey) {
+    return res.status(400).json({ success: false, error: 'No preserved raw recording source found in R2.' });
+  }
+  if (!isR2Configured()) {
+    return res.status(503).json({ success: false, error: 'Cloudflare R2 is not configured.' });
+  }
+
+  try {
+    const dl = await downloadFromR2(rec.rawR2ObjectKey);
+    const chunks: Buffer[] = [];
+    if (dl.stream) {
+      for await (const chunk of dl.stream) {
+        chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+      }
+    } else if (dl.buffer) {
+      chunks.push(dl.buffer);
+    }
+    const localInputPath = resolveSafeTmpPath(`${rec.id}_retry.${rec.sourceFormat || 'webm'}`);
+    fs.writeFileSync(localInputPath, Buffer.concat(chunks));
+
+    const result = await runRecordingMp4Pipeline({
+      recordingId: rec.id,
+      classroomId: rec.classroomId,
+      localInputPath,
+      sourceExt: rec.sourceFormat || 'webm',
+      hostEmail: rec.hostEmail,
+      hostUid: rec.hostUserId
+    });
+    return res.status(result.ok ? 200 : 502).json({
+      success: result.ok,
+      recording: result.record,
+      error: result.error
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Retry failed.' });
+  }
+});
+
+// 9e. List Authorized Host / Admin Recordings Library
+app.get('/api/recordings', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  if (!authCtx.isAdmin && !authCtx.isSuperAdmin && authCtx.role !== 'staff') {
+    return res.status(403).json({ success: false, error: 'Only hosts and administrators can access private classroom recordings.' });
+  }
+
+  const search = String(req.query.search || '').trim().toLowerCase();
+  const dateFilter = String(req.query.date || '').trim();
+  const sort = String(req.query.sort || 'newest').toLowerCase();
+
+  let list: any[] = [];
+  for (const [k, v] of dbDocs.entries()) {
+    if (!k.startsWith('classroom_recordings/') || !v || v.isDeleted) continue;
+    const cls = findNormalizedClassroom(v.classroomId);
+    if (!canManageClassroomRecord(authCtx, cls, v.hostEmail)) continue;
+    if (search) {
+      const hay = `${v.title || ''} ${v.classroomTitle || ''} ${v.classroomCode || ''} ${v.hostName || ''}`.toLowerCase();
+      if (!hay.includes(search)) continue;
+    }
+    if (dateFilter && !String(v.startedAt || v.createdAt || '').startsWith(dateFilter)) continue;
+    list.push(v);
+  }
+
+  list.sort((a, b) => {
+    const tA = new Date(a.startedAt || a.createdAt || 0).getTime();
+    const tB = new Date(b.startedAt || b.createdAt || 0).getTime();
+    return sort === 'oldest' ? tA - tB : tB - tA;
+  });
+
+  return res.json({ success: true, recordings: list });
+});
+
+// 9f. Generate Short-Lived Signed R2 Playback & Download URLs (Private — Owner/Admin Only)
+app.get('/api/recordings/:id/access', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  const rec = dbDocs.get(`classroom_recordings/${req.params.id}`);
+  if (!rec || rec.isDeleted) return res.status(404).json({ success: false, error: 'Recording not found.' });
+  const cls = findNormalizedClassroom(rec.classroomId);
+  if (!canManageClassroomRecord(authCtx, cls, rec.hostEmail)) {
+    return res.status(403).json({ success: false, error: 'You are not authorized to access this recording.' });
+  }
+  if (!rec.r2ObjectKey || rec.processingStatus !== 'ready') {
+    return res.status(409).json({ success: false, error: 'Recording MP4 is not ready yet.' });
+  }
+  if (!isR2Configured()) {
+    return res.status(503).json({ success: false, error: 'Cloudflare R2 is not configured.' });
+  }
+
+  try {
+    const signedUrl = await getSignedR2DownloadUrl(rec.r2ObjectKey, 900);
+    return res.json({
+      success: true,
+      recordingId: rec.id,
+      format: 'mp4',
+      playbackUrl: signedUrl,
+      downloadUrl: signedUrl,
+      expiresInSeconds: 900,
+      fileName: `${String(rec.title || rec.id).replace(/[^a-zA-Z0-9_-]+/g, '_')}.mp4`
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Unable to generate secure playback URL.' });
+  }
+});
+
+// 9g. Delete Recording + Verified Automatic Deletion from Cloudflare R2
+app.delete('/api/recordings/:id', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  const recKey = `classroom_recordings/${req.params.id}`;
+  const rec = dbDocs.get(recKey);
+  if (!rec) return res.status(404).json({ success: false, error: 'Recording not found.' });
+  const cls = findNormalizedClassroom(rec.classroomId);
+  if (!canManageClassroomRecord(authCtx, cls, rec.hostEmail)) {
+    return res.status(403).json({ success: false, error: 'Not authorized to delete this recording.' });
+  }
+
+  const now = new Date().toISOString();
+  dbDocs.set(recKey, {
+    ...rec,
+    isDeleted: true,
+    deletedAt: now,
+    deletedBy: authCtx.email,
+    downloadReady: false,
+    updatedAt: now
+  });
+
+  const jobs: any[] = [];
+  if (rec.r2ObjectKey) {
+    jobs.push(enqueueR2DeletionJob(assetStoreAdapter, {
+      r2ObjectKey: rec.r2ObjectKey,
+      r2Bucket: rec.r2Bucket,
+      resourceType: 'recording',
+      resourceId: rec.id,
+      classroomId: rec.classroomId,
+      requestedBy: authCtx.email
+    }));
+  }
+  if (rec.rawR2ObjectKey) {
+    jobs.push(enqueueR2DeletionJob(assetStoreAdapter, {
+      r2ObjectKey: rec.rawR2ObjectKey,
+      r2Bucket: rec.r2Bucket,
+      resourceType: 'recording_raw',
+      resourceId: rec.id,
+      classroomId: rec.classroomId,
+      requestedBy: authCtx.email
+    }));
+  }
+
+  const results = [];
+  for (const job of jobs) {
+    const r = await processR2DeletionJob(assetStoreAdapter, job.id, r2OpsAdapter);
+    results.push(r);
+  }
+
+  const allCompleted = results.every((r) => !r || r.status === 'completed' || r.status === 'skipped_shared');
+  return res.status(allCompleted ? 200 : 202).json({
+    success: true,
+    r2DeletedVerified: allCompleted,
+    message: allCompleted
+      ? 'Recording deleted and removed from Cloudflare R2.'
+      : 'Recording removed from library; R2 deletion failed transiently and is queued for automatic retry.',
+    jobs: results
+  });
+});
+
+// 9h. Collaborative Whiteboard Annotations Sync (Late-Joiner State + Dedup)
+app.get('/api/classrooms/:id/annotations', (req, res) => {
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  const strokes = Array.isArray(dbDocs.get(`classroom_annotations/${roomId}`)?.strokes)
+    ? dbDocs.get(`classroom_annotations/${roomId}`).strokes
+    : [];
+  return res.json({ success: true, strokes, updatedAt: dbDocs.get(`classroom_annotations/${roomId}`)?.updatedAt || null });
+});
+
+app.post('/api/classrooms/:id/annotations', (req, res) => {
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  const { stroke, strokes, action } = req.body || {};
+  const key = `classroom_annotations/${roomId}`;
+  const current = dbDocs.get(key) || { classroomId: roomId, strokes: [] };
+  let nextStrokes: any[] = Array.isArray(current.strokes) ? [...current.strokes] : [];
+
+  if (action === 'clear') {
+    nextStrokes = [];
+  } else if (action === 'replace' && Array.isArray(strokes)) {
+    const seen = new Set<string>();
+    nextStrokes = strokes.filter((s: any) => {
+      if (!s?.id || seen.has(String(s.id))) return false;
+      seen.add(String(s.id));
+      return true;
+    });
+  } else if (Array.isArray(strokes)) {
+    const existingIds = new Set<string>(nextStrokes.map((s: any) => String(s?.id || '')));
+    for (const s of strokes) {
+      if (s?.id && !existingIds.has(String(s.id))) {
+        existingIds.add(String(s.id));
+        nextStrokes.push(s);
+      }
+    }
+  } else if (stroke?.id) {
+    if (!nextStrokes.some((s: any) => s?.id === stroke.id)) {
+      nextStrokes.push(stroke);
+    }
+  }
+
+  const now = new Date().toISOString();
+  dbDocs.set(key, { id: roomId, classroomId: roomId, strokes: nextStrokes, updatedAt: now });
+  return res.json({ success: true, strokes: nextStrokes, updatedAt: now });
+});
+
+app.delete('/api/classrooms/:id/annotations', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  if (authCtx && !canManageClassroomRecord(authCtx, existingCls)) {
+    return res.status(403).json({ success: false, error: 'Only teacher or admin can clear whiteboard.' });
+  }
+  const now = new Date().toISOString();
+  dbDocs.set(`classroom_annotations/${roomId}`, { id: roomId, classroomId: roomId, strokes: [], updatedAt: now });
+  return res.json({ success: true, strokes: [], updatedAt: now });
+});
+
+// 9i. Classroom Q&A (Questions, Replies, Official Instructor Answers, Statuses & Notifications)
+app.get('/api/classrooms/:id/questions', (req, res) => {
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  const questions: any[] = [];
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith(`classroom_questions/${roomId}__`) && v && !v.isDeleted) {
+      const replies: any[] = [];
+      for (const [rk, rv] of dbDocs.entries()) {
+        if (rk.startsWith(`classroom_question_replies/${v.id}__`) && rv && !rv.isDeleted) {
+          replies.push(rv);
+        }
+      }
+      replies.sort((a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime());
+      questions.push({ ...v, replies, repliesCount: replies.length });
+    }
+  }
+  questions.sort((a, b) => {
+    if (a.isPinned && !b.isPinned) return -1;
+    if (!a.isPinned && b.isPinned) return 1;
+    return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+  });
+  return res.json({ success: true, questions });
+});
+
+app.post('/api/classrooms/:id/questions', (req, res) => {
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  const body = req.body || {};
+  const questionText = String(body.questionText || body.text || '').trim();
+  if (!questionText) return res.status(400).json({ success: false, error: 'Question text is required.' });
+  const qId = String(body.id || `q_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+  const qDoc = {
+    id: qId,
+    classroomId: roomId,
+    studentId: String(body.studentId || 'guest'),
+    studentName: String(body.studentName || 'Participant'),
+    studentEmail: String(body.studentEmail || ''),
+    questionText,
+    upvotes: 1,
+    upvotedBy: body.studentId ? [String(body.studentId)] : [],
+    isAnswered: false,
+    status: 'pending',
+    isPinned: false,
+    createdAt: new Date().toISOString()
+  };
+  dbDocs.set(`classroom_questions/${roomId}__${qId}`, qDoc);
+
+  const notif = createClassroomNotificationInternal({
+    classroomId: roomId,
+    type: 'new_question',
+    title: 'NEW CLASSROOM QUESTION',
+    actorName: qDoc.studentName,
+    actorId: qDoc.studentId,
+    message: questionText.slice(0, 140),
+    targetId: qId
+  });
+  return res.status(201).json({ success: true, question: qDoc, notification: notif });
+});
+
+app.post('/api/classrooms/:id/questions/:qid/replies', (req, res) => {
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  const qId = req.params.qid;
+  const body = req.body || {};
+  const replyText = String(body.replyText || body.text || '').trim();
+  if (!replyText) return res.status(400).json({ success: false, error: 'Reply text is required.' });
+
+  const replyId = String(body.id || `rep_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`);
+  const reply = {
+    id: replyId,
+    classroomId: roomId,
+    questionId: qId,
+    authorId: String(body.authorId || 'guest'),
+    authorName: String(body.authorName || 'Participant'),
+    authorEmail: String(body.authorEmail || ''),
+    authorRole: body.authorRole || 'student',
+    replyText,
+    text: replyText,
+    isInstructorAnswer: Boolean(body.isInstructorAnswer),
+    upvotes: 0,
+    upvotedBy: [],
+    createdAt: new Date().toISOString()
+  };
+  dbDocs.set(`classroom_question_replies/${qId}__${replyId}`, reply);
+
+  const notif = createClassroomNotificationInternal({
+    classroomId: roomId,
+    type: reply.isInstructorAnswer ? 'instructor_answer' : 'new_reply',
+    title: reply.isInstructorAnswer ? 'INSTRUCTOR ANSWERED' : 'NEW QUESTION REPLY',
+    actorName: reply.authorName,
+    actorId: reply.authorId,
+    message: replyText.slice(0, 140),
+    targetId: qId
+  });
+  return res.status(201).json({ success: true, reply, notification: notif });
+});
+
+app.post('/api/classrooms/:id/questions/:qid/answer', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  if (authCtx && !canManageClassroomRecord(authCtx, existingCls)) {
+    return res.status(403).json({ success: false, error: 'Only the instructor or administrator can post an official answer.' });
+  }
+  const qKey = `classroom_questions/${roomId}__${req.params.qid}`;
+  const qDoc = dbDocs.get(qKey);
+  const answerText = String(req.body?.answerText || req.body?.answer || req.body?.text || '').trim();
+  if (!answerText) return res.status(400).json({ success: false, error: 'Answer text is required.' });
+  const now = new Date().toISOString();
+  const actorName = String(req.body?.answeredBy || req.body?.authorName || (authCtx && dbDocs.get(`users/${authCtx.uid}`)?.name) || existingCls?.staffName || authCtx?.email || 'Instructor');
+
+  if (qDoc) {
+    dbDocs.set(qKey, {
+      ...qDoc,
+      isAnswered: true,
+      status: 'answered',
+      instructorAnswer: answerText,
+      instructorAnswerBy: actorName,
+      instructorAnswerAt: now,
+      answeredAt: now
+    });
+  }
+
+  const notif = createClassroomNotificationInternal({
+    classroomId: roomId,
+    type: 'instructor_answer',
+    title: 'INSTRUCTOR ANSWER',
+    actorName,
+    actorId: authCtx?.uid || '',
+    message: answerText.slice(0, 140),
+    targetId: req.params.qid
+  });
+  return res.json({ success: true, notification: notif, question: dbDocs.get(qKey) || null });
+});
+
+app.patch('/api/classrooms/:id/questions/:qid', (req, res) => {
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  const qKey = `classroom_questions/${roomId}__${req.params.qid}`;
+  const qDoc = dbDocs.get(qKey);
+  if (!qDoc) return res.status(404).json({ success: false, error: 'Question not found.' });
+  const patch = req.body || {};
+  const updated = {
+    ...qDoc,
+    ...(patch.isPinned !== undefined ? { isPinned: Boolean(patch.isPinned) } : {}),
+    ...(patch.status ? { status: patch.status, isAnswered: patch.status === 'answered' ? true : qDoc.isAnswered } : {}),
+    ...(patch.status === 'closed' ? { closedAt: new Date().toISOString() } : {})
+  };
+  dbDocs.set(qKey, updated);
+  return res.json({ success: true, question: updated });
+});
+
+app.delete('/api/classrooms/:id/questions/:qid', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  const qKey = `classroom_questions/${roomId}__${req.params.qid}`;
+  const qDoc = dbDocs.get(qKey);
+  if (!qDoc) return res.status(404).json({ success: false, error: 'Question not found.' });
+  const isOwner = authCtx && (qDoc.studentId === authCtx.uid || (qDoc.studentEmail && qDoc.studentEmail.toLowerCase() === authCtx.email.toLowerCase()));
+  if (!authCtx || (!isOwner && !canManageClassroomRecord(authCtx, existingCls))) {
+    return res.status(403).json({ success: false, error: 'Not authorized to delete this question.' });
+  }
+  dbDocs.set(qKey, { ...qDoc, isDeleted: true, updatedAt: new Date().toISOString() });
+  return res.json({ success: true });
+});
+
+// 9j. Persistent Classroom Notifications
+app.get('/api/classrooms/:id/notifications', (req, res) => {
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  const since = String(req.query.since || '').trim();
+  const list: any[] = [];
+  for (const [k, v] of dbDocs.entries()) {
+    if (k.startsWith(`classroom_notifications/${roomId}__`) && v) {
+      if (since && String(v.createdAt) <= since) continue;
+      list.push(v);
+    }
+  }
+  list.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+  return res.json({ success: true, notifications: list.slice(0, 60) });
+});
+
+app.post('/api/classrooms/:id/notifications', (req, res) => {
+  const existingCls = findNormalizedClassroom(req.params.id);
+  const roomId = existingCls?.id || req.params.id;
+  const body = req.body || {};
+  if (!body.type || !body.message) return res.status(400).json({ success: false, error: 'type and message are required.' });
+  const notif = createClassroomNotificationInternal({
+    classroomId: roomId,
+    type: String(body.type),
+    title: String(body.title || body.type),
+    actorName: body.actorName,
+    actorId: body.actorId,
+    message: String(body.message),
+    targetId: body.targetId,
+    metadata: body.metadata
+  });
+  return res.status(201).json({ success: true, notification: notif });
+});
+
+// 9k. Admin R2 Cleanup Queue Status & Manual Retry Endpoint
+app.get('/api/admin/r2-cleanup/jobs', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx || (!authCtx.isAdmin && !authCtx.isSuperAdmin)) {
+    return res.status(403).json({ success: false, error: 'Administrator role required.' });
+  }
+  const jobs = assetStoreAdapter.listByPrefix('r2_deletion_jobs/').map((e) => e.doc);
+  jobs.sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime());
+  const assets = assetStoreAdapter.listByPrefix('stored_assets/').map((e) => e.doc);
+  return res.json({ success: true, jobs: jobs.slice(0, 100), assetsCount: assets.length });
+});
+
+app.post('/api/admin/r2-cleanup/run', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx || (!authCtx.isAdmin && !authCtx.isSuperAdmin)) {
+    return res.status(403).json({ success: false, error: 'Administrator role required.' });
+  }
+  const summary = await processAllDueDeletionJobs(assetStoreAdapter, r2OpsAdapter);
+  return res.json({ success: true, ...summary });
 });
 
 // 10. WebRTC In-Memory Signal Relay
@@ -6097,9 +7088,43 @@ app.post('/api/r2/upload', async (req, res) => {
       key: objectKey,
       contentType: detectedMime,
       fileName: fileName || path.basename(objectKey),
-      uploadedBy: authUser?.email || authUser?.uid || 'authenticated-client',
-      replaceObjectKey: replaceObjectKey ? String(replaceObjectKey) : undefined
+      uploadedBy: authUser?.email || authUser?.uid || 'authenticated-client'
     });
+
+    // Register new asset in the durable asset registry
+    const assetTypeMap: Record<string, any> = {
+      profile_pictures: 'profile_picture',
+      avatars: 'profile_picture',
+      classrooms: 'classroom_material',
+      recordings: 'recording'
+    };
+    registerStoredAsset(assetStoreAdapter, {
+      r2ObjectKey: objectKey,
+      r2Bucket: uploadResult.bucketName,
+      assetType: assetTypeMap[catClean] || 'document',
+      ownerId: authUser?.uid,
+      ownerEmail: authUser?.email,
+      userId: catClean === 'profile_pictures' || catClean === 'avatars' ? (entityId || authUser?.uid) : undefined,
+      classroomId: catClean === 'classrooms' ? entityId : undefined,
+      fileFormat: path.extname(fileName || objectKey).replace(/^\./, '').toLowerCase(),
+      contentType: detectedMime,
+      fileSizeBytes: buffer.length
+    });
+
+    // Queue verified R2 cleanup for any replaced old file (e.g. replaced profile picture)
+    if (replaceObjectKey) {
+      const oldClean = sanitizeR2Key(String(replaceObjectKey));
+      if (oldClean && oldClean !== sanitizeR2Key(objectKey)) {
+        const job = enqueueR2DeletionJob(assetStoreAdapter, {
+          r2ObjectKey: oldClean,
+          r2Bucket: uploadResult.bucketName,
+          resourceType: assetTypeMap[catClean] || 'replaced_asset',
+          resourceId: entityId || authUser?.uid,
+          requestedBy: authUser?.email || authUser?.uid
+        });
+        await processR2DeletionJob(assetStoreAdapter, job.id, r2OpsAdapter).catch(() => {});
+      }
+    }
 
     return res.json({
       success: true,
@@ -6264,9 +7289,23 @@ app.delete('/api/r2/file', async (req, res) => {
     if (!objectKey) {
       return res.status(400).json({ error: 'objectKey is required' });
     }
-    const cleanKey = String(objectKey).replace(/^\/api\/r2\/file\//, '').replace(/\.\./g, '').replace(/^\/+/, '');
-    await deleteFromR2(cleanKey);
-    return res.json({ success: true, deletedKey: cleanKey });
+    const cleanKey = sanitizeR2Key(String(objectKey));
+    const job = enqueueR2DeletionJob(assetStoreAdapter, {
+      r2ObjectKey: cleanKey,
+      resourceType: String(req.body?.resourceType || 'r2_object'),
+      resourceId: req.body?.resourceId ? String(req.body.resourceId) : undefined,
+      classroomId: req.body?.classroomId ? String(req.body.classroomId) : undefined,
+      requestedBy: authCtx.email
+    });
+    const result = await processR2DeletionJob(assetStoreAdapter, job.id, r2OpsAdapter);
+    const ok = result?.status === 'completed' || result?.status === 'skipped_shared';
+    return res.status(ok ? 200 : 202).json({
+      success: ok,
+      deletedKey: cleanKey,
+      jobStatus: result?.status,
+      verifiedDeleted: Boolean(result?.verifiedDeleted),
+      message: result?.lastError
+    });
   } catch (err: any) {
     console.error('[R2 DELETE ERROR]', err);
     return res.status(500).json({ error: err.message });

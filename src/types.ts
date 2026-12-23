@@ -1350,6 +1350,11 @@ export interface LiveClassroom {
   status: ClassroomStatus;
   isLocked: boolean; // prevent new joins when locked
   isChatDisabled: boolean;
+  allowStudentAnnotations?: boolean;
+  isWhiteboardLocked?: boolean;
+  isRecording?: boolean;
+  activeRecordingId?: string | null;
+  activeRecordingStartedAt?: string | null;
   isAudioMutedAll: boolean;
   activeParticipantsCount: number;
   totalAttendanceCount: number;
@@ -1416,6 +1421,22 @@ export interface ClassroomMessage {
   createdAt: string;
 }
 
+export interface ClassroomQuestionReply {
+  id: string;
+  classroomId: string;
+  questionId: string;
+  authorId: string;
+  authorName: string;
+  authorEmail?: string;
+  authorRole: 'teacher' | 'student' | 'admin' | 'guest';
+  replyText: string;
+  isInstructorAnswer?: boolean;
+  upvotes: number;
+  upvotedBy: string[];
+  createdAt: string;
+  updatedAt?: string;
+}
+
 export interface ClassroomQuestion {
   id: string;
   classroomId: string;
@@ -1427,7 +1448,108 @@ export interface ClassroomQuestion {
   upvotedBy: string[]; // user IDs
   isAnswered: boolean;
   answeredAt?: string;
+  status?: 'pending' | 'answered' | 'closed';
+  instructorAnswer?: string;
+  instructorAnswerBy?: string;
+  instructorAnswerAt?: string;
+  isPinned?: boolean;
+  closedAt?: string;
+  repliesCount?: number;
+  replies?: ClassroomQuestionReply[];
   createdAt: string;
+}
+
+export interface ClassroomNotification {
+  id: string;
+  classroomId: string;
+  type:
+    | 'new_question'
+    | 'new_reply'
+    | 'instructor_answer'
+    | 'participant_joined'
+    | 'participant_left'
+    | 'recording_started'
+    | 'recording_stopped'
+    | 'recording_ready'
+    | 'class_ended';
+  title: string;
+  actorName?: string;
+  actorId?: string;
+  message: string;
+  targetId?: string;
+  metadata?: Record<string, any>;
+  createdAt: string;
+}
+
+export interface ClassroomRecording {
+  id: string;
+  classroomId: string;
+  classroomTitle?: string;
+  classroomCode?: string;
+  title: string;
+  hostUserId?: string;
+  hostEmail: string;
+  hostName?: string;
+  schoolId?: string;
+  startedAt: string;
+  endedAt?: string;
+  durationSeconds: number;
+  fileSizeBytes: number;
+  sourceFormat: string;
+  outputFormat: string;
+  videoCodec?: string;
+  audioCodec?: string;
+  r2Bucket?: string;
+  r2ObjectKey?: string;
+  rawR2ObjectKey?: string;
+  uploadStatus: 'recording' | 'uploading' | 'uploaded' | 'failed';
+  processingStatus: 'pending' | 'processing' | 'pending_transcode' | 'ready' | 'failed';
+  processingError?: string;
+  downloadReady: boolean;
+  isDeleted?: boolean;
+  deletedAt?: string;
+  deletedBy?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredAssetRecord {
+  id: string;
+  ownerId?: string;
+  ownerEmail?: string;
+  assetType: 'recording' | 'recording_raw' | 'classroom_material' | 'whiteboard_snapshot' | 'profile_picture' | 'document' | 'other';
+  classroomId?: string;
+  userId?: string;
+  r2Bucket?: string;
+  r2ObjectKey: string;
+  fileFormat?: string;
+  contentType?: string;
+  fileSizeBytes?: number;
+  referenceCount: number;
+  deletionStatus: 'active' | 'pending_deletion' | 'deleted' | 'failed';
+  createdAt: string;
+  updatedAt: string;
+  deletedAt?: string;
+}
+
+export interface R2DeletionJob {
+  id: string;
+  assetId?: string;
+  r2Bucket?: string;
+  r2ObjectKey: string;
+  resourceType: string;
+  resourceId?: string;
+  classroomId?: string;
+  requestedBy?: string;
+  status: 'pending' | 'processing' | 'completed' | 'skipped_shared' | 'failed';
+  attempts: number;
+  maxAttempts: number;
+  lastError?: string;
+  nextRetryAt?: string;
+  verifiedDeleted: boolean;
+  completedAt?: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface ClassroomPollOption {
@@ -1457,6 +1579,7 @@ export interface ClassroomMaterial {
   content?: string; // For typed lecture notes body
   fileName?: string;
   fileSize?: string;
+  r2ObjectKey?: string;
   linkedExamId?: string; // if linking a CBT exam directly from hub
   uploadedBy: string;
   uploadedByName: string;
@@ -1466,13 +1589,18 @@ export interface ClassroomMaterial {
 export interface ClassroomWhiteboardStroke {
   id: string;
   type: 'pen' | 'highlighter' | 'eraser' | 'line' | 'rect' | 'circle' | 'arrow' | 'text';
-  points: number[]; // [x1, y1, x2, y2, ...]
+  points: number[]; // Normalized 0..1 when normalized=true, or pixel fallback
+  normalized?: boolean;
+  canvasWidth?: number;
+  canvasHeight?: number;
   color: string;
   width: number;
   text?: string;
   x?: number;
   y?: number;
   userId?: string;
+  userName?: string;
+  createdAt?: string;
 }
 
 // ==========================================
