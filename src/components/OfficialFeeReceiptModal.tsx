@@ -335,15 +335,15 @@ function ReceiptDocumentContent({ receipt }: { receipt: OfficialReceiptData }) {
         {/* Verification & QR Section */}
         <div className="border border-slate-200 rounded-xl bg-slate-50 p-4 flex flex-col sm:flex-row items-center gap-4">
           {receipt.qrCodeDataUrl && (
-            <div className="bg-white p-1.5 border border-slate-200 rounded-lg shrink-0">
+            <div className="bg-white p-2 border-2 border-slate-200 rounded-xl shadow-sm shrink-0">
               <img
                 src={receipt.qrCodeDataUrl}
                 alt="Receipt Verification QR Code"
-                className="w-20 h-20 object-contain"
+                className="w-32 h-32 sm:w-36 sm:h-36 object-contain [image-rendering:crisp-edges]"
               />
             </div>
           )}
-          <div className="flex-1 space-y-1 text-center sm:text-left text-xs">
+          <div className="flex-1 space-y-1.5 text-center sm:text-left text-xs">
             <div className="inline-flex items-center gap-1.5 font-black text-slate-800 uppercase tracking-wider text-[11px]">
               <ShieldCheck className="w-4 h-4 text-emerald-600" />
               <span>Payment Verification &amp; Authenticity</span>
@@ -362,6 +362,21 @@ function ReceiptDocumentContent({ receipt }: { receipt: OfficialReceiptData }) {
             <p className="text-[11px] text-slate-500">
               Receipt Generated: {formatDateTime(receipt.generatedAt)}
             </p>
+            <p className="text-[11px] font-bold text-emerald-700">
+              Scan this QR code with any phone camera to verify receipt authenticity online.
+            </p>
+            {receipt.verificationUrl && (
+              <div className="pt-0.5 print:hidden">
+                <a
+                  href={receipt.verificationUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1 text-[11px] font-bold text-indigo-700 hover:text-indigo-900 underline"
+                >
+                  Open Verification Page
+                </a>
+              </div>
+            )}
           </div>
         </div>
 

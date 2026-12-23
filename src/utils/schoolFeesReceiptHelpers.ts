@@ -4,7 +4,7 @@ import QRCore from 'qrcode/lib/core/qrcode.js';
 
 export const APP_IDENTIFIER = 'tonygists-smart-test-hub';
 export const GENERAL_HUB_DISPLAY_NAME = 'TONYGISTS SMART TEST HUB';
-export const RECEIPT_TEMPLATE_VERSION = 'bursary-v7';
+export const RECEIPT_TEMPLATE_VERSION = 'bursary-v8';
 export const PRODUCTION_CANONICAL_ORIGIN = 'https://sth.tonygists.name.ng';
 
 export const GENERIC_SCHOOL_IDS = new Set([
@@ -51,6 +51,7 @@ export interface SharedOfficialReceiptData {
   receiptNumber: string;
   transactionReference: string;
   verificationCode: string;
+  verificationUrl?: string;
   qrCodeDataUrl?: string;
   isRegisteredSchool: boolean;
   schoolId?: string;
@@ -445,21 +446,57 @@ export function validateAndNormalizeFeeStructure(params: {
   return { ok: true, structure, isUpdate: Boolean(isUpdate || existingMatch) };
 }
 
+export function buildReceiptVerificationUrl(
+  origin: string | undefined | null,
+  reference: string | undefined | null,
+  verificationCode: string | undefined | null
+): string {
+  const cleanRef = String(reference || '').trim();
+  const cleanCode = String(verificationCode || '').trim();
+  const rawOrigin = String(origin || '').trim().replace(/\/+$/, '');
+  const isLocalOrPlaceholder =
+    !rawOrigin ||
+    rawOrigin.includes('localhost') ||
+    rawOrigin.includes('127.0.0.1') ||
+    rawOrigin.includes('ais-pre-');
+  const baseOrigin = isLocalOrPlaceholder ? PRODUCTION_CANONICAL_ORIGIN : rawOrigin;
+  const params = new URLSearchParams();
+  if (cleanRef) params.set('verifyReceipt', cleanRef);
+  if (cleanCode) params.set('code', cleanCode);
+  return `${baseOrigin}/?${params.toString()}`;
+}
+
+export function maskEmailForPublicVerification(email: string | undefined | null): string {
+  const clean = String(email || '').trim().toLowerCase();
+  const atIdx = clean.indexOf('@');
+  if (atIdx <= 0) return '';
+  const local = clean.slice(0, atIdx);
+  const domain = clean.slice(atIdx + 1);
+  const visible = local.length <= 2 ? local.slice(0, 1) : local.slice(0, 2);
+  return `${visible}***@${domain}`;
+}
+
 export function buildQrSvgDataUrl(payload: string): string {
   try {
     const qr = QRCore.create(payload, { errorCorrectionLevel: 'M' });
     const size = qr.modules.size;
-    const quiet = 2;
+    // ISO/IEC 18004 standard requires a 4-module quiet zone for reliable camera scanning
+    const quiet = 4;
     const dim = size + quiet * 2;
     const rects: string[] = [];
     for (let r = 0; r < size; r++) {
-      for (let c = 0; c < size; c++) {
-        if (qr.modules.get(r, c)) {
-          rects.push(`<rect x="${c + quiet}" y="${r + quiet}" width="1" height="1"/>`);
+      let runStart = -1;
+      for (let c = 0; c <= size; c++) {
+        const isDark = c < size ? Boolean(qr.modules.get(r, c)) : false;
+        if (isDark && runStart === -1) {
+          runStart = c;
+        } else if (!isDark && runStart !== -1) {
+          rects.push(`<rect x="${runStart + quiet}" y="${r + quiet}" width="${c - runStart}" height="1"/>`);
+          runStart = -1;
         }
       }
     }
-    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" width="200" height="200" shape-rendering="crispEdges"><rect width="${dim}" height="${dim}" fill="#ffffff"/><g fill="#0f172a">${rects.join('')}</g></svg>`;
+    const svg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${dim} ${dim}" width="320" height="320" shape-rendering="crispEdges"><rect width="${dim}" height="${dim}" fill="#FFFFFF"/><g fill="#000000">${rects.join('')}</g></svg>`;
     const bytes = new TextEncoder().encode(svg);
     let bin = '';
     for (let i = 0; i < bytes.length; i++) {
@@ -475,17 +512,28 @@ export function drawVectorQrCodeOnPdf(doc: jsPDF, payload: string, x: number, y:
   try {
     const qr = QRCore.create(payload, { errorCorrectionLevel: 'M' });
     const count = qr.modules.size;
-    const quiet = 1.5;
+    // ISO/IEC 18004 standard 4-module quiet zone on pure white background
+    const quiet = 4;
     const totalUnits = count + quiet * 2;
     const cell = sizeMm / totalUnits;
 
     doc.setFillColor(255, 255, 255);
     doc.rect(x, y, sizeMm, sizeMm, 'F');
-    doc.setFillColor(15, 23, 42);
+
+    // Pure black modules, row-merged horizontally with zero bleed so white gaps stay bright & razor sharp
+    doc.setFillColor(0, 0, 0);
     for (let r = 0; r < count; r++) {
-      for (let c = 0; c < count; c++) {
-        if (qr.modules.get(r, c)) {
-          doc.rect(x + (c + quiet) * cell, y + (r + quiet) * cell, cell + 0.04, cell + 0.04, 'F');
+      let runStart = -1;
+      for (let c = 0; c <= count; c++) {
+        const isDark = c < count ? Boolean(qr.modules.get(r, c)) : false;
+        if (isDark && runStart === -1) {
+          runStart = c;
+        } else if (!isDark && runStart !== -1) {
+          const rx = x + (runStart + quiet) * cell;
+          const ry = y + (r + quiet) * cell;
+          const rw = (c - runStart) * cell;
+          doc.rect(rx, ry, rw, cell, 'F');
+          runStart = -1;
         }
       }
     }
@@ -1042,48 +1090,49 @@ export function generateFeeReceiptPdfBytes(receiptData: SharedOfficialReceiptDat
   doc.text(receiptData.overallFeeStatus, boxRightInnerX, sumY, { align: 'right' });
 
   tableY = Math.max(tableY + 24, sumY + 8);
-  ensureSpace(72);
-  const verifyY = Math.max(tableY, 198);
+  ensureSpace(78);
+  const verifyY = Math.max(tableY, 192);
   doc.setFillColor(248, 250, 252);
   doc.setDrawColor(203, 213, 225);
   doc.setLineWidth(0.3);
-  doc.roundedRect(leftX, verifyY, contentWidth - 4, 34, 2, 2, 'FD');
+  doc.roundedRect(leftX, verifyY, contentWidth - 4, 40, 2, 2, 'FD');
 
-  const qrPayload = JSON.stringify({
-    receipt: receiptData.receiptNumber,
-    ref: receiptData.transactionReference,
-    code: receiptData.verificationCode,
-    school: receiptData.schoolName,
-    student: receiptData.studentName,
-    regNo: receiptData.regNumber,
-    amount: receiptData.amountPaid,
-    currency: receiptData.currency || 'NGN',
-    status: 'PAID',
-    paidAt: receiptData.paymentDate
-  });
-  drawVectorQrCodeOnPdf(doc, qrPayload, leftX + 3.5, verifyY + 3, 28);
+  const qrVerifyUrl =
+    receiptData.verificationUrl ||
+    buildReceiptVerificationUrl(PRODUCTION_CANONICAL_ORIGIN, receiptData.transactionReference, receiptData.verificationCode);
 
-  const verTextX = leftX + 36;
+  // Crisp bright pure-white frame behind vector QR code for instant scanning
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(0.25);
+  doc.roundedRect(leftX + 3, verifyY + 3, 34, 34, 1.2, 1.2, 'FD');
+  drawVectorQrCodeOnPdf(doc, qrVerifyUrl, leftX + 3.5, verifyY + 3.5, 33);
+
+  const verTextX = leftX + 41;
   doc.setFont('Helvetica', 'bold');
   doc.setFontSize(8.5);
   doc.setTextColor(15, 23, 42);
-  doc.text('PAYMENT VERIFICATION & AUTHENTICITY', verTextX, verifyY + 7.5);
+  doc.text('PAYMENT VERIFICATION & AUTHENTICITY', verTextX, verifyY + 8.5);
 
   doc.setFont('Helvetica', 'normal');
   doc.setFontSize(7.8);
   doc.setTextColor(51, 65, 85);
-  doc.text(`Verification Status: ${sanitizePdfText(receiptData.verificationStatus)}`, verTextX, verifyY + 13.5);
-  doc.text(`Verification Code: ${sanitizePdfText(receiptData.verificationCode)}`, verTextX, verifyY + 18.8);
+  doc.text(`Verification Status: ${sanitizePdfText(receiptData.verificationStatus)}`, verTextX, verifyY + 14.3);
+  doc.text(`Verification Code: ${sanitizePdfText(receiptData.verificationCode)}`, verTextX, verifyY + 19.6);
   if (receiptData.paystackTransactionId) {
-    doc.text(`Gateway Transaction ID: ${sanitizePdfText(String(receiptData.paystackTransactionId))}`, verTextX, verifyY + 24);
+    doc.text(`Gateway Transaction ID: ${sanitizePdfText(String(receiptData.paystackTransactionId))}`, verTextX, verifyY + 24.8);
   }
   doc.text(
     `Receipt Generated: ${new Date(receiptData.generatedAt).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'medium' })}`,
     verTextX,
-    verifyY + 29.2
+    verifyY + 30
   );
+  doc.setFont('Helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(5, 150, 105);
+  doc.text('Scan QR code with any camera to verify this receipt online.', verTextX, verifyY + 35.2);
 
-  const sigY = verifyY + 40;
+  const sigY = verifyY + 46;
   doc.setDrawColor(148, 163, 184);
   doc.setLineWidth(0.35);
   doc.line(leftX + 4, sigY + 12, leftX + 74, sigY + 12);

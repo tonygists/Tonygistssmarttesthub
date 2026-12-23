@@ -8,6 +8,7 @@ import StudentPortal from './components/StudentPortal';
 import StaffPortal from './components/StaffPortal';
 import LiveChatWidget from './components/LiveChatWidget';
 import CertificateVerification from './components/CertificateVerification';
+import ReceiptVerification from './components/ReceiptVerification';
 import ExamEnrollment from './components/ExamEnrollment';
 import QuestionSubmission from './components/QuestionSubmission';
 import CbtRegistration from './components/CbtRegistration';
@@ -27,6 +28,8 @@ export default function App() {
 
   const params = new URLSearchParams(window.location.search);
   const verifyCertId = params.get('verifyCert') || params.get('verify');
+  const verifyReceiptRef = params.get('verifyReceipt');
+  const verifyReceiptCode = params.get('code') || '';
 
   // Handle URL change events (popstate and custom navigation)
   useEffect(() => {
@@ -624,6 +627,18 @@ export default function App() {
         onClose={() => {
           window.location.href = window.location.origin;
         }} 
+      />
+    );
+  }
+
+  if (verifyReceiptRef) {
+    return (
+      <ReceiptVerification
+        reference={verifyReceiptRef}
+        code={verifyReceiptCode}
+        onClose={() => {
+          window.location.href = window.location.origin;
+        }}
       />
     );
   }

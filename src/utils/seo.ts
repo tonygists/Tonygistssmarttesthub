@@ -12,6 +12,7 @@ export type PublicSeoSection =
   | 'cbt-registration'
   | 'question-submission'
   | 'verify-certificate'
+  | 'verify-receipt'
   | 'not-found';
 
 export interface SeoMetadataDescriptor {
@@ -29,7 +30,7 @@ export const BRAND_OWNER_WEBSITE = 'https://www.tonygists.name.ng';
 export const PRODUCT_TAGLINE = 'Smart Testing. Better Learning. Smarter School Management.';
 
 export const PUBLIC_SEO_ROUTES: Record<
-  Exclude<PublicSeoSection, 'not-found' | 'verify-certificate'>,
+  Exclude<PublicSeoSection, 'not-found' | 'verify-certificate' | 'verify-receipt'>,
   {
     path: string;
     title: string;
@@ -203,6 +204,16 @@ export function getPublicSeoForLocation(pathname: string, search: string): SeoMe
       title: 'Official Certificate Verification | Tonygists Smart Test Hub',
       description: 'Verify the authenticity of an issued academic or training certificate on Tonygists Smart Test Hub.',
       canonicalUrl: `${CANONICAL_SITE_ORIGIN}/?verify=${encodeURIComponent(verifyCert)}`,
+      robots: 'noindex, nofollow'
+    };
+  }
+
+  const verifyReceipt = params.get('verifyReceipt');
+  if (verifyReceipt) {
+    return {
+      title: 'Official Receipt Verification | Tonygists Smart Test Hub',
+      description: 'Verify the authenticity of an issued school fees bursary receipt on Tonygists Smart Test Hub.',
+      canonicalUrl: `${CANONICAL_SITE_ORIGIN}/?verifyReceipt=${encodeURIComponent(verifyReceipt)}`,
       robots: 'noindex, nofollow'
     };
   }

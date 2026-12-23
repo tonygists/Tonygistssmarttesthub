@@ -14,6 +14,8 @@ import {
   APP_IDENTIFIER,
   GENERAL_HUB_DISPLAY_NAME,
   GENERIC_SCHOOL_IDS,
+  PRODUCTION_CANONICAL_ORIGIN,
+  RECEIPT_TEMPLATE_VERSION,
   validateAndNormalizeFeeStructure,
   inspectPaystackKeys,
   resolveDynamicAppDomain,
@@ -22,6 +24,9 @@ import {
   generateFeeReceiptPdfBytes,
   isValidPdfBytes,
   buildQrSvgDataUrl,
+  buildReceiptVerificationUrl,
+  drawVectorQrCodeOnPdf,
+  maskEmailForPublicVerification,
   timingSafeEqualHex
 } from '../utils/schoolFeesReceiptHelpers';
 
@@ -74,6 +79,7 @@ export interface OfficialReceiptData {
   receiptNumber: string;
   transactionReference: string;
   verificationCode: string;
+  verificationUrl?: string;
   qrCodeDataUrl?: string;
   isRegisteredSchool: boolean;
   schoolId?: string;
@@ -107,7 +113,7 @@ export interface OfficialReceiptData {
   r2ObjectKey?: string;
 }
 
-const RECEIPT_TEMPLATE_VERSION = 'bursary-v7';
+// RECEIPT_TEMPLATE_VERSION imported from shared schoolFeesReceiptHelpers (bursary-v8)
 
 function isTonygistsSchoolName(name?: string): boolean {
   const clean = String(name || '').toLowerCase().trim();
@@ -703,28 +709,24 @@ export async function buildAuthoritativeReceiptData(
     items = [{ category: paymentDescription, amount: amountPaid }];
   }
 
-  const qrPayload = JSON.stringify({
-    receipt: tx.receiptNumber,
-    ref: tx.reference,
-    code: tx.verificationCode,
-    school: schoolName,
-    student: studentName,
-    regNo: regNumber,
-    amount: amountPaid,
-    currency: tx.currency || 'NGN',
-    status: 'PAID',
-    paidAt: paymentDate
-  });
+  const verificationUrl = buildReceiptVerificationUrl(
+    PRODUCTION_CANONICAL_ORIGIN,
+    tx.reference,
+    tx.verificationCode
+  );
 
-  let qrCodeDataUrl = '';
-  try {
-    qrCodeDataUrl = await QRCode.toDataURL(qrPayload, {
-      width: 200,
-      margin: 1,
-      color: { dark: '#0f172a', light: '#ffffff' }
-    });
-  } catch (qrErr) {
-    console.warn('[RECEIPT QR] Failed generating QR code:', qrErr);
+  let qrCodeDataUrl = buildQrSvgDataUrl(verificationUrl);
+  if (!qrCodeDataUrl) {
+    try {
+      qrCodeDataUrl = await QRCode.toDataURL(verificationUrl, {
+        width: 320,
+        margin: 4,
+        errorCorrectionLevel: 'M',
+        color: { dark: '#000000', light: '#FFFFFF' }
+      });
+    } catch (qrErr) {
+      console.warn('[RECEIPT QR] Failed generating QR code:', qrErr);
+    }
   }
 
   const receipt: OfficialReceiptData = {
@@ -733,6 +735,7 @@ export async function buildAuthoritativeReceiptData(
     receiptNumber: String(tx.receiptNumber),
     transactionReference: String(tx.reference),
     verificationCode: String(tx.verificationCode),
+    verificationUrl,
     qrCodeDataUrl,
     isRegisteredSchool,
     schoolId: schoolId || undefined,
@@ -1234,43 +1237,50 @@ export async function generateFeeReceiptPdfBuffer(receiptData: OfficialReceiptDa
   tableY = Math.max(tableY + 24, sumY + 8);
 
   // Verification & QR Code Section
-  ensureSpace(72);
-  const verifyY = Math.max(tableY, 198);
+  ensureSpace(78);
+  const verifyY = Math.max(tableY, 192);
   doc.setFillColor(248, 250, 252);
   doc.setDrawColor(203, 213, 225);
   doc.setLineWidth(0.3);
-  doc.roundedRect(leftX, verifyY, contentWidth - 4, 34, 2, 2, 'FD');
+  doc.roundedRect(leftX, verifyY, contentWidth - 4, 40, 2, 2, 'FD');
 
-  if (receiptData.qrCodeDataUrl && receiptData.qrCodeDataUrl.startsWith('data:image/')) {
-    try {
-      doc.addImage(receiptData.qrCodeDataUrl, 'PNG', leftX + 3.5, verifyY + 3, 28, 28);
-    } catch (qrErr) {
-      console.warn('[PDF RECEIPT] QR embed warning:', qrErr);
-    }
-  }
+  const qrVerifyUrl =
+    receiptData.verificationUrl ||
+    buildReceiptVerificationUrl(PRODUCTION_CANONICAL_ORIGIN, receiptData.transactionReference, receiptData.verificationCode);
 
-  const verTextX = leftX + 36;
+  // Crisp bright pure-white frame behind vector QR code for instant scanning
+  doc.setFillColor(255, 255, 255);
+  doc.setDrawColor(203, 213, 225);
+  doc.setLineWidth(0.25);
+  doc.roundedRect(leftX + 3, verifyY + 3, 34, 34, 1.2, 1.2, 'FD');
+  drawVectorQrCodeOnPdf(doc, qrVerifyUrl, leftX + 3.5, verifyY + 3.5, 33);
+
+  const verTextX = leftX + 41;
   doc.setFont('Helvetica', 'bold');
   doc.setFontSize(8.5);
   doc.setTextColor(15, 23, 42);
-  doc.text('PAYMENT VERIFICATION & AUTHENTICITY', verTextX, verifyY + 7.5);
+  doc.text('PAYMENT VERIFICATION & AUTHENTICITY', verTextX, verifyY + 8.5);
 
   doc.setFont('Helvetica', 'normal');
   doc.setFontSize(7.8);
   doc.setTextColor(51, 65, 85);
-  doc.text(`Verification Status: ${sanitizePdfText(receiptData.verificationStatus)}`, verTextX, verifyY + 13.5);
-  doc.text(`Verification Code: ${sanitizePdfText(receiptData.verificationCode)}`, verTextX, verifyY + 18.8);
+  doc.text(`Verification Status: ${sanitizePdfText(receiptData.verificationStatus)}`, verTextX, verifyY + 14.3);
+  doc.text(`Verification Code: ${sanitizePdfText(receiptData.verificationCode)}`, verTextX, verifyY + 19.6);
   if (receiptData.paystackTransactionId) {
-    doc.text(`Gateway Transaction ID: ${sanitizePdfText(String(receiptData.paystackTransactionId))}`, verTextX, verifyY + 24);
+    doc.text(`Gateway Transaction ID: ${sanitizePdfText(String(receiptData.paystackTransactionId))}`, verTextX, verifyY + 24.8);
   }
   doc.text(
     `Receipt Generated: ${new Date(receiptData.generatedAt).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'medium' })}`,
     verTextX,
-    verifyY + 29.2
+    verifyY + 30
   );
+  doc.setFont('Helvetica', 'bold');
+  doc.setFontSize(7.2);
+  doc.setTextColor(5, 150, 105);
+  doc.text('Scan QR code with any camera to verify this receipt online.', verTextX, verifyY + 35.2);
 
   // Authorized Bursary Signature Section
-  const sigY = verifyY + 40;
+  const sigY = verifyY + 46;
   doc.setDrawColor(148, 163, 184);
   doc.setLineWidth(0.35);
   doc.line(leftX + 4, sigY + 12, leftX + 74, sigY + 12);
@@ -1844,6 +1854,70 @@ export function registerSchoolFeesRoutes(
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: err.message });
+    }
+  });
+
+  // 3a. GET /api/school-fees/verify-receipt (Public QR Code Verification Endpoint — requires ref + code)
+  app.get('/api/school-fees/verify-receipt', async (req: any, res: any) => {
+    try {
+      const reference = String(req.query.ref || req.query.reference || '').trim();
+      const code = String(req.query.code || req.query.verificationCode || '').trim().toUpperCase();
+      if (!reference || !code) {
+        return res.status(400).json({
+          success: false,
+          verified: false,
+          error: 'Both receipt reference and verification code are required.'
+        });
+      }
+
+      const dbDocs = loadServerDb();
+      const built = await buildAuthoritativeReceiptData(dbDocs, reference, false);
+      if (built.error || !built.receipt) {
+        return res.status(404).json({
+          success: false,
+          verified: false,
+          error: 'No confirmed paid receipt matches this reference.'
+        });
+      }
+
+      const expectedCode = String(built.receipt.verificationCode || '').trim().toUpperCase();
+      if (!expectedCode || code !== expectedCode) {
+        return res.status(403).json({
+          success: false,
+          verified: false,
+          error: 'Verification code does not match this payment receipt.'
+        });
+      }
+
+      return res.json({
+        success: true,
+        verified: true,
+        receipt: {
+          receiptNumber: built.receipt.receiptNumber,
+          transactionReference: built.receipt.transactionReference,
+          verificationCode: built.receipt.verificationCode,
+          schoolName: built.receipt.schoolName,
+          studentName: built.receipt.studentName,
+          regNumber: built.receipt.regNumber,
+          emailMasked: maskEmailForPublicVerification(built.receipt.email),
+          classLevel: built.receipt.classLevel,
+          academicSession: built.receipt.academicSession,
+          term: built.receipt.term,
+          paymentDescription: built.receipt.paymentDescription,
+          amountPaid: built.receipt.amountPaid,
+          currency: built.receipt.currency,
+          overallFeeStatus: built.receipt.overallFeeStatus,
+          paymentStatus: built.receipt.paymentStatus,
+          verificationStatus: built.receipt.verificationStatus,
+          paymentMethod: built.receipt.paymentMethod,
+          paymentDate: built.receipt.paymentDate,
+          paystackTransactionId: built.receipt.paystackTransactionId || null,
+          generatedAt: built.receipt.generatedAt
+        }
+      });
+    } catch (err: any) {
+      console.error('[VERIFY RECEIPT ERROR]', err);
+      return res.status(500).json({ success: false, verified: false, error: 'Unable to verify receipt right now.' });
     }
   });
 

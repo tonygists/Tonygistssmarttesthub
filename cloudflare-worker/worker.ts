@@ -113,10 +113,13 @@ import { CANONICAL_SITE_ORIGIN } from '../src/utils/seo';
 import {
   APP_IDENTIFIER,
   GENERAL_HUB_DISPLAY_NAME,
+  PRODUCTION_CANONICAL_ORIGIN,
   buildQrSvgDataUrl,
+  buildReceiptVerificationUrl,
   computeReceiptFingerprintWeb,
   generateFeeReceiptPdfBytes,
   hmacSha512HexWeb,
+  maskEmailForPublicVerification,
   inspectPaystackKeys,
   isGenericHubName,
   isGenericSchoolId,
@@ -5200,19 +5203,16 @@ export default {
         }
 
         const schoolLogo = await resolveLogoDataUrlWorker(schoolDoc?.logo, schoolDoc?.logoMetadata?.objectKey);
-        const qrPayload = JSON.stringify({
-          receipt: tx.receiptNumber,
-          ref: tx.reference,
-          code: tx.verificationCode,
-          school: schoolName,
-          student: studentName,
-          regNo: regNumber,
-          amount: amountPaid,
-          currency: tx.currency || 'NGN',
-          status: 'PAID',
-          paidAt: paymentDate
-        });
-        const qrCodeDataUrl = buildQrSvgDataUrl(qrPayload);
+        const verificationUrl = buildReceiptVerificationUrl(
+          resolveDynamicAppDomain({
+            envDomain: env.YOUR_APP_DOMAIN,
+            requestOrigin: url.origin,
+            fallbackOrigin: PRODUCTION_CANONICAL_ORIGIN
+          }),
+          tx.reference,
+          tx.verificationCode
+        );
+        const qrCodeDataUrl = buildQrSvgDataUrl(verificationUrl);
 
         const receipt: SharedOfficialReceiptData = {
           receiptTitle: 'OFFICIAL BURSARY RECEIPT',
@@ -5220,6 +5220,7 @@ export default {
           receiptNumber: String(tx.receiptNumber),
           transactionReference: String(tx.reference),
           verificationCode: String(tx.verificationCode),
+          verificationUrl,
           qrCodeDataUrl: qrCodeDataUrl || undefined,
           isRegisteredSchool,
           schoolId: schoolId || undefined,
@@ -5551,6 +5552,61 @@ export default {
           .filter((s: any) => s?.name && (authCtx.isSuperAdmin || !authCtx.schoolId || String(s.id || '') === authCtx.schoolId))
           .map((s: any) => ({ id: String(s.id || ''), name: String(s.name || '') }));
         return jsonResponse(request, { success: true, schools: filtered });
+      }
+
+      // GET /api/school-fees/verify-receipt (Public QR verification — requires ref + code)
+      if (request.method === 'GET' && url.pathname === '/api/school-fees/verify-receipt') {
+        const reference = String(url.searchParams.get('ref') || url.searchParams.get('reference') || '').trim();
+        const code = String(url.searchParams.get('code') || url.searchParams.get('verificationCode') || '').trim().toUpperCase();
+        if (!reference || !code) {
+          return jsonResponse(
+            request,
+            { success: false, verified: false, error: 'Both receipt reference and verification code are required.' },
+            400
+          );
+        }
+        const built = await buildAuthoritativeReceiptWorker(reference, false);
+        if (built.error || !built.receipt) {
+          return jsonResponse(
+            request,
+            { success: false, verified: false, error: 'No confirmed paid receipt matches this reference.' },
+            404
+          );
+        }
+        const expectedCode = String(built.receipt.verificationCode || '').trim().toUpperCase();
+        if (!expectedCode || code !== expectedCode) {
+          return jsonResponse(
+            request,
+            { success: false, verified: false, error: 'Verification code does not match this payment receipt.' },
+            403
+          );
+        }
+        return jsonResponse(request, {
+          success: true,
+          verified: true,
+          receipt: {
+            receiptNumber: built.receipt.receiptNumber,
+            transactionReference: built.receipt.transactionReference,
+            verificationCode: built.receipt.verificationCode,
+            schoolName: built.receipt.schoolName,
+            studentName: built.receipt.studentName,
+            regNumber: built.receipt.regNumber,
+            emailMasked: maskEmailForPublicVerification(built.receipt.email),
+            classLevel: built.receipt.classLevel,
+            academicSession: built.receipt.academicSession,
+            term: built.receipt.term,
+            paymentDescription: built.receipt.paymentDescription,
+            amountPaid: built.receipt.amountPaid,
+            currency: built.receipt.currency,
+            overallFeeStatus: built.receipt.overallFeeStatus,
+            paymentStatus: built.receipt.paymentStatus,
+            verificationStatus: built.receipt.verificationStatus,
+            paymentMethod: built.receipt.paymentMethod,
+            paymentDate: built.receipt.paymentDate,
+            paystackTransactionId: built.receipt.paystackTransactionId || null,
+            generatedAt: built.receipt.generatedAt
+          }
+        });
       }
 
       // GET /api/school-fees/receipt/:reference and /api/school-fees/receipt/:reference/pdf

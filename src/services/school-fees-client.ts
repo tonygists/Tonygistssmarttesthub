@@ -6,6 +6,7 @@ export interface OfficialReceiptData {
   receiptNumber: string;
   transactionReference: string;
   verificationCode: string;
+  verificationUrl?: string;
   qrCodeDataUrl?: string;
   isRegisteredSchool: boolean;
   schoolId?: string;
