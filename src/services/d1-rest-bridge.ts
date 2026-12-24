@@ -223,6 +223,56 @@ export async function hydrateMemoryFromD1(dbDocs: Map<string, any>): Promise<{
     }
 
     try {
+      const popupRows = await executeD1RestQuery(`SELECT * FROM promotional_popups`);
+      tableCounts['promotional_popups'] = popupRows.length;
+      for (const row of popupRows) {
+        if (!row.id) continue;
+        const p = {
+          id: String(row.id),
+          title: String(row.title || ''),
+          businessName: String(row.business_name || ''),
+          headline: String(row.headline || ''),
+          description: String(row.description || ''),
+          bannerImage: String(row.banner_image || ''),
+          logo: String(row.logo || ''),
+          buttonText: String(row.button_text || 'Learn More'),
+          buttonActionType:
+            row.button_action_type === 'EMAIL' || row.button_action_type === 'PHONE'
+              ? row.button_action_type
+              : 'WEBSITE',
+          buttonDestination: String(row.button_destination || ''),
+          popupStatus: String(row.popup_status || 'draft'),
+          isEnabled: Number(row.is_enabled) !== 0,
+          displayDelay: Number(row.display_delay || 0),
+          displayFrequency: String(row.display_frequency || 'once_per_session'),
+          startDate: String(row.start_date || ''),
+          endDate: String(row.end_date || ''),
+          backgroundColor: String(row.background_color || '#FFFFFF'),
+          buttonColor: String(row.button_color || '#DC2626'),
+          buttonTextColor: String(row.button_text_color || '#FFFFFF'),
+          textColor: String(row.text_color || '#0F172A'),
+          fontFamily: String(row.font_family || 'Plus Jakarta Sans'),
+          maxWidth: Number(row.max_width || 560),
+          minHeight: Number(row.min_height || 0),
+          borderRadius: Number(row.border_radius ?? 18),
+          openInNewTab: Number(row.open_in_new_tab) !== 0,
+          priority: Number(row.priority || 0),
+          createdAt: String(row.created_at || ''),
+          updatedAt: String(row.updated_at || ''),
+          createdBy: String(row.created_by || ''),
+          updatedBy: String(row.updated_by || '')
+        };
+        const pathKey = `popups/${p.id}`;
+        if (!dbDocs.has(pathKey)) {
+          dbDocs.set(pathKey, p);
+          importedCount++;
+        }
+      }
+    } catch {
+      // Ignore if promotional_popups table has not been created yet
+    }
+
+    try {
       const sessRows = await executeD1RestQuery(`SELECT * FROM student_attendance_sessions`);
       tableCounts['student_attendance_sessions'] = sessRows.length;
       for (const row of sessRows) {
@@ -359,3 +409,103 @@ export async function hydrateMemoryFromD1(dbDocs: Map<string, any>): Promise<{
     };
   }
 }
+
+let d1PopupTableEnsured = false;
+
+export async function ensurePopupTableD1Rest(): Promise<void> {
+  if (!isD1RestConfigured() || d1PopupTableEnsured) return;
+  try {
+    await executeD1RestQuery(`
+      CREATE TABLE IF NOT EXISTS promotional_popups (
+        id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        business_name TEXT NOT NULL DEFAULT '',
+        headline TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        banner_image TEXT NOT NULL DEFAULT '',
+        logo TEXT NOT NULL DEFAULT '',
+        button_text TEXT NOT NULL DEFAULT 'Learn More',
+        button_action_type TEXT NOT NULL DEFAULT 'WEBSITE',
+        button_destination TEXT NOT NULL DEFAULT '',
+        popup_status TEXT NOT NULL DEFAULT 'draft',
+        is_enabled INTEGER NOT NULL DEFAULT 1,
+        display_delay INTEGER NOT NULL DEFAULT 1500,
+        display_frequency TEXT NOT NULL DEFAULT 'once_per_session',
+        start_date TEXT DEFAULT '',
+        end_date TEXT DEFAULT '',
+        background_color TEXT NOT NULL DEFAULT '#FFFFFF',
+        button_color TEXT NOT NULL DEFAULT '#DC2626',
+        button_text_color TEXT NOT NULL DEFAULT '#FFFFFF',
+        text_color TEXT NOT NULL DEFAULT '#0F172A',
+        font_family TEXT NOT NULL DEFAULT 'Plus Jakarta Sans',
+        max_width INTEGER NOT NULL DEFAULT 560,
+        min_height INTEGER NOT NULL DEFAULT 0,
+        border_radius INTEGER NOT NULL DEFAULT 18,
+        open_in_new_tab INTEGER NOT NULL DEFAULT 1,
+        priority INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        created_by TEXT DEFAULT '',
+        updated_by TEXT DEFAULT ''
+      )
+    `);
+    d1PopupTableEnsured = true;
+  } catch (err) {
+    console.warn('[D1 REST POPUP TABLE WARNING]', err);
+  }
+}
+
+export async function upsertPopupInD1Rest(popup: any): Promise<void> {
+  if (!isD1RestConfigured()) return;
+  await ensurePopupTableD1Rest();
+  const now = new Date().toISOString();
+  await executeD1RestQuery(
+    `INSERT OR REPLACE INTO promotional_popups (
+      id, title, business_name, headline, description, banner_image, logo,
+      button_text, button_action_type, button_destination, popup_status, is_enabled,
+      display_delay, display_frequency, start_date, end_date,
+      background_color, button_color, button_text_color, text_color,
+      font_family, max_width, min_height, border_radius, open_in_new_tab,
+      priority, created_at, updated_at, created_by, updated_by
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    [
+      String(popup.id),
+      String(popup.title || ''),
+      String(popup.businessName || ''),
+      String(popup.headline || ''),
+      String(popup.description || ''),
+      String(popup.bannerImage || ''),
+      String(popup.logo || ''),
+      String(popup.buttonText || 'Learn More'),
+      String(popup.buttonActionType || 'WEBSITE'),
+      String(popup.buttonDestination || ''),
+      String(popup.popupStatus || 'draft'),
+      popup.isEnabled ? 1 : 0,
+      Number(popup.displayDelay || 0),
+      String(popup.displayFrequency || 'once_per_session'),
+      String(popup.startDate || ''),
+      String(popup.endDate || ''),
+      String(popup.backgroundColor || '#FFFFFF'),
+      String(popup.buttonColor || '#DC2626'),
+      String(popup.buttonTextColor || '#FFFFFF'),
+      String(popup.textColor || '#0F172A'),
+      String(popup.fontFamily || 'Plus Jakarta Sans'),
+      Number(popup.maxWidth || 560),
+      Number(popup.minHeight || 0),
+      Number(popup.borderRadius ?? 18),
+      popup.openInNewTab === false ? 0 : 1,
+      Number(popup.priority || 0),
+      String(popup.createdAt || now),
+      String(popup.updatedAt || now),
+      String(popup.createdBy || ''),
+      String(popup.updatedBy || '')
+    ]
+  );
+}
+
+export async function deletePopupInD1Rest(id: string): Promise<void> {
+  if (!isD1RestConfigured() || !id) return;
+  await ensurePopupTableD1Rest();
+  await executeD1RestQuery(`DELETE FROM promotional_popups WHERE id = ?`, [String(id)]);
+}
+

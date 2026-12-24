@@ -46,7 +46,9 @@ import {
 import { sendLoginAlertEmail } from './src/services/login-alert-service';
 import {
   hydrateMemoryFromD1,
-  isD1RestConfigured
+  isD1RestConfigured,
+  upsertPopupInD1Rest,
+  deletePopupInD1Rest
 } from './src/services/d1-rest-bridge';
 import { buildCountdownWidgetScript } from './src/utils/countdownWidgetScript';
 import {
@@ -59,6 +61,13 @@ import {
   resolveAdminCountdownPermissions,
   normalizeHostname
 } from './src/utils/countdownServerHelpers';
+import {
+  validateAndBuildPopup,
+  sanitizePublicPopup,
+  selectActivePublicPopup,
+  resolveEffectivePopupStatus,
+  sanitizePopupImageUrl
+} from './src/utils/popupServerHelpers';
 import {
   normalizeClassroomRecord,
   matchesClassroomIdentifier,
@@ -76,6 +85,7 @@ import type {
   AttendancePermission,
   CountdownEvent,
   CountdownPermission,
+  PromotionalPopup,
   SchoolAcademicCalendar,
   StudentAttendanceAuditEntry,
   StudentAttendanceRecord,
@@ -571,7 +581,11 @@ app.use((req, res, next) => {
     req.path === '/countdown-widget.js' ||
     req.path === '/api/public/countdown' ||
     req.path.startsWith('/api/public/countdown/') ||
-    req.path === '/api/public/countdowns';
+    req.path === '/api/public/countdowns' ||
+    req.path === '/api/public/popup' ||
+    req.path === '/api/public/popups' ||
+    req.path === '/api/public/popup-stream' ||
+    req.path.startsWith('/api/popups/asset/');
 
   if (isPublicCountdownRoute) {
     res.header('Access-Control-Allow-Origin', '*');
@@ -7867,6 +7881,302 @@ app.delete('/api/countdowns/:id', async (req, res) => {
   }
   dbDocs.delete(`countdowns/${targetId}`);
   saveDbToDisk();
+  return res.json({ success: true, deletedId: targetId });
+});
+
+// -----------------------------------------------------------------------------
+// DYNAMIC WEBSITE PROMOTIONAL POPUP MANAGEMENT (/api/public/popup* & /api/popups*)
+// -----------------------------------------------------------------------------
+const popupSseClients = new Set<express.Response>();
+
+function broadcastPopupUpdateEvent(action: string, popupId?: string) {
+  const payload = JSON.stringify({
+    type: 'popup:updated',
+    action,
+    popupId: popupId || null,
+    timestamp: new Date().toISOString()
+  });
+  for (const client of popupSseClients) {
+    try {
+      client.write(`event: popup_update\ndata: ${payload}\n\n`);
+    } catch {
+      popupSseClients.delete(client);
+    }
+  }
+}
+
+function listPopupsLocal(): PromotionalPopup[] {
+  const list: PromotionalPopup[] = [];
+  for (const [key, val] of dbDocs.entries()) {
+    if (key.startsWith('popups/') && val && typeof val === 'object') {
+      const p = val as PromotionalPopup;
+      list.push({
+        ...p,
+        popupStatus: resolveEffectivePopupStatus(p)
+      });
+    }
+  }
+  return list.sort((a, b) => {
+    const prioDiff = Number(b.priority || 0) - Number(a.priority || 0);
+    if (prioDiff !== 0) return prioDiff;
+    return String(b.updatedAt || '').localeCompare(String(a.updatedAt || ''));
+  });
+}
+
+app.get('/api/public/popup-stream', (req, res) => {
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  const active = selectActivePublicPopup(listPopupsLocal(), Date.now());
+  res.write(
+    `event: connected\ndata: ${JSON.stringify({
+      type: 'connected',
+      version: active?.updatedAt || null,
+      timestamp: new Date().toISOString()
+    })}\n\n`
+  );
+
+  popupSseClients.add(res);
+  const keepAlive = setInterval(() => {
+    try {
+      res.write(`: ping ${Date.now()}\n\n`);
+    } catch {
+      clearInterval(keepAlive);
+      popupSseClients.delete(res);
+    }
+  }, 25000);
+
+  req.on('close', () => {
+    clearInterval(keepAlive);
+    popupSseClients.delete(res);
+  });
+});
+
+app.get('/api/public/popup', (_req, res) => {
+  const nowMs = Date.now();
+  const active = selectActivePublicPopup(listPopupsLocal(), nowMs);
+  res.setHeader('Cache-Control', 'no-store, max-age=0');
+  if (!active) {
+    return res.json({
+      success: true,
+      popup: null,
+      version: null,
+      serverTime: new Date(nowMs).toISOString()
+    });
+  }
+  return res.json({
+    success: true,
+    popup: sanitizePublicPopup(active),
+    version: active.updatedAt,
+    serverTime: new Date(nowMs).toISOString()
+  });
+});
+
+app.get('/api/public/popups', (_req, res) => {
+  const nowMs = Date.now();
+  const all = listPopupsLocal();
+  const active = selectActivePublicPopup(all, nowMs);
+  res.setHeader('Cache-Control', 'no-store, max-age=0');
+  return res.json({
+    success: true,
+    popup: active ? sanitizePublicPopup(active) : null,
+    popups: active ? [sanitizePublicPopup(active)] : [],
+    serverTime: new Date(nowMs).toISOString()
+  });
+});
+
+app.get('/api/popups/asset/:id', (req, res) => {
+  const assetId = decodeURIComponent(String(req.params.id || '')).replace(/[^a-zA-Z0-9._-]/g, '');
+  if (!assetId) return res.status(404).send('Not found');
+  const asset = dbDocs.get(`popup_assets/${assetId}`) as { mimeType?: string; dataBase64?: string } | undefined;
+  if (!asset || !asset.dataBase64 || !asset.mimeType) {
+    return res.status(404).send('Asset not found');
+  }
+  const buf = Buffer.from(asset.dataBase64, 'base64');
+  res.setHeader('Content-Type', asset.mimeType);
+  res.setHeader('Cache-Control', 'public, max-age=31536000, immutable');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  return res.status(200).send(buf);
+});
+
+app.post('/api/popups/upload-image', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  if (!authCtx.isAdmin) return res.status(403).json({ success: false, error: 'Administrator access required.' });
+
+  const fileData = String(req.body?.fileData || '').trim();
+  const fileName = String(req.body?.fileName || 'popup-image.jpg').trim();
+  const check = sanitizePopupImageUrl(fileData);
+  if (!check.ok || !check.value.startsWith('data:image/')) {
+    return res.status(400).json({
+      success: false,
+      error: check.error || 'Only valid PNG, JPG, WebP, or GIF images up to 1.8 MB are permitted.'
+    });
+  }
+
+  const match = check.value.match(/^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,(.+)$/i);
+  if (!match) {
+    return res.status(400).json({ success: false, error: 'Invalid base64 image payload.' });
+  }
+  const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+  const dataBase64 = match[2];
+  const ext = mimeType.split('/')[1] === 'jpeg' ? 'jpg' : mimeType.split('/')[1];
+  const assetId = `popimg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}.${ext}`;
+
+  if (isR2Configured()) {
+    try {
+      const buffer = Buffer.from(dataBase64, 'base64');
+      const objectKey = `popups/${assetId}`;
+      await uploadToR2({
+        buffer,
+        key: objectKey,
+        contentType: mimeType,
+        fileName: fileName || assetId,
+        uploadedBy: authCtx.email || authCtx.uid
+      });
+      return res.json({
+        success: true,
+        storageProvider: 'cloudflare-r2',
+        url: `/api/r2/file/${objectKey}`,
+        objectKey
+      });
+    } catch (r2Err) {
+      console.warn('[POPUP R2 UPLOAD FALLBACK]', r2Err);
+    }
+  }
+
+  dbDocs.set(`popup_assets/${assetId}`, {
+    id: assetId,
+    mimeType,
+    dataBase64,
+    uploadedBy: authCtx.email,
+    createdAt: new Date().toISOString()
+  });
+  saveDbToDisk();
+  return res.json({
+    success: true,
+    storageProvider: 'database',
+    url: `/api/popups/asset/${assetId}`
+  });
+});
+
+app.get('/api/popups', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  if (!authCtx.isAdmin) return res.status(403).json({ success: false, error: 'Administrator access required.' });
+  return res.json({
+    success: true,
+    popups: listPopupsLocal(),
+    serverTime: new Date().toISOString()
+  });
+});
+
+app.post('/api/popups', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  if (!authCtx.isAdmin) return res.status(403).json({ success: false, error: 'Administrator access required.' });
+
+  const validated = validateAndBuildPopup(req.body || {}, null, authCtx.email);
+  if (!validated.ok || !validated.popup) {
+    return res.status(400).json({ success: false, error: validated.error || 'Invalid popup data.' });
+  }
+
+  dbDocs.set(`popups/${validated.popup.id}`, validated.popup);
+  saveDbToDisk();
+  await upsertPopupInD1Rest(validated.popup).catch((err) => console.warn('[D1 POPUP UPSERT]', err));
+  broadcastPopupUpdateEvent('created', validated.popup.id);
+  return res.status(201).json({
+    success: true,
+    popup: { ...validated.popup, popupStatus: resolveEffectivePopupStatus(validated.popup) }
+  });
+});
+
+app.patch('/api/popups/:id/status', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  if (!authCtx.isAdmin) return res.status(403).json({ success: false, error: 'Administrator access required.' });
+
+  const targetId = decodeURIComponent(String(req.params.id || '')).trim();
+  const existing = dbDocs.get(`popups/${targetId}`) as PromotionalPopup | undefined;
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Promotional popup not found.' });
+  }
+
+  const nextStatus = req.body?.popupStatus !== undefined ? req.body.popupStatus : existing.popupStatus;
+  const nextEnabled =
+    req.body?.isEnabled !== undefined
+      ? Boolean(req.body.isEnabled)
+      : nextStatus === 'disabled'
+        ? false
+        : nextStatus === 'published'
+          ? true
+          : existing.isEnabled;
+
+  const validated = validateAndBuildPopup(
+    {
+      popupStatus: nextStatus,
+      isEnabled: nextEnabled
+    },
+    existing,
+    authCtx.email
+  );
+  if (!validated.ok || !validated.popup) {
+    return res.status(400).json({ success: false, error: validated.error || 'Invalid status update.' });
+  }
+
+  dbDocs.set(`popups/${validated.popup.id}`, validated.popup);
+  saveDbToDisk();
+  await upsertPopupInD1Rest(validated.popup).catch((err) => console.warn('[D1 POPUP STATUS]', err));
+  broadcastPopupUpdateEvent('status_changed', validated.popup.id);
+  return res.json({
+    success: true,
+    popup: { ...validated.popup, popupStatus: resolveEffectivePopupStatus(validated.popup) }
+  });
+});
+
+app.put('/api/popups/:id', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  if (!authCtx.isAdmin) return res.status(403).json({ success: false, error: 'Administrator access required.' });
+
+  const targetId = decodeURIComponent(String(req.params.id || '')).trim();
+  const existing = dbDocs.get(`popups/${targetId}`) as PromotionalPopup | undefined;
+  if (!existing) {
+    return res.status(404).json({ success: false, error: 'Promotional popup not found.' });
+  }
+
+  const validated = validateAndBuildPopup({ ...(req.body || {}), id: existing.id }, existing, authCtx.email);
+  if (!validated.ok || !validated.popup) {
+    return res.status(400).json({ success: false, error: validated.error || 'Invalid popup data.' });
+  }
+
+  dbDocs.set(`popups/${validated.popup.id}`, validated.popup);
+  saveDbToDisk();
+  await upsertPopupInD1Rest(validated.popup).catch((err) => console.warn('[D1 POPUP UPDATE]', err));
+  broadcastPopupUpdateEvent('updated', validated.popup.id);
+  return res.json({
+    success: true,
+    popup: { ...validated.popup, popupStatus: resolveEffectivePopupStatus(validated.popup) }
+  });
+});
+
+app.delete('/api/popups/:id', async (req, res) => {
+  const authCtx = await verifyRequestAuth(req, dbDocs);
+  if (!authCtx) return res.status(401).json({ success: false, error: 'Authentication required.' });
+  if (!authCtx.isAdmin) return res.status(403).json({ success: false, error: 'Administrator access required.' });
+
+  const targetId = decodeURIComponent(String(req.params.id || '')).trim();
+  if (!dbDocs.has(`popups/${targetId}`)) {
+    return res.status(404).json({ success: false, error: 'Promotional popup not found.' });
+  }
+
+  dbDocs.delete(`popups/${targetId}`);
+  saveDbToDisk();
+  await deletePopupInD1Rest(targetId).catch((err) => console.warn('[D1 POPUP DELETE]', err));
+  broadcastPopupUpdateEvent('deleted', targetId);
   return res.json({ success: true, deletedId: targetId });
 });
 

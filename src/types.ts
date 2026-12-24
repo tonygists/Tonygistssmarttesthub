@@ -1923,3 +1923,48 @@ export interface PaperRegisterMatrix {
   rows: PaperRegisterRow[];
   summary: ClassAttendanceSummary;
 }
+
+// ==========================================
+// 📢 DYNAMIC PROMOTIONAL POPUP MANAGEMENT TYPES
+// ==========================================
+
+export type PopupStatus = 'published' | 'draft' | 'disabled' | 'expired';
+
+export type PopupActionType = 'WEBSITE' | 'EMAIL' | 'PHONE';
+
+export type PopupDisplayFrequency = 'once_per_session' | 'once_per_visitor' | 'every_visit';
+
+export type PopupFontFamily = 'Plus Jakarta Sans' | 'DM Sans' | 'Playfair Display' | 'System Sans';
+
+export interface PromotionalPopup {
+  id: string;
+  title: string;
+  businessName: string;
+  headline: string;
+  description: string;
+  bannerImage: string;
+  logo: string;
+  buttonText: string;
+  buttonActionType: PopupActionType;
+  buttonDestination: string;
+  popupStatus: PopupStatus;
+  isEnabled: boolean;
+  displayDelay: number; // milliseconds (0 = immediate)
+  displayFrequency: PopupDisplayFrequency;
+  startDate: string; // ISO 8601 or ''
+  endDate: string; // ISO 8601 or ''
+  backgroundColor: string;
+  buttonColor: string;
+  buttonTextColor: string;
+  textColor: string;
+  fontFamily: PopupFontFamily;
+  maxWidth: number;
+  minHeight: number;
+  borderRadius: number;
+  openInNewTab: boolean;
+  priority: number;
+  createdAt: string;
+  updatedAt: string;
+  createdBy?: string;
+  updatedBy?: string;
+}

@@ -52,7 +52,11 @@ import {
   listSchoolAcademicCalendarsD1,
   upsertSchoolAcademicCalendarD1,
   getAttendancePermissionsMapD1,
-  saveAttendancePermissionsMapD1
+  saveAttendancePermissionsMapD1,
+  listPopupsD1,
+  getPopupByIdD1,
+  upsertPopupD1,
+  deletePopupD1
 } from './d1-store';
 import { sendEmailViaWorkerSmtp, verifySmtpCredentials, SmtpConfig, SmtpVerifyResult, SmtpDiagnosticCode } from './smtp';
 import { buildCountdownWidgetScript } from '../src/utils/countdownWidgetScript';
@@ -66,6 +70,13 @@ import {
   resolveAdminCountdownPermissions,
   normalizeHostname
 } from '../src/utils/countdownServerHelpers';
+import {
+  validateAndBuildPopup,
+  sanitizePublicPopup,
+  selectActivePublicPopup,
+  resolveEffectivePopupStatus,
+  sanitizePopupImageUrl
+} from '../src/utils/popupServerHelpers';
 import {
   ALL_ATTENDANCE_PERMISSIONS,
   buildClassAttendanceSummary,
@@ -1294,7 +1305,10 @@ export default {
       url.pathname === '/countdown-widget.js' ||
       url.pathname === '/api/public/countdown' ||
       url.pathname.startsWith('/api/public/countdown/') ||
-      url.pathname === '/api/public/countdowns';
+      url.pathname === '/api/public/countdowns' ||
+      url.pathname === '/api/public/popup' ||
+      url.pathname === '/api/public/popups' ||
+      url.pathname.startsWith('/api/popups/asset/');
 
     if (request.method === 'OPTIONS') {
       if (isPublicCountdownRoute) {
@@ -7976,6 +7990,205 @@ export default {
           return jsonResponse(request, { success: false, error: 'Countdown event not found.' }, 404);
         }
         await deleteCountdownD1(env.DB, targetId);
+        return jsonResponse(request, { success: true, deletedId: targetId });
+      }
+
+      // -------------------------------------------------------------
+      // ROUTE: DYNAMIC WEBSITE PROMOTIONAL POPUPS (/api/public/popup* & /api/popups*)
+      // -------------------------------------------------------------
+      if (request.method === 'GET' && url.pathname === '/api/public/popup') {
+        const nowMs = Date.now();
+        const allPopups = await listPopupsD1(env.DB);
+        const active = selectActivePublicPopup(allPopups, nowMs);
+        return new Response(
+          JSON.stringify({
+            success: true,
+            popup: active ? sanitizePublicPopup(active) : null,
+            version: active?.updatedAt || null,
+            serverTime: new Date(nowMs).toISOString()
+          }),
+          {
+            status: 200,
+            headers: {
+              ...publicCountdownCorsHeaders,
+              'Content-Type': 'application/json',
+              'Cache-Control': 'no-store, max-age=0'
+            }
+          }
+        );
+      }
+
+      if (request.method === 'GET' && url.pathname === '/api/public/popups') {
+        const nowMs = Date.now();
+        const allPopups = await listPopupsD1(env.DB);
+        const active = selectActivePublicPopup(allPopups, nowMs);
+        return new Response(
+          JSON.stringify({
+            success: true,
+            popup: active ? sanitizePublicPopup(active) : null,
+            popups: active ? [sanitizePublicPopup(active)] : [],
+            serverTime: new Date(nowMs).toISOString()
+          }),
+          {
+            status: 200,
+            headers: {
+              ...publicCountdownCorsHeaders,
+              'Content-Type': 'application/json',
+              'Cache-Control': 'no-store, max-age=0'
+            }
+          }
+        );
+      }
+
+      if (request.method === 'GET' && url.pathname.startsWith('/api/popups/asset/')) {
+        const assetId = decodeURIComponent(url.pathname.slice('/api/popups/asset/'.length)).replace(/[^a-zA-Z0-9._-]/g, '');
+        if (!assetId) return new Response('Not found', { status: 404 });
+        const doc = await getDocD1(env.DB, `popup_assets/${assetId}`);
+        if (!doc || !doc.dataBase64 || !doc.mimeType) {
+          return new Response('Asset not found', { status: 404 });
+        }
+        const binaryStr = atob(String(doc.dataBase64));
+        const bytes = new Uint8Array(binaryStr.length);
+        for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+        return new Response(bytes, {
+          status: 200,
+          headers: {
+            ...publicCountdownCorsHeaders,
+            'Content-Type': String(doc.mimeType),
+            'Cache-Control': 'public, max-age=31536000, immutable',
+            'X-Content-Type-Options': 'nosniff'
+          }
+        });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/popups/upload-image') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        if (!authCtx.isAdmin) return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
+
+        const body: any = await request.json().catch(() => ({}));
+        const check = sanitizePopupImageUrl(body?.fileData);
+        if (!check.ok || !check.value.startsWith('data:image/')) {
+          return jsonResponse(
+            request,
+            { success: false, error: check.error || 'Only valid PNG, JPG, WebP, or GIF images up to 1.8 MB are permitted.' },
+            400
+          );
+        }
+        const match = check.value.match(/^data:(image\/(?:png|jpeg|jpg|webp|gif));base64,(.+)$/i);
+        if (!match) return jsonResponse(request, { success: false, error: 'Invalid base64 image payload.' }, 400);
+
+        const mimeType = match[1].toLowerCase() === 'image/jpg' ? 'image/jpeg' : match[1].toLowerCase();
+        const dataBase64 = match[2];
+        const ext = mimeType.split('/')[1] === 'jpeg' ? 'jpg' : mimeType.split('/')[1];
+        const assetId = `popimg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}.${ext}`;
+
+        await upsertDocD1(env.DB, `popup_assets/${assetId}`, {
+          id: assetId,
+          mimeType,
+          dataBase64,
+          uploadedBy: authCtx.email,
+          createdAt: new Date().toISOString()
+        });
+        return jsonResponse(request, {
+          success: true,
+          storageProvider: 'database',
+          url: `/api/popups/asset/${assetId}`
+        });
+      }
+
+      if (request.method === 'GET' && url.pathname === '/api/popups') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        if (!authCtx.isAdmin) return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
+        const popups = (await listPopupsD1(env.DB)).map((p) => ({
+          ...p,
+          popupStatus: resolveEffectivePopupStatus(p)
+        }));
+        return jsonResponse(request, { success: true, popups, serverTime: new Date().toISOString() });
+      }
+
+      if (request.method === 'POST' && url.pathname === '/api/popups') {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        if (!authCtx.isAdmin) return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
+        const body: any = await request.json().catch(() => ({}));
+        const validated = validateAndBuildPopup(body, null, authCtx.email);
+        if (!validated.ok || !validated.popup) {
+          return jsonResponse(request, { success: false, error: validated.error || 'Invalid popup data.' }, 400);
+        }
+        const saved = await upsertPopupD1(env.DB, validated.popup);
+        return jsonResponse(
+          request,
+          { success: true, popup: { ...saved, popupStatus: resolveEffectivePopupStatus(saved) } },
+          201
+        );
+      }
+
+      if (
+        request.method === 'PATCH' &&
+        url.pathname.startsWith('/api/popups/') &&
+        url.pathname.endsWith('/status')
+      ) {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        if (!authCtx.isAdmin) return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
+        const rawId = url.pathname.slice('/api/popups/'.length, -'/status'.length);
+        const targetId = decodeURIComponent(rawId).trim();
+        const existing = await getPopupByIdD1(env.DB, targetId);
+        if (!existing) return jsonResponse(request, { success: false, error: 'Promotional popup not found.' }, 404);
+        const body: any = await request.json().catch(() => ({}));
+        const nextStatus = body.popupStatus !== undefined ? body.popupStatus : existing.popupStatus;
+        const nextEnabled =
+          body.isEnabled !== undefined
+            ? Boolean(body.isEnabled)
+            : nextStatus === 'disabled'
+              ? false
+              : nextStatus === 'published'
+                ? true
+                : existing.isEnabled;
+        const validated = validateAndBuildPopup(
+          { popupStatus: nextStatus, isEnabled: nextEnabled },
+          existing,
+          authCtx.email
+        );
+        if (!validated.ok || !validated.popup) {
+          return jsonResponse(request, { success: false, error: validated.error || 'Invalid status update.' }, 400);
+        }
+        const saved = await upsertPopupD1(env.DB, validated.popup);
+        return jsonResponse(request, {
+          success: true,
+          popup: { ...saved, popupStatus: resolveEffectivePopupStatus(saved) }
+        });
+      }
+
+      if (request.method === 'PUT' && url.pathname.startsWith('/api/popups/')) {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        if (!authCtx.isAdmin) return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
+        const targetId = decodeURIComponent(url.pathname.slice('/api/popups/'.length)).trim();
+        const existing = await getPopupByIdD1(env.DB, targetId);
+        if (!existing) return jsonResponse(request, { success: false, error: 'Promotional popup not found.' }, 404);
+        const body: any = await request.json().catch(() => ({}));
+        const validated = validateAndBuildPopup({ ...body, id: existing.id }, existing, authCtx.email);
+        if (!validated.ok || !validated.popup) {
+          return jsonResponse(request, { success: false, error: validated.error || 'Invalid popup data.' }, 400);
+        }
+        const saved = await upsertPopupD1(env.DB, validated.popup);
+        return jsonResponse(request, {
+          success: true,
+          popup: { ...saved, popupStatus: resolveEffectivePopupStatus(saved) }
+        });
+      }
+
+      if (request.method === 'DELETE' && url.pathname.startsWith('/api/popups/')) {
+        const authCtx = await resolveWorkerAuthContext(request, env);
+        if (!authCtx) return jsonResponse(request, { success: false, error: 'Authentication required.' }, 401);
+        if (!authCtx.isAdmin) return jsonResponse(request, { success: false, error: 'Administrator access required.' }, 403);
+        const targetId = decodeURIComponent(url.pathname.slice('/api/popups/'.length)).trim();
+        const existing = await getPopupByIdD1(env.DB, targetId);
+        if (!existing) return jsonResponse(request, { success: false, error: 'Promotional popup not found.' }, 404);
+        await deletePopupD1(env.DB, targetId);
         return jsonResponse(request, { success: true, deletedId: targetId });
       }
 

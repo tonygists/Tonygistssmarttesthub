@@ -32,6 +32,7 @@ import {
 } from '../utils/seo';
 // @ts-ignore
 import logoUrl from '../assets/images/tonygists_logo_1781254317413.jpg';
+import { PublicPromotionalPopup } from './PublicPromotionalPopup';
 
 export const HOMEPAGE_FAQS = [
   {
@@ -862,6 +863,7 @@ export const PublicTopicLandingPage: React.FC<PublicTopicLandingPageProps> = ({ 
         )}
       </main>
 
+      <PublicPromotionalPopup />
       <PublicFooter />
     </div>
   );

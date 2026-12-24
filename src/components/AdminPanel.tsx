@@ -33,6 +33,7 @@ import StudentPromotionManagement from './StudentPromotionManagement';
 import { AdminClassroomMonitor } from './classroom/AdminClassroomMonitor';
 import { R2StorageMigrationPanel } from './admin/R2StorageMigrationPanel';
 import { CountdownManager } from './admin/CountdownManager';
+import { PopupManager } from './admin/PopupManager';
 import AdminSchoolFeesPanel from './AdminSchoolFeesPanel';
 import { StudentAttendanceRegisterModule } from './attendance/StudentAttendanceRegisterModule';
 import { DashboardGreetingCard } from './common/DashboardGreetingCard';
@@ -135,6 +136,7 @@ import {
   Video,
   Settings,
   CreditCard,
+  Megaphone,
   X
 } from 'lucide-react';
 import { 
@@ -179,7 +181,7 @@ interface AdminPanelProps {
 }
 
 export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
-  const [activeTab, setActiveTab] = useState<'overview' | 'exams' | 'questionsPool' | 'students' | 'attendance' | 'analytics' | 'reports' | 'superAdmin' | 'backupRestore' | 'notifications' | 'formsManagement' | 'accessPins' | 'candidatesAdmin' | 'orgStaff' | 'classroomMonitor' | 'r2Storage' | 'schoolFees' | 'countdowns'>('overview');
+  const [activeTab, setActiveTab] = useState<'overview' | 'exams' | 'questionsPool' | 'students' | 'attendance' | 'analytics' | 'reports' | 'superAdmin' | 'backupRestore' | 'notifications' | 'formsManagement' | 'accessPins' | 'candidatesAdmin' | 'orgStaff' | 'classroomMonitor' | 'r2Storage' | 'schoolFees' | 'countdowns' | 'popups'>('overview');
   const [isMobileSidebarOpen, setIsMobileSidebarOpen] = useState(false);
   const [studentSubTab, setStudentSubTab] = useState<'profiles' | 'accounts' | 'promotions' | 'classes'>('profiles');
   const [attendanceDeskMode, setAttendanceDeskMode] = useState<'register' | 'online'>('register');
@@ -193,7 +195,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
     navigateTo('/admin/staff-attendance');
   };
 
-  const selectTab = (tab: 'overview' | 'exams' | 'questionsPool' | 'students' | 'attendance' | 'analytics' | 'reports' | 'superAdmin' | 'backupRestore' | 'notifications' | 'formsManagement' | 'accessPins' | 'candidatesAdmin' | 'orgStaff' | 'classroomMonitor' | 'r2Storage' | 'schoolFees' | 'countdowns') => {
+  const selectTab = (tab: 'overview' | 'exams' | 'questionsPool' | 'students' | 'attendance' | 'analytics' | 'reports' | 'superAdmin' | 'backupRestore' | 'notifications' | 'formsManagement' | 'accessPins' | 'candidatesAdmin' | 'orgStaff' | 'classroomMonitor' | 'r2Storage' | 'schoolFees' | 'countdowns' | 'popups') => {
     setActiveTab(tab);
     setIsMobileSidebarOpen(false);
     const routeMap: Record<string, string> = {
@@ -213,7 +215,8 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
       candidatesAdmin: '/admin/candidates',
       classroomMonitor: '/admin/classroom',
       r2Storage: '/admin/storage',
-      countdowns: '/admin/countdowns'
+      countdowns: '/admin/countdowns',
+      popups: '/admin/popups'
     };
     if (routeMap[tab]) {
       navigateTo(routeMap[tab]);
@@ -255,6 +258,7 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
         else if (sec === 'classroom' || sec === 'classrooms' || sec === 'classroom-monitor') setActiveTab('classroomMonitor');
         else if (sec === 'storage' || sec === 'r2' || sec === 'r2-storage') setActiveTab('r2Storage');
         else if (sec === 'countdowns' || sec === 'countdown') setActiveTab('countdowns');
+        else if (sec === 'popups' || sec === 'popup') setActiveTab('popups');
 
         if (route.id) {
           if (sec === 'students') setStudentSearchQuery(route.id);
@@ -5044,6 +5048,17 @@ export default function AdminPanel({ adminUser, onLogout }: AdminPanelProps) {
           >
             <Clock className="w-4 h-4 text-pink-400 opacity-90" />
             <span>Countdown Manager</span>
+          </button>
+
+          <button
+            id="tab-popups"
+            onClick={() => selectTab('popups')}
+            className={`w-full flex items-center space-x-3 px-3 py-2 rounded-md text-xs font-semibold tracking-wide transition-colors cursor-pointer ${
+              activeTab === 'popups' ? 'bg-slate-800 text-white shadow-sm' : 'text-slate-400 hover:bg-slate-800/60 hover:text-white'
+            }`}
+          >
+            <Megaphone className="w-4 h-4 text-amber-400 opacity-90" />
+            <span>Popup Management</span>
           </button>
 
           {isSuperAdminEmail(adminUser.email) && (
@@ -15000,6 +15015,13 @@ Answer: A`}
             {activeTab === 'countdowns' && (
               <div className="space-y-6 animate-fadeIn" id="countdown-manager-viewport">
                 <CountdownManager adminUser={adminUser} />
+              </div>
+            )}
+
+            {/* 17. Dynamic Promotional Popup Management */}
+            {activeTab === 'popups' && (
+              <div className="space-y-6 animate-fadeIn" id="popup-manager-viewport">
+                <PopupManager adminUser={adminUser} />
               </div>
             )}
           </div>
